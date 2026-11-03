@@ -9,7 +9,6 @@ import type {
 } from "./presentation.js";
 import styles from "./styles.css?inline";
 
-const MAX_DRAFT_LENGTH = 1_048_576;
 const MAX_NONCE_LENGTH = 256;
 const CSP_NONCE_PATTERN = /^[A-Za-z0-9+/_-]+={0,2}$/;
 
@@ -137,19 +136,8 @@ export function mountChat(
     ready: controller.ready,
     setDraft(text, draftOptions) {
       assertMounted(unmounted);
-      if (text.length > MAX_DRAFT_LENGTH) {
-        throw new RangeError(
-          `pretty-aui: draft exceeds ${MAX_DRAFT_LENGTH} characters`,
-        );
-      }
-      const textarea = composerTextarea(shadow);
-      const setter = Object.getOwnPropertyDescriptor(
-        HTMLTextAreaElement.prototype,
-        "value",
-      )?.set;
-      setter?.call(textarea, text);
-      textarea.dispatchEvent(new Event("input", { bubbles: true }));
-      if (draftOptions?.focus) textarea.focus();
+      controller.setDraft(text);
+      if (draftOptions?.focus) composerTextarea(shadow).focus();
     },
     focusComposer() {
       assertMounted(unmounted);

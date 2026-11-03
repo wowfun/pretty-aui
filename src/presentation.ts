@@ -6,6 +6,18 @@ export type ChatColorScheme = "light" | "dark" | "system";
 
 /** English presentation strings that can be replaced by the host. */
 export interface ChatLabels {
+  readonly imageUnavailable: string;
+  readonly imageUnavailableDetails: string;
+  readonly imageError: (
+    issue: "count" | "budget" | "type" | "dimensions" | "decode",
+  ) => string;
+  readonly composerAdd: string;
+  readonly addImages: string;
+  readonly imagesUnsupported: string;
+  readonly removeImage: (name: string) => string;
+  readonly imageBudget: (used: number, remaining: number) => string;
+  readonly recoverDraft: string;
+  readonly back: string;
   readonly accept: string;
   readonly addContext: string;
   readonly agentName: (agent?: string) => string;
@@ -78,6 +90,27 @@ export interface ChatLabels {
 
 /** Built-in English labels used by every React and standalone surface. */
 export const defaultLabels: ChatLabels = {
+  imageUnavailable: "Image unavailable",
+  imageUnavailableDetails:
+    "Image preview released from local memory; Agent history is unchanged.",
+  imageError: (issue) =>
+    ({
+      count: "A message allows at most four images.",
+      budget: "Images exceed the remaining 8 MiB base64 budget.",
+      type: "Image signature and MIME must match PNG, JPEG, WebP or GIF.",
+      dimensions:
+        "Images must fit 8,000 pixels per edge and 16 million pixels total.",
+      decode: "The image could not be read or decoded.",
+    })[issue],
+  composerAdd: "Add to message",
+  addImages: "Images",
+  imagesUnsupported:
+    "This Agent does not accept images. Your draft is unchanged.",
+  removeImage: (name) => `Remove image: ${name}`,
+  imageBudget: (used, remaining) =>
+    `${(used / 1048576).toFixed(2)} MiB used · ${(remaining / 1048576).toFixed(2)} MiB remaining`,
+  recoverDraft: "Append undelivered draft",
+  back: "Back",
   accept: "Continue",
   addContext: "Add context",
   agentName: (agent) => (agent ? `${titleCase(agent)} Agent` : "Agent"),

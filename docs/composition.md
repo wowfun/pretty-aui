@@ -136,7 +136,7 @@ live host references. Legacy history without an envelope and malformed
 envelopes remain unchanged because their blocks cannot be classified safely.
 
 When a context-provider adapter is configured, the composer renders its current
-selection above the text input as package-owned chips. The leading add action
+selection above the text input as package-owned chips. The unified `+` menu includes an add-context action that
 asks the adapter to capture a new host context; each chip has an individually
 named remove action. Chips wrap inside a bounded scroll region on narrow or
 crowded surfaces. They describe only the next-turn selection: sending freezes
@@ -194,3 +194,14 @@ implementation details.
 The same styling contract applies to React and standalone rendering. Public
 custom properties cross the standalone host into its Shadow DOM, while the host
 continues to own outer placement and sizing.
+
+## Composer actions
+
+Host composer actions return insertion text. The controller appends it after a
+blank paragraph without replacing existing draft text or sending. Nested action
+groups share the package-owned menu, keyboard navigation and focus restoration.
+Images and Agent commands use that same menu. ContextProvider chips remain
+removable and its add operation is another menu action, never a second `+`.
+Standalone draft operations delegate to the controller. Draft lifecycle,
+submission recovery and image limits are owned by the
+[architecture contract](architecture.md#composer-ownership-and-delivery).

@@ -5,6 +5,48 @@ import {
 } from "../../src/core/index.js";
 
 describe("built-in connector boundaries", () => {
+  it.each(["input", "output"] as const)(
+    "uses the configured UTF-8 budget for %s",
+    async (direction) => {
+      const sockets: FakeWebSocket[] = [];
+      const connector = createWebSocketConnector("ws://127.0.0.1/acp", {
+        maxMessageBytes: 512,
+        WebSocket: class extends FakeWebSocket {
+          constructor() {
+            super();
+            sockets.push(this);
+          }
+        },
+      });
+      expect(connector.maxMessageBytes).toBe(512);
+      const owner = new AbortController();
+      const stream = await open(
+        connector.open({ protocol: 1, attempt: 1, signal: owner.signal }),
+      );
+      const message = {
+        jsonrpc: "2.0" as const,
+        method: "session/update",
+        params: { text: "界".repeat(200) },
+      };
+      if (direction === "input") {
+        const reader = stream.readable.getReader();
+        sockets[0]?.receive(JSON.stringify(message));
+        await expect(reader.read()).rejects.toMatchObject({
+          code: "PROTOCOL_VIOLATION",
+        });
+      } else {
+        await expect(
+          stream.writable.getWriter().write(message),
+        ).rejects.toMatchObject({
+          code: "PROTOCOL_VIOLATION",
+          phase: "transport/output",
+          accepted: false,
+          completionUnknown: false,
+        });
+      }
+      owner.abort();
+    },
+  );
   it("omits an undefined browser WebSocket subprotocol", async () => {
     const protocols: (string | string[] | undefined)[] = [];
     const owner = new AbortController();

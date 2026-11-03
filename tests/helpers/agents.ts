@@ -68,6 +68,7 @@ export interface FakeAgentHarnessOptions {
   readonly authenticationRequired?: boolean | undefined;
   readonly authenticationFailure?: boolean | undefined;
   readonly promptFailure?: boolean | undefined;
+  readonly noImages?: boolean | undefined;
   readonly echoUserPromptAsText?: boolean | undefined;
   readonly replayPromptsAsText?: boolean | undefined;
   readonly omitReplayEnvelopeClose?: boolean | undefined;
@@ -135,7 +136,7 @@ export function createV1Harness(
         agentCapabilities: {
           loadSession: !options.noSessionReopen,
           promptCapabilities: {
-            image: true,
+            image: !options.noImages,
             audio: true,
             embeddedContext: true,
           },
@@ -402,6 +403,7 @@ export function createV1Harness(
       };
     })
     .onRequest(v1.methods.agent.session.prompt, async ({ params, client }) => {
+      await options.beforePromptAck?.();
       const prompt = params.prompt as ContentBlock[];
       prompts.push({
         sessionId: params.sessionId,
@@ -749,6 +751,7 @@ export function createV2Harness(
     | "omitSessionCapability"
     | "beforeListSessions"
     | "beforePromptAck"
+    | "noImages"
     | "cancelIdleDelayMs"
     | "cancelWithoutIdle"
     | "idleBeforePromptAck"
@@ -838,7 +841,7 @@ export function createV2Harness(
                   delete: {},
                   additionalDirectories: {},
                   prompt: {
-                    image: {},
+                    ...(options.noImages ? {} : { image: {} }),
                     audio: {},
                     embeddedContext: {},
                   },

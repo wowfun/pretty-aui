@@ -1,3 +1,11 @@
+import { ComposerImages } from "./ComposerImages.js";
+import {
+  EMPTY_DRAFT,
+  MAX_DRAFT_IMAGE_BYTES,
+  imageBytes,
+} from "../core/composer.js";
+import { ComposerMenu } from "./ComposerMenu.js";
+import { ImageInputError, readComposerImages } from "./composer-images.js";
 import DOMPurify from "isomorphic-dompurify";
 import { Marked, Renderer } from "marked";
 import {
@@ -61,6 +69,8 @@ const controllerKeys = new WeakMap<ChatController, number>();
 let controllerKeyCounter = 0;
 
 const CONNECTING_SNAPSHOT: ChatSnapshot = {
+  draft: EMPTY_DRAFT,
+  promptCapabilities: { image: false, audio: false, embeddedContext: false },
   phase: "connecting",
   loadedSessions: [],
   sessionTrail: [],
@@ -86,6 +96,19 @@ const CONNECTING_SNAPSHOT: ChatSnapshot = {
 };
 
 const CONNECTING_CONTROLLER: ChatController = {
+  setDraft() {},
+  appendDraft() {},
+  addDraftImages() {},
+  removeDraftImage() {},
+  selectCommand() {},
+  recoverDraft() {},
+  getComposerActions: () => [],
+  async runComposerAction() {
+    return false;
+  },
+  sendDraft() {
+    throw new Error("The chat session is still connecting");
+  },
   ready: new Promise<void>(() => undefined),
   getSnapshot: () => CONNECTING_SNAPSHOT,
   subscribe: () => () => undefined,
@@ -1417,6 +1440,12 @@ function ContentView({
       />
     );
   }
+  if (block.type === "image_unavailable")
+    return (
+      <span title={labels.imageUnavailableDetails}>
+        {labels.imageUnavailable}
+      </span>
+    );
   if (
     block.type === "image" &&
     typeof block.data === "string" &&
@@ -1557,7 +1586,7 @@ function ToolContentView({
 export function ChatComposer() {
   const { controller, snapshot, labels, runAction, ids } =
     useChatContext("ChatComposer");
-  const [value, setValue] = useState("");
+  const value = snapshot.draft.text;
   const [commandIndex, setCommandIndex] = useState(0);
   const [commandsDismissed, setCommandsDismissed] = useState(false);
   const composingRef = useRef(false);
@@ -1565,8 +1594,39 @@ export function ChatComposer() {
   const composerCardRef = useRef<HTMLDivElement>(null);
   const commandsRef = useRef<HTMLDivElement>(null);
   const sessionKey = sessionCacheKey(snapshot);
-  const sessionRef = useRef(sessionKey);
-  const draftsRef = useRef(new Map<string | undefined, string>());
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => {
+    setMounted(true);
+  }, []);
+  const imageOwnerRef = useRef(0);
+  useLayoutEffect(() => {
+    imageOwnerRef.current++;
+    return () => {
+      imageOwnerRef.current++;
+    };
+  }, [sessionKey]);
+  const addImages = (files: readonly File[]) =>
+    runAction(async () => {
+      const owner = snapshot.sessionInstanceId;
+      const generation = imageOwnerRef.current;
+      if (!snapshot.promptCapabilities.image)
+        throw new Error(labels.imagesUnsupported);
+      const images = await readComposerImages(
+        files,
+        controller.getSnapshot().draft.images,
+      ).catch((error) => {
+        if (error instanceof ImageInputError)
+          throw new Error(labels.imageError(error.issue));
+        throw error;
+      });
+      if (
+        owner !== controller.getSnapshot().sessionInstanceId ||
+        imageOwnerRef.current !== generation
+      )
+        return;
+      controller.addDraftImages(images);
+    });
   const placement =
     snapshot.activities.some((activity) => activity.type !== "notice") ||
     snapshot.interactions.length ||
@@ -1574,56 +1634,35 @@ export function ChatComposer() {
     snapshot.error
       ? "docked"
       : "hero";
-  useEffect(() => {
-    if (sessionRef.current !== sessionKey) {
-      const previousSessionKey = sessionRef.current;
-      draftsRef.current.set(previousSessionKey, value);
-      sessionRef.current = sessionKey;
-      let restored = draftsRef.current.get(sessionKey);
-      if (previousSessionKey === undefined && restored === undefined) {
-        restored = value;
-        draftsRef.current.set(sessionKey, value);
-      }
-      setValue(restored ?? "");
-    }
-  }, [sessionKey, value]);
   useLayoutEffect(() => {
     const textarea = textareaRef.current;
     if (!textarea) return;
     textarea.style.height = "0px";
     textarea.style.height = `${Math.min(textarea.scrollHeight, 336)}px`;
   }, [placement, value]);
-  const disabled =
+  const unavailable =
     !snapshot.sessionId ||
     snapshot.phase === "connecting" ||
     snapshot.phase === "auth_required" ||
     snapshot.phase === "closed";
+  const disabled = unavailable || snapshot.draft.locked;
   const running =
     snapshot.phase === "running" ||
     snapshot.phase === "awaiting_user" ||
     snapshot.phase === "cancelling";
   const submit = () => {
-    const prompt = value.trim();
-    if (!prompt || disabled || running) return;
-    const ownerSessionKey = sessionKey;
-    draftsRef.current.set(ownerSessionKey, "");
-    setValue("");
+    if ((!value.trim() && !snapshot.draft.images.length) || disabled || running)
+      return;
     setCommandsDismissed(true);
-    try {
-      const turn = controller.send(prompt);
-      void turn.done.catch(() => {
-        if (!draftsRef.current.get(ownerSessionKey)) {
-          draftsRef.current.set(ownerSessionKey, prompt);
-          if (sessionRef.current === ownerSessionKey) setValue(prompt);
-        }
-      });
-    } catch {
-      draftsRef.current.set(ownerSessionKey, prompt);
-      if (sessionRef.current === ownerSessionKey) setValue(prompt);
-    }
+    runAction(async () => {
+      await controller.sendDraft().done;
+    });
   };
   const matchingCommands =
-    value.startsWith("/") && !/\s/.test(value.slice(1)) && !commandsDismissed
+    !snapshot.draft.locked &&
+    value.startsWith("/") &&
+    !/\s/.test(value.slice(1)) &&
+    !commandsDismissed
       ? snapshot.commands.filter((command) =>
           command.name.startsWith(value.slice(1).split(/\s/, 1)[0] ?? ""),
         )
@@ -1633,9 +1672,7 @@ export function ChatComposer() {
     Math.max(0, matchingCommands.length - 1),
   );
   const chooseCommand = (name: string) => {
-    const command = `/${name} `;
-    draftsRef.current.set(sessionKey, command);
-    setValue(command);
+    controller.setDraft(`/${name} `);
     setCommandsDismissed(true);
     textareaRef.current?.focus();
   };
@@ -1756,28 +1793,82 @@ export function ChatComposer() {
         ref={composerCardRef}
         className="paui-composer"
         data-pretty-aui-slot="composer-input"
+        onDragOver={(event) => {
+          if (event.dataTransfer.types.includes("Files"))
+            event.preventDefault();
+        }}
+        onDrop={(event) => {
+          if (!event.dataTransfer.files.length) return;
+          event.preventDefault();
+          event.stopPropagation();
+          if (!disabled) addImages(Array.from(event.dataTransfer.files));
+        }}
       >
-        {snapshot.contextSelection.items.length ||
-        snapshot.contextSelection.canAdd ? (
+        {mounted && (
+          <input
+            ref={fileRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            multiple
+            hidden
+            onChange={(event) => {
+              const files = Array.from(event.currentTarget.files ?? []);
+              event.currentTarget.value = "";
+              if (files.length) addImages(files);
+            }}
+          />
+        )}
+        {snapshot.draft.images.length > 0 && (
+          <div
+            className="paui-composer-images"
+            role="group"
+            aria-label={labels.addImages}
+          >
+            <ComposerImages
+              images={snapshot.draft.images}
+              sessionInstanceId={snapshot.sessionInstanceId}
+              disabled={disabled}
+              remove={(id) => controller.removeDraftImage(id)}
+              labels={labels}
+            />
+            <small>
+              {labels.imageBudget(
+                imageBytes(snapshot.draft.images),
+                MAX_DRAFT_IMAGE_BYTES - imageBytes(snapshot.draft.images),
+              )}
+            </small>
+          </div>
+        )}
+        {snapshot.draft.recoverable.map((item, index) => {
+          const preview = (
+            item.text || item.images.map((image) => image.name).join(", ")
+          )
+            .replace(/\s+/g, " ")
+            .slice(0, 80);
+          return (
+            <button
+              key={item.id}
+              type="button"
+              disabled={disabled}
+              aria-label={`${labels.recoverDraft} ${index + 1}: ${preview}`}
+              onClick={() =>
+                runAction(async () => controller.recoverDraft(item.id))
+              }
+            >
+              {labels.recoverDraft}{" "}
+              <small>
+                {index + 1}. {preview}
+              </small>
+            </button>
+          );
+        })}
+        {snapshot.contextSelection.items.length ? (
           <div
             className="paui-composer__context"
             data-pretty-aui-slot="composer-context"
             role="group"
             aria-label={labels.contextSelection}
           >
-            {snapshot.contextSelection.canAdd ? (
-              <button
-                className="paui-context-add"
-                type="button"
-                aria-label={labels.addContext}
-                title={labels.addContext}
-                disabled={disabled || running || snapshot.contextSelection.busy}
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => runAction(() => controller.addContext())}
-              >
-                <span aria-hidden="true">+</span>
-              </button>
-            ) : null}
             {snapshot.contextSelection.items.map((item) => (
               <span
                 className="paui-context-chip"
@@ -1810,7 +1901,17 @@ export function ChatComposer() {
           ref={textareaRef}
           rows={1}
           value={value}
-          disabled={disabled}
+          disabled={unavailable}
+          readOnly={snapshot.draft.locked}
+          aria-busy={snapshot.draft.locked || undefined}
+          onPaste={(event) => {
+            if (event.clipboardData.getData("text/plain")) return;
+            const files = Array.from(event.clipboardData.files);
+            if (files.length) {
+              event.preventDefault();
+              if (!disabled) addImages(files);
+            }
+          }}
           placeholder={labels.composerPlaceholder}
           aria-label={labels.composerPlaceholder}
           role="combobox"
@@ -1824,9 +1925,9 @@ export function ChatComposer() {
               : undefined
           }
           onInput={(event) => {
+            if (snapshot.draft.locked) return;
             const nextValue = event.currentTarget.value;
-            draftsRef.current.set(sessionKey, nextValue);
-            setValue(nextValue);
+            controller.setDraft(nextValue);
             setCommandIndex(0);
             setCommandsDismissed(false);
           }}
@@ -1842,6 +1943,15 @@ export function ChatComposer() {
           className="paui-composer__actions"
           data-pretty-aui-slot="composer-actions"
         >
+          <ComposerMenu
+            controller={controller}
+            snapshot={snapshot}
+            labels={labels}
+            disabled={disabled}
+            onImages={() => fileRef.current?.click()}
+            runAction={runAction}
+            focusComposer={() => textareaRef.current?.focus()}
+          />
           {snapshot.configOptions.length ? (
             <ConfigBar
               controller={controller}
@@ -1867,7 +1977,9 @@ export function ChatComposer() {
               type="button"
               onMouseDown={(event) => event.preventDefault()}
               onClick={submit}
-              disabled={disabled || !value.trim()}
+              disabled={
+                disabled || (!value.trim() && !snapshot.draft.images.length)
+              }
             >
               <SendIcon />
               <span className="paui-sr-only">{labels.send}</span>

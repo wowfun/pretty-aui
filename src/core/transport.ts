@@ -7,7 +7,10 @@ import type {
   StreamableHttpConnectorOptions,
   WebSocketConnectorOptions,
 } from "./types.js";
-import { wireMessageWithinBudget } from "./wire-budget.js";
+import {
+  effectiveMessageBudget,
+  wireMessageWithinBudget,
+} from "./wire-budget.js";
 
 /**
  * Creates an ACP connector backed by the SDK Streamable HTTP transport.
@@ -21,14 +24,16 @@ export function createStreamableHttpConnector(
   options: StreamableHttpConnectorOptions = {},
 ): AcpConnector {
   const fetchImpl = sameOriginFetch(url, options.fetch ?? globalThis.fetch);
+  const maxMessageBytes = effectiveMessageBudget(options.maxMessageBytes);
   return {
+    maxMessageBytes,
     open({ signal }) {
       const stream = createHttpStream(url, {
         fetch: fetchImpl,
         ...(options.headers ? { headers: { ...options.headers } } : {}),
         ...(options.cookies ? { cookies: options.cookies } : {}),
       }) as unknown as AcpWireStream;
-      return bindLifetime(stream, signal);
+      return bindLifetime(stream, signal, maxMessageBytes);
     },
   };
 }
@@ -43,7 +48,9 @@ export function createWebSocketConnector(
   url: string,
   options: WebSocketConnectorOptions = {},
 ): AcpConnector {
+  const maxMessageBytes = effectiveMessageBudget(options.maxMessageBytes);
   return {
+    maxMessageBytes,
     open({ signal }) {
       const stream = createWebSocketStream(url, {
         // The SDK always passes its protocols value as WebSocket's second
@@ -54,7 +61,7 @@ export function createWebSocketConnector(
         ...(options.cookies ? { cookies: options.cookies } : {}),
         ...(options.WebSocket ? { WebSocket: options.WebSocket as never } : {}),
       }) as unknown as AcpWireStream;
-      return bindLifetime(stream, signal);
+      return bindLifetime(stream, signal, maxMessageBytes);
     },
   };
 }
@@ -111,6 +118,7 @@ function sameOriginFetch(
 function bindLifetime(
   stream: AcpWireStream,
   signal: AbortSignal,
+  maxMessageBytes: number,
 ): AcpWireStream {
   const reader = stream.readable.getReader();
   const writer = stream.writable.getWriter();
@@ -146,11 +154,11 @@ function bindLifetime(
         controller.close();
         return;
       }
-      if (!wireMessageWithinBudget(result.value)) {
+      if (!wireMessageWithinBudget(result.value, maxMessageBytes)) {
         stop(
           new PrettyAuiError(
             "PROTOCOL_VIOLATION",
-            "ACP wire message exceeded the 2 MiB decoded input limit",
+            `ACP wire message exceeded the ${maxMessageBytes} byte decoded input limit`,
             { phase: "transport/input" },
           ),
         );
@@ -165,11 +173,15 @@ function bindLifetime(
   const writable = new WritableStream<unknown>({
     write(message) {
       if (stopped) throw new Error("ACP transport lifetime has ended");
-      if (!wireMessageWithinBudget(message)) {
+      if (!wireMessageWithinBudget(message, maxMessageBytes)) {
         throw new PrettyAuiError(
           "PROTOCOL_VIOLATION",
-          "ACP wire message exceeded the 2 MiB decoded output limit",
-          { phase: "transport/output" },
+          `ACP wire message exceeded the ${maxMessageBytes} byte decoded output limit`,
+          {
+            phase: "transport/output",
+            accepted: false,
+            completionUnknown: false,
+          },
         );
       }
       return writer.write(message);

@@ -565,7 +565,8 @@ describe("Chat composition", () => {
         '[data-pretty-aui-slot="composer-context-item"]',
       ),
     ).toHaveLength(2);
-    fireEvent.click(screen.getByRole("button", { name: "Add context" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add to message" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Add context" }));
     fireEvent.click(
       screen.getByRole("button", { name: "Remove context: Current page" }),
     );
@@ -2195,7 +2196,7 @@ describe("Interactions", () => {
 });
 
 describe("Composer", () => {
-  it("preserves a draft when the initial session becomes ready", () => {
+  it("does not transfer an unowned draft into a new session instance", () => {
     const controller = new FakeChatController({ phase: "connecting" });
     controller.clearSession();
     render(<Chat controller={controller} />);
@@ -2206,7 +2207,7 @@ describe("Composer", () => {
       controller.setSnapshot({ phase: "idle", sessionId: "session-1" });
     });
 
-    expect(composer).toHaveValue("first session draft");
+    expect(composer).toHaveValue("");
   });
 
   it("clears the draft when controller identity changes", () => {

@@ -1374,9 +1374,14 @@ describe("ChatController protocol interface", () => {
     });
     try {
       await controller.ready;
-      await expect(controller.send("fail this turn").done).rejects.toThrow(
-        "Fixture prompt failed",
-      );
+      controller.setDraft("fail this turn");
+      await expect(controller.sendDraft().done).rejects.toMatchObject({
+        message: expect.stringContaining("Fixture prompt failed"),
+        accepted: true,
+        completionUnknown: false,
+      });
+      expect(controller.getSnapshot().draft.text).toBe("");
+      expect(controller.getSnapshot().draft.recoverable).toEqual([]);
       const messages = controller
         .getSnapshot()
         .activities.filter((activity) => activity.type === "message");

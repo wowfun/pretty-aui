@@ -38,3 +38,10 @@ export function utf8StringWithinBudget(value: string, limit: number): boolean {
   }
   return true;
 }
+
+export function effectiveMessageBudget(value?: number): number {
+  if (value === undefined) return MAX_WIRE_MESSAGE_BYTES;
+  if (!Number.isSafeInteger(value) || value <= 0)
+    throw new RangeError("maxMessageBytes must be a positive safe integer");
+  return value;
+}

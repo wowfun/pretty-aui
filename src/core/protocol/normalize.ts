@@ -241,6 +241,22 @@ export interface ReducerEffect {
 export class TimelineStore {
   #activities: ChatActivity[] = [];
   #counter = 0;
+  #imageBytes = new Map<string, number>();
+  #imageRevision = 0;
+  #imageMemo = new WeakMap<object, number>();
+  get imageRevision(): number {
+    return this.#imageRevision;
+  }
+  #accountImages(activity: ChatActivity): void {
+    const bytes = retainedImageBytes(activity, this.#imageMemo);
+    if (bytes === (this.#imageBytes.get(activity.id) ?? 0)) return;
+    if (bytes) this.#imageBytes.set(activity.id, bytes);
+    else this.#imageBytes.delete(activity.id);
+    this.#imageRevision++;
+  }
+  #forgetImages(id: string): void {
+    if (this.#imageBytes.delete(id)) this.#imageRevision++;
+  }
   #lastAnonymousMessage = new Map<string, string>();
   #pendingUserId: string | undefined;
   #turnUserTimestamp: number | undefined;
@@ -261,7 +277,29 @@ export class TimelineStore {
     return this.#activities;
   }
 
+  imagePayloads(): {
+    readonly activityId: string;
+    readonly bytes: number;
+    readonly protected: boolean;
+  }[] {
+    return [...this.#imageBytes].map(([activityId, bytes]) => ({
+      activityId,
+      bytes,
+      protected: activityId === this.#pendingUserId,
+    }));
+  }
+
+  evictImages(activityId: string): void {
+    this.#replace(
+      activityId,
+      (activity) => omitRetainedImages(activity) as ChatActivity,
+    );
+  }
+
   reset(): void {
+    this.#imageBytes.clear();
+    this.#imageMemo = new WeakMap();
+    this.#imageRevision++;
     this.#activities = [];
     this.#lastAnonymousMessage.clear();
     this.#pendingUserId = undefined;
@@ -312,6 +350,11 @@ export class TimelineStore {
       ...(pending ? { pending: true } : {}),
     });
     this.#turnUserTimestamp = reliableTimestamp;
+    if (
+      this.#imageBytes.has(id) ||
+      (this.#pendingUserId && this.#imageBytes.has(this.#pendingUserId))
+    )
+      this.#imageRevision++;
     if (pending) {
       this.#pendingUserId = id;
     } else {
@@ -340,6 +383,8 @@ export class TimelineStore {
   }
 
   finishTurn(finalAnswerTimestamp?: number): void {
+    if (this.#pendingUserId && this.#imageBytes.has(this.#pendingUserId))
+      this.#imageRevision++;
     if (finalAnswerTimestamp !== undefined) {
       this.markFinalAnswer(finalAnswerTimestamp);
     }
@@ -771,6 +816,7 @@ export class TimelineStore {
       this.#appendActivity(activity);
       return;
     }
+    this.#accountImages(activity);
     this.#activities = this.#activities.map((item, itemIndex) =>
       itemIndex === index ? activity : item,
     );
@@ -780,12 +826,16 @@ export class TimelineStore {
     id: string,
     replace: (activity: ChatActivity) => ChatActivity,
   ): void {
-    this.#activities = this.#activities.map((activity) =>
-      activity.id === id ? replace(activity) : activity,
-    );
+    this.#activities = this.#activities.map((activity) => {
+      if (activity.id !== id) return activity;
+      const next = replace(activity);
+      this.#accountImages(next);
+      return next;
+    });
   }
 
   #remove(id: string): void {
+    this.#forgetImages(id);
     this.#activities = this.#activities.filter(
       (activity) => activity.id !== id,
     );
@@ -835,6 +885,7 @@ export class TimelineStore {
     if (!activities.length) return;
     const index = this.#activities.findIndex((activity) => activity.id === id);
     if (index < 0) return;
+    activities.forEach((activity) => this.#accountImages(activity));
     this.#activities = [
       ...this.#activities.slice(0, index + 1),
       ...activities,
@@ -844,6 +895,7 @@ export class TimelineStore {
   }
 
   #appendActivity(activity: ChatActivity): void {
+    this.#accountImages(activity);
     this.#activities = [...this.#activities, activity];
     this.#trimActivities();
   }
@@ -866,6 +918,7 @@ export class TimelineStore {
       return false;
     });
     for (const candidate of removed) {
+      this.#forgetImages(candidate.id);
       // Release state owned by evicted terminal activities.
       if (candidate.type === "terminal") {
         this.#terminalState.delete(candidate.id.slice("terminal:".length));
@@ -1162,4 +1215,34 @@ function normalizeResourceUri(value: unknown): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+function retainedImageBytes(
+  value: unknown,
+  memo: WeakMap<object, number>,
+): number {
+  if (!Array.isArray(value) && !isRecord(value)) return 0;
+  const cached = memo.get(value);
+  if (cached !== undefined) return cached;
+  const bytes =
+    !Array.isArray(value) &&
+    value.type === "image" &&
+    typeof value.data === "string"
+      ? value.data.length
+      : Object.values(value).reduce<number>(
+          (sum, item) => sum + retainedImageBytes(item, memo),
+          0,
+        );
+  memo.set(value, bytes);
+  return bytes;
+}
+
+function omitRetainedImages(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(omitRetainedImages);
+  if (!isRecord(value)) return value;
+  if (value.type === "image" && typeof value.data === "string")
+    return { type: "image_unavailable", mimeType: value.mimeType };
+  return Object.fromEntries(
+    Object.entries(value).map(([key, item]) => [key, omitRetainedImages(item)]),
+  );
 }

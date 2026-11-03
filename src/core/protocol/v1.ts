@@ -1,3 +1,4 @@
+import { promptFailure } from "./types.js";
 import * as acp from "@agentclientprotocol/sdk";
 import { PrettyAuiError } from "../errors.js";
 import type {
@@ -365,16 +366,19 @@ class V1Driver implements ProtocolDriver {
     prompt: readonly ContentBlock[],
     onAccepted: () => void,
   ): Promise<string> {
-    const pending = this.connection.agent.request(
-      acp.methods.agent.session.prompt,
-      {
-        sessionId,
-        prompt: prompt as acp.ContentBlock[],
-      },
-    );
-    onAccepted();
-    const response = await pending;
-    return response.stopReason;
+    let dispatched = false;
+    try {
+      const pending = this.connection.agent.request(
+        acp.methods.agent.session.prompt,
+        { sessionId, prompt: prompt as acp.ContentBlock[] },
+      );
+      dispatched = true;
+      onAccepted();
+      const response = await pending;
+      return response.stopReason;
+    } catch (error) {
+      throw promptFailure(error, 1, dispatched);
+    }
   }
 
   async cancel(sessionId: string): Promise<void> {

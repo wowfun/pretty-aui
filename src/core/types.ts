@@ -24,12 +24,15 @@ export interface AcpConnectorOpenOptions {
  * fallback cannot reuse a previously opened transport.
  */
 export interface AcpConnector {
+  /** Decoded JSON UTF-8 budget, shared with controller preflight. Default 2 MiB. */
+  readonly maxMessageBytes?: number;
   open(
     options: AcpConnectorOpenOptions,
   ): Promise<AcpWireStream> | AcpWireStream;
 }
 
 export interface WebSocketConnectorOptions {
+  readonly maxMessageBytes?: number;
   readonly protocols?: readonly string[];
   readonly cookies?: "include" | "omit";
   readonly headers?: Readonly<Record<string, string>>;
@@ -41,6 +44,7 @@ export interface WebSocketConnectorOptions {
 }
 
 export interface StreamableHttpConnectorOptions {
+  readonly maxMessageBytes?: number;
   readonly fetch?: typeof globalThis.fetch;
   readonly headers?: Readonly<Record<string, string>>;
   readonly cookies?: "include" | "omit";
@@ -120,6 +124,38 @@ export interface ContextItem {
   readonly id: string;
   readonly label: string;
   readonly content: readonly ContentBlock[];
+}
+
+export interface ComposerImage extends ImageContentBlock {
+  readonly id: string;
+  readonly name: string;
+}
+
+export interface ComposerSubmission {
+  readonly id: string;
+  readonly text: string;
+  readonly images: readonly ComposerImage[];
+}
+
+export interface ComposerDraft {
+  readonly text: string;
+  readonly images: readonly ComposerImage[];
+  readonly revision: number;
+  readonly locked: boolean;
+  readonly recoverable: readonly ComposerSubmission[];
+}
+
+export interface ComposerAction {
+  readonly id: string;
+  readonly label: string;
+  readonly disabled?: boolean;
+  readonly description?: string;
+  readonly children?: readonly ComposerAction[];
+  /** Return undefined when cancelled. The controller checks ownership on completion. */
+  readonly run?: (request: {
+    readonly sessionInstanceId: string;
+    readonly signal: AbortSignal;
+  }) => string | undefined | Promise<string | undefined>;
 }
 
 /** Host-owned reference selected for the next prompt. */
@@ -240,6 +276,8 @@ export interface ModelPreferenceStore {
 
 /** Framework-neutral construction options for a chat controller. */
 export interface ChatOptions {
+  /** Lazily reads the host's current menu; actions return text, never DOM edits. */
+  readonly composerActions?: () => readonly ComposerAction[];
   /** Factory that opens a fresh decoded transport for each attempt. */
   readonly connector: AcpConnector;
   /** Protocol selection policy. Defaults to stable ACP v1. */
@@ -465,6 +503,8 @@ export interface ChatErrorState {
 }
 
 export interface ChatSnapshot {
+  readonly draft: ComposerDraft;
+  readonly promptCapabilities: PromptCapabilities;
   readonly phase: ChatPhase;
   readonly protocolVersion?: AcpProtocolVersion;
   readonly agentName?: string;
@@ -574,6 +614,15 @@ export type ChatEvent =
  * loaded session, and must be destroyed by the scope that owns it.
  */
 export interface ChatController {
+  setDraft(text: string): void;
+  appendDraft(text: string): void;
+  addDraftImages(images: readonly ComposerImage[]): void;
+  removeDraftImage(id: string): void;
+  selectCommand(name: string): void;
+  sendDraft(): ChatTurnHandle;
+  recoverDraft(id: string): void;
+  getComposerActions(): readonly ComposerAction[];
+  runComposerAction(action: ComposerAction): Promise<boolean>;
   /**
    * Settles after initial setup, or rejects if setup fails, authentication is
    * required, or ownership ends. An authentication rejection accompanies an

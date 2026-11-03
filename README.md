@@ -92,6 +92,27 @@ short-lived per-process token injected into its loopback-served page and carried
 as a WebSocket subprotocol, loopback TCP and browser-Origin checks, and bounded
 connections. It does not print or place the token in a page URL.
 
+## Composer integration
+
+The single `+` menu combines images, Agent commands, host `composerActions` and
+an optional ContextProvider add action. Host actions return text for the
+controller to append; nested `children` define submenus. They never send a turn
+or write the DOM. Commands preserve body text and images.
+
+Use `controller.setDraft`, `appendDraft`, `addDraftImages` and `sendDraft` after a
+session is ready. `getSnapshot().draft` projects text, images, revision, preparation
+lock and recoverable submissions. Standalone `setDraft` uses the same owner;
+React renders updates asynchronously. Drafts survive same-controller reconnect
+and session selection, with no browser-storage persistence. See
+[composition](docs/composition.md#composer-actions) and the
+[ownership contract](docs/architecture.md#composer-ownership-and-delivery).
+
+Built-in connectors accept `maxMessageBytes` when a gateway advertises a budget.
+The same decoded JSON UTF-8 limit applies to both transport directions and
+controller preflight; its default is 2 MiB. Image intake retains original bytes
+and may refuse an image even if its wire message would fit. Provider limitations
+remain separate from these local bounds.
+
 ## Local development
 
 Repository development uses the Node.js version pinned in `.node-version`

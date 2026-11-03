@@ -1,3 +1,10 @@
+import {
+  ComposerStore,
+  EMPTY_DRAFT,
+  appendText,
+  commandText,
+} from "../../src/core/composer.js";
+import type { ComposerAction, ComposerImage } from "../../src/core/types.js";
 import type {
   ChatController,
   ChatInput,
@@ -10,6 +17,8 @@ import type {
 } from "../../src/core/index.js";
 
 const EMPTY_SNAPSHOT: ChatSnapshot = {
+  draft: EMPTY_DRAFT,
+  promptCapabilities: { image: true, audio: false, embeddedContext: false },
   phase: "idle",
   loadedSessions: [],
   protocolVersion: 1,
@@ -38,6 +47,89 @@ const EMPTY_SNAPSHOT: ChatSnapshot = {
 };
 
 export class FakeChatController implements ChatController {
+  #drafts = new ComposerStore();
+  #draftKey() {
+    return this.#snapshot.sessionInstanceId ?? this.#snapshot.sessionId ?? "";
+  }
+  setDraft(text: string) {
+    this.#drafts.set(this.#draftKey(), text);
+    this.setSnapshot({ draft: this.#drafts.get(this.#draftKey()) });
+  }
+  appendDraft(text: string) {
+    this.setDraft(appendText(this.#snapshot.draft.text, text));
+  }
+  addDraftImages(images: readonly ComposerImage[]) {
+    this.#drafts.set(this.#draftKey(), this.#snapshot.draft.text, [
+      ...this.#snapshot.draft.images,
+      ...images,
+    ]);
+    this.setSnapshot({ draft: this.#drafts.get(this.#draftKey()) });
+  }
+  removeDraftImage(id: string) {
+    this.#drafts.set(
+      this.#draftKey(),
+      this.#snapshot.draft.text,
+      this.#snapshot.draft.images.filter((image) => image.id !== id),
+    );
+    this.setSnapshot({ draft: this.#drafts.get(this.#draftKey()) });
+  }
+  selectCommand(name: string) {
+    this.setDraft(
+      commandText(this.#snapshot.draft.text, name, this.#snapshot.commands),
+    );
+  }
+  sendDraft() {
+    const key = this.#draftKey();
+    const submitted = this.#drafts.lock(key);
+    const draft = this.#snapshot.draft;
+    try {
+      const turn = this.send(
+        draft.images.length
+          ? [
+              ...(draft.text.trim()
+                ? [{ type: "text" as const, text: draft.text }]
+                : []),
+              ...draft.images.map(({ data, mimeType }) => ({
+                type: "image" as const,
+                data,
+                mimeType,
+              })),
+            ]
+          : draft.text.trim(),
+      );
+      this.#drafts.dispatched(key);
+      this.setSnapshot({ draft: this.#drafts.get(key) });
+      void turn.done.then(
+        () => this.#drafts.settled(key),
+        () => {
+          this.#drafts.failed(key, submitted);
+          if (this.#draftKey() === key)
+            this.setSnapshot({ draft: this.#drafts.get(key) });
+        },
+      );
+      return turn;
+    } catch (error) {
+      this.#drafts.unlock(key);
+      throw error;
+    }
+  }
+  recoverDraft(id: string) {
+    this.#drafts.recover(this.#draftKey(), id);
+    this.setSnapshot({ draft: this.#drafts.get(this.#draftKey()) });
+  }
+  getComposerActions(): readonly ComposerAction[] {
+    return [];
+  }
+  async runComposerAction(action: ComposerAction) {
+    const value = await action.run?.({
+      sessionInstanceId: this.#draftKey(),
+      signal: new AbortController().signal,
+    });
+    if (value === undefined) return false;
+    this.appendDraft(value);
+    return true;
+  }
+
   readonly ready = Promise.resolve();
   readonly sent: ChatInput[] = [];
   readonly appendedNotices: ChatNoticeInput[] = [];
@@ -90,6 +182,11 @@ export class FakeChatController implements ChatController {
 
   setSnapshot(snapshot: Partial<ChatSnapshot>) {
     this.#snapshot = { ...this.#snapshot, ...snapshot };
+    if (!snapshot.draft)
+      this.#snapshot = {
+        ...this.#snapshot,
+        draft: this.#drafts.get(this.#draftKey()),
+      };
     for (const listener of this.#listeners) listener();
   }
 

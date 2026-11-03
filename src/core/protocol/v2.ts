@@ -1,3 +1,4 @@
+import { promptFailure } from "./types.js";
 import * as acp from "@agentclientprotocol/sdk/experimental/v2";
 import { PrettyAuiError } from "../errors.js";
 import type {
@@ -268,7 +269,7 @@ class V2Driver implements ProtocolDriver {
       throw new PrettyAuiError(
         "SESSION_BUSY",
         `Session '${sessionId}' already has a foreground turn`,
-        { protocol: 2 },
+        { protocol: 2, accepted: false, completionUnknown: false },
       );
     }
     let resolve!: (stopReason: string) => void;
@@ -277,6 +278,9 @@ class V2Driver implements ProtocolDriver {
       resolve = resolvePromise;
       reject = rejectPromise;
     });
+    // Connection loss may reject completion while acknowledgement is pending.
+    // Keep the original promise for the caller, but observe it immediately.
+    void promise.catch(() => undefined);
     const pendingTurn = {
       sessionId,
       accepted: false,
@@ -301,7 +305,7 @@ class V2Driver implements ProtocolDriver {
     } catch (error) {
       if (this.#pendingTurns.get(sessionId) === pendingTurn)
         this.#pendingTurns.delete(sessionId);
-      throw error;
+      throw promptFailure(error, 2, pendingTurn.accepted);
     }
   }
 

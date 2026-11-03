@@ -303,7 +303,7 @@ describe("standalone mount", () => {
       "test-nonce_123=",
     );
     mounted.setDraft("host supplied draft", { focus: true });
-    expect(textarea).toHaveValue("host supplied draft");
+    await waitFor(() => expect(textarea).toHaveValue("host supplied draft"));
     expect(target.shadowRoot?.activeElement).toBe(textarea);
     textarea.blur();
     mounted.focusComposer();

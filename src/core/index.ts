@@ -6,6 +6,10 @@ export {
   createWebSocketConnector,
 } from "./transport.js";
 export type {
+  ComposerAction,
+  ComposerDraft,
+  ComposerImage,
+  ComposerSubmission,
   AcpConnector,
   AcpConnectorOpenOptions,
   AcpProtocolPolicy,

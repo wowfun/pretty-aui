@@ -49,8 +49,10 @@ different target sessions may overlap. Prompts cannot begin while their target
 session is being mutated. Each loaded record has an opaque incarnation identity
 that survives restoration of the same logical session but changes whenever a
 fresh local record is created, even if an Agent reuses the same session ID.
-Each record owns its timeline, turn, configuration, usage, protocol state, and
-interactions. A session permits one turn at a time
+Each record owns its timeline, turn, configuration, usage, protocol state,
+interactions and composer draft. Draft text, images and revision belong to the
+controller, keyed by session instance rather than Agent session ID. React and
+standalone edit that state through controller operations. A session permits one turn at a time
 while different sessions may run concurrently. Selecting a loaded session
 changes only the active snapshot projection; it never closes or cancels another
 session. A host may append bounded notice activities to a loaded session through
@@ -102,6 +104,8 @@ Borrowed-controller rendering supports SSR from the controller's current
 snapshot. Options-owned rendering emits the same inert connecting composition
 on the server and during the first client render; transport ownership begins
 only in an effect.
+The package-owned image picker also mounts only after hydration; server output
+does not introduce file controls.
 
 The host owns the outer inline or sidebar shell. The renderer responds to the
 width of its own container and never mutates `body`, installs a viewport-level
@@ -240,3 +244,49 @@ diagnostics; `check:build` guards them against source drift. Exported types own
 field-level contracts, and tests own behavioral evidence. Example applications
 are executable fixtures, not a second source of package behavior. Screenshot
 baselines are reviewed contract artifacts and are changed intentionally.
+
+## Composer ownership and delivery
+
+The unified composer menu combines host text actions, Agent commands, images
+and an optional ContextProvider add action. Host actions return text and never
+write DOM state. Async completion checks the original session instance and
+selection before appending to the latest draft. Switching or destroying the
+owner invalidates pending insertions. Exact advertised leading commands may be
+replaced; arbitrary slash-prefixed paths and command bodies remain intact.
+
+Drafts survive selection and same-controller reconnect, but not destruction or
+creation of a new session instance. Submission locks the submitted draft during
+local preparation while the textarea remains focusable and read-only. The
+single-turn invariant also applies to the draft store's in-flight reservation.
+Without a ContextProvider, capability and full serialized
+wire-size validation precede turn creation and transcript mutation; providers
+retain a final check after resolution. Only definitely undelivered failures can
+restore automatically. Delivered or uncertain submissions are never requeued.
+An application error response alone does not prove non-delivery: an Agent can
+perform work before returning that error. Only explicit local non-delivery or
+protocol request-validation rejection permits restoration. Other failures leave
+the submitted user message available in the transcript for inspection and copying.
+Recovery cannot overwrite later edits: retained failed submissions have an
+explicit append action, and an over-budget merge changes neither input.
+
+Image intake validates signature, MIME, decodability and dimensions without
+changing bytes. PNG, JPEG, WebP and GIF are accepted within 8,000 pixels per edge
+and 16 million total pixels. A message admits at most four images and 8 MiB of
+base64 data; the individual ceiling uses the existing media bound and remaining
+message budget. Exact JSON UTF-8 size is checked again before dispatch, including
+host-owned prompt objects changed during asynchronous preparation. Image-only
+messages are valid. Connectors expose one effective wire budget for input,
+output and controller preflight; the library default remains 2 MiB.
+
+Pending and recoverable image payloads share a 32 MiB controller budget across
+sessions. Sent history payloads have a separate 64 MiB budget: the oldest may
+be replaced by an explicit unavailable-image placeholder without changing Agent
+history. Active or recoverable payloads are never evicted. Previews decode
+serially and release browser resources on removal, selection change and teardown;
+draft bytes remain in memory only. Mixed clipboard content prefers text. Local
+admission cannot guarantee provider or accumulated-history limits.
+Text edits preserve immutable image identities and do not revalidate payloads
+or recreate previews. Timeline mutations maintain image accounting; ordinary
+text streaming and draft edits do not walk retained activity payloads to enforce
+the history budget. Image intake failures use the host's presentation labels;
+the menu explains unavailable image capability before opening a file picker.

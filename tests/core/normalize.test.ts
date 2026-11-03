@@ -7,6 +7,61 @@ import {
 } from "../../src/core/protocol/normalize.js";
 
 describe("TimelineStore", () => {
+  it("keeps incremental image accounting through streaming, settlement, eviction and reset", () => {
+    const timeline = new TimelineStore();
+    const id = timeline.addUserMessage(
+      [{ type: "image", mimeType: "image/png", data: "AAAA" }],
+      true,
+    );
+    const oldActivity = timeline.activities[0];
+    const revision = timeline.imageRevision;
+    const walk = vi.spyOn(Object, "values");
+    try {
+      for (let i = 0; i < 20; i++) {
+        timeline.reduce(
+          {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "chunk" },
+          },
+          1,
+        );
+        expect(timeline.imagePayloads()).toEqual([
+          { activityId: id, bytes: 4, protected: true },
+        ]);
+      }
+      expect(timeline.imageRevision).toBe(revision);
+      expect(walk.mock.calls.some((args) => args[0] === oldActivity)).toBe(
+        false,
+      );
+    } finally {
+      walk.mockRestore();
+    }
+    timeline.finishTurn();
+    expect(timeline.imagePayloads()[0]?.protected).toBe(false);
+    timeline.evictImages(id);
+    expect(timeline.imagePayloads()).toEqual([]);
+    expect(JSON.stringify(timeline.activities)).toContain("image_unavailable");
+    timeline.addUserMessage(
+      [{ type: "image", mimeType: "image/png", data: "AAAA" }],
+      false,
+    );
+    for (let i = 0; i < 1001; i++)
+      timeline.reduce(
+        {
+          sessionUpdate: "agent_message",
+          messageId: `trim-${i}`,
+          content: [{ type: "text", text: "next" }],
+        },
+        2,
+      );
+    expect(timeline.imagePayloads()).toEqual([]);
+    timeline.addUserMessage(
+      [{ type: "image", mimeType: "image/png", data: "AAAA" }],
+      false,
+    );
+    timeline.reset();
+    expect(timeline.imagePayloads()).toEqual([]);
+  });
   it("bounds retained activities to the newest 1,000 items", () => {
     const timeline = new TimelineStore();
     for (let index = 0; index < 1_100; index += 1) {

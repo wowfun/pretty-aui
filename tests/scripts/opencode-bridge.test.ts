@@ -1,13 +1,39 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createServer } from "node:net";
-import { resolve } from "node:path";
-import { WebSocket } from "ws";
+import { basename, dirname, join, resolve } from "node:path";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
+import { WebSocket, WebSocketServer } from "ws";
+import { once } from "node:events";
+import { Writable } from "node:stream";
+import { assertPipedChild, stopChild } from "../helpers/process.js";
+import { forwardBridgeInput } from "../../scripts/bridge-input.mjs";
 
 const script = resolve("scripts/opencode-ws-bridge.mjs");
 const agentFixture = resolve("tests/fixtures/opencode-bridge-agent.mjs");
 const children = new Set<ChildProcessWithoutNullStreams>();
 const token = `test-token-${"x".repeat(40)}`;
 const tokenProtocol = `pretty-aui-token.${token}`;
+let agentDirectory: string;
+
+beforeAll(async () => {
+  agentDirectory = await mkdtemp(join(tmpdir(), "pretty-aui bridge-"));
+  await writeFile(
+    join(agentDirectory, "acp"),
+    `import(${JSON.stringify(pathToFileURL(agentFixture).href)});\n`,
+  );
+});
+
+afterAll(async () => {
+  const target = await realpath(agentDirectory);
+  if (
+    dirname(target) !== (await realpath(tmpdir())) ||
+    !basename(target).startsWith("pretty-aui bridge-")
+  )
+    throw new Error("Unexpected fixture cleanup path");
+  await rm(target, { recursive: true, force: true });
+});
 
 afterEach(async () => {
   await Promise.all([...children].map(stopChild));
@@ -15,6 +41,12 @@ afterEach(async () => {
 });
 
 describe("OpenCode WebSocket bridge boundary", () => {
+  it("stops when its parent disconnects before it starts listening", async () => {
+    const port = await unusedPort();
+    const bridge = startBridge(port, token);
+    await expect(stopChild(bridge)).resolves.toEqual({ code: 0, signal: null });
+  });
+
   it("rejects a connection without the per-process token", async () => {
     const port = await unusedPort();
     startBridge(port, token);
@@ -85,7 +117,6 @@ describe("OpenCode WebSocket bridge boundary", () => {
   it("does not expose the bridge token to the spawned OpenCode process", async () => {
     const port = await unusedPort();
     startBridge(port, token, {
-      PRETTY_AUI_OPENCODE: agentFixture,
       PRETTY_AUI_TEST_AGENT_MODE: "report-token",
     });
     await waitForBridge(port);
@@ -98,27 +129,49 @@ describe("OpenCode WebSocket bridge boundary", () => {
   });
 
   it("contains an OpenCode stdin EPIPE without crashing the bridge", async () => {
-    const port = await unusedPort();
-    const bridge = startBridge(port, token, {
-      PRETTY_AUI_OPENCODE: agentFixture,
-      PRETTY_AUI_TEST_AGENT_MODE: "close-stdin",
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    let terminations = 0;
+    server.on("connection", (socket) => {
+      const input = new Writable({
+        write(_chunk, _encoding, callback) {
+          callback(Object.assign(new Error("Broken pipe"), { code: "EPIPE" }));
+        },
+      });
+      forwardBridgeInput(
+        socket,
+        input,
+        () => {
+          terminations++;
+        },
+        1024 * 1024,
+      );
     });
-    await waitForBridge(port);
-    const socket = await openSocket(port);
-    await nextMessage(socket);
-    await new Promise((resolvePromise) => setTimeout(resolvePromise, 50));
-
-    socket.send('{"jsonrpc":"2.0","id":1,"method":"initialize"}');
-
-    const close = await socketClose(socket);
-    expect(close.code).toBe(1011);
-    expect(bridge.exitCode).toBeNull();
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string")
+      throw new Error("No bridge address");
+    const socket = new WebSocket(`ws://127.0.0.1:${address.port}`);
+    try {
+      await once(socket, "open");
+      const closed = socketClose(socket);
+      socket.send('{"jsonrpc":"2.0","id":1,"method":"initialize"}');
+      await expect(closed).resolves.toEqual({
+        code: 1011,
+        reason: "OpenCode input failed",
+      });
+      expect(terminations).toBe(1);
+      expect(server.address()).not.toBeNull();
+    } finally {
+      socket.terminate();
+      await new Promise<void>((resolve, reject) =>
+        server.close((error) => (error ? reject(error) : resolve())),
+      );
+    }
   });
 
   it("closes a slow browser before WebSocket output becomes unbounded", async () => {
     const port = await unusedPort();
     startBridge(port, token, {
-      PRETTY_AUI_OPENCODE: agentFixture,
       PRETTY_AUI_TEST_AGENT_MODE: "flood-stdout",
     });
     await waitForBridge(port);
@@ -134,6 +187,22 @@ describe("OpenCode WebSocket bridge boundary", () => {
 
     await expect(closing).resolves.toMatchObject({ code: 1009 });
   });
+
+  it("waits for its Agent to exit when the parent IPC channel closes", async () => {
+    const port = await unusedPort();
+    const bridge = startBridge(port, token, {
+      PRETTY_AUI_TEST_AGENT_MODE: "report-pid",
+    });
+    await waitForBridge(port);
+    const socket = await openSocket(port);
+    const { pid } = JSON.parse(await nextMessage(socket));
+    expect(Number.isSafeInteger(pid)).toBe(true);
+    expect(() => process.kill(pid, 0)).not.toThrow();
+    const closed = socketClose(socket);
+    await expect(stopChild(bridge)).resolves.toEqual({ code: 0, signal: null });
+    await expect(closed).resolves.toMatchObject({ code: 1001 });
+    expect(() => process.kill(pid, 0)).toThrow();
+  });
 });
 
 function startBridge(
@@ -148,10 +217,13 @@ function startBridge(
       PRETTY_AUI_ACP_PORT: String(port),
       PRETTY_AUI_ACP_TOKEN: bridgeToken,
       PRETTY_AUI_OPENCODE: process.execPath,
+      PRETTY_AUI_LIVE_CWD: agentDirectory,
       ...environment,
     },
-    stdio: "pipe",
+    stdio: ["pipe", "pipe", "pipe", "ipc"],
+    windowsHide: true,
   });
+  assertPipedChild(child);
   children.add(child);
   return child;
 }
@@ -238,15 +310,6 @@ function socketClose(
     });
     socket.once("error", reject);
   });
-}
-
-async function stopChild(child: ChildProcessWithoutNullStreams): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  const exited = new Promise<void>((resolvePromise) =>
-    child.once("exit", () => resolvePromise()),
-  );
-  child.kill("SIGTERM");
-  await exited;
 }
 
 async function unusedPort(): Promise<number> {

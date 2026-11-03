@@ -23,12 +23,12 @@ const liveConfig = {
 let bridge;
 let vite;
 let shuttingDown = false;
+let shutdownPromise;
 
 for (const signal of ["SIGINT", "SIGTERM"]) {
-  process.once(signal, () => {
-    void shutdown(0).then(() => process.exit(0));
-  });
+  process.once(signal, requestShutdown);
 }
+process.once("disconnect", requestShutdown);
 
 try {
   await checkOpenCode();
@@ -38,7 +38,8 @@ try {
     {
       cwd: projectRoot,
       env: { ...process.env, PRETTY_AUI_ACP_TOKEN: bridgeToken },
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["ignore", "pipe", "pipe", "ipc"],
+      windowsHide: true,
     },
   );
   bridge.stdout.pipe(process.stdout);
@@ -132,30 +133,44 @@ function waitForBridge(child, timeout = 10_000) {
 }
 
 async function fail(error) {
+  if (shuttingDown) return shutdownPromise;
   console.error(error instanceof Error ? error.message : error);
   await shutdown(1);
   process.exit(1);
 }
 
-async function shutdown(exitCode) {
-  if (shuttingDown) return;
+function requestShutdown() {
+  void shutdown(0).then(() => process.exit(0));
+}
+
+function shutdown(exitCode) {
+  if (shutdownPromise) return shutdownPromise;
   shuttingDown = true;
   process.exitCode = exitCode;
-  await vite?.close().catch(() => undefined);
-  if (bridge && bridge.exitCode === null && bridge.signalCode === null) {
-    const exited = childResult(bridge);
-    bridge.kill("SIGTERM");
-    const result = await Promise.race([
-      exited,
-      new Promise((resolvePromise) =>
-        setTimeout(() => resolvePromise(undefined), 5_000),
-      ),
-    ]);
-    if (!result && bridge.exitCode === null && bridge.signalCode === null) {
-      bridge.kill("SIGKILL");
-      await exited;
+  shutdownPromise = (async () => {
+    await vite?.close().catch(() => undefined);
+    if (bridge && bridge.exitCode === null && bridge.signalCode === null) {
+      const exited = childResult(bridge);
+      if (bridge.connected) bridge.disconnect();
+      else bridge.kill("SIGTERM");
+      let timer;
+      try {
+        const result = await Promise.race([
+          exited,
+          new Promise((resolvePromise) => {
+            timer = setTimeout(() => resolvePromise(undefined), 10_000);
+          }),
+        ]);
+        if (!result && bridge.exitCode === null && bridge.signalCode === null) {
+          bridge.kill("SIGKILL");
+          await exited;
+        }
+      } finally {
+        clearTimeout(timer);
+      }
     }
-  }
+  })();
+  return shutdownPromise;
 }
 
 function childResult(child) {

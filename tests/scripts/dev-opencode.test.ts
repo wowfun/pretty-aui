@@ -1,23 +1,36 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createServer } from "node:net";
 import { resolve } from "node:path";
+import { tmpdir } from "node:os";
+import {
+  assertPipedChild,
+  stopChild,
+  waitForExit,
+} from "../helpers/process.js";
 
 const script = resolve("scripts/dev-opencode.mjs");
 const children = new Set<ChildProcessWithoutNullStreams>();
 
 afterEach(async () => {
-  await Promise.all(
-    [...children].map(async (child) => {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGTERM");
-        await waitForExit(child).catch(() => undefined);
-      }
-    }),
-  );
+  await Promise.all([...children].map(stopChild));
   children.clear();
 });
 
 describe("OpenCode development command", () => {
+  it("stops when its parent disconnects before startup completes", async () => {
+    const [bridgePort, vitePort] = await unusedPorts(2);
+    const child = startDev(
+      {
+        PRETTY_AUI_ACP_PORT: String(bridgePort),
+        PRETTY_AUI_OPENCODE: process.execPath,
+      },
+      ["--host", "127.0.0.1", "--port", String(vitePort), "--strictPort"],
+    );
+    await expect(stopChild(child)).resolves.toEqual({ code: 0, signal: null });
+    await expect(canListen(bridgePort)).resolves.toBe(true);
+    await expect(canListen(vitePort)).resolves.toBe(true);
+  });
+
   it("starts the live page and releases the bridge port on termination", async () => {
     const [port, vitePort] = await unusedPorts(2);
     const bridgeToken = `dev-token-${"x".repeat(40)}`;
@@ -40,9 +53,30 @@ describe("OpenCode development command", () => {
     expect(html).toContain(bridgeToken);
     expect(html).toContain("pretty-aui-token.");
 
-    child.kill("SIGTERM");
-    await expect(waitForExit(child)).resolves.toMatchObject({ code: 0 });
+    await expect(stopChild(child)).resolves.toEqual({ code: 0, signal: null });
     await expect(canListen(port)).resolves.toBe(true);
+    await expect(canListen(vitePort)).resolves.toBe(true);
+  });
+
+  it("releases managed services after SIGTERM on the parent", async () => {
+    const [bridgePort, vitePort] = await unusedPorts(2);
+    const child = startDev(
+      {
+        PRETTY_AUI_ACP_PORT: String(bridgePort),
+        PRETTY_AUI_OPENCODE: process.execPath,
+      },
+      ["--host", "127.0.0.1", "--port", String(vitePort), "--strictPort"],
+    );
+    await waitForOutput(child, "pretty-aui OpenCode ready:");
+    const exited = waitForExit(child);
+    child.kill("SIGTERM");
+    await expect(exited).resolves.toEqual(
+      process.platform === "win32"
+        ? { code: null, signal: "SIGTERM" }
+        : { code: 0, signal: null },
+    );
+    await expect.poll(() => canListen(bridgePort)).toBe(true);
+    await expect.poll(() => canListen(vitePort)).toBe(true);
   });
 
   it("passes the OpenCode working directory to the live page", async () => {
@@ -61,8 +95,7 @@ describe("OpenCode development command", () => {
     const page = await fetch(`http://127.0.0.1:${vitePort}/`);
     expect(await page.text()).toContain(JSON.stringify(liveCwd).slice(1, -1));
 
-    child.kill("SIGTERM");
-    await expect(waitForExit(child)).resolves.toMatchObject({ code: 0 });
+    await expect(stopChild(child)).resolves.toEqual({ code: 0, signal: null });
   });
 
   it("forwards host and port to the live page server", async () => {
@@ -79,8 +112,7 @@ describe("OpenCode development command", () => {
     expect(output).toContain(`http://127.0.0.1:${vitePort}/`);
     expect(output).not.toContain("live=");
 
-    child.kill("SIGTERM");
-    await expect(waitForExit(child)).resolves.toMatchObject({ code: 0 });
+    await expect(stopChild(child)).resolves.toEqual({ code: 0, signal: null });
   });
 
   it("fails before starting services when OpenCode is unavailable", async () => {
@@ -130,14 +162,13 @@ describe("OpenCode development command", () => {
         PRETTY_AUI_OPENCODE: process.execPath,
       },
       ["--host", "127.0.0.1", "--port", String(vitePort), "--strictPort"],
-      "/tmp",
+      tmpdir(),
     );
 
     const output = await waitForOutput(child, "pretty-aui OpenCode ready:");
     expect(output).toContain(`http://127.0.0.1:${vitePort}/`);
 
-    child.kill("SIGTERM");
-    await expect(waitForExit(child)).resolves.toMatchObject({ code: 0 });
+    await expect(stopChild(child)).resolves.toEqual({ code: 0, signal: null });
   });
 
   it("refuses a non-loopback bridge bind", async () => {
@@ -167,8 +198,10 @@ function startDev(
       NO_COLOR: "1",
       ...environment,
     },
-    stdio: "pipe",
+    stdio: ["pipe", "pipe", "pipe", "ipc"],
+    windowsHide: true,
   });
+  assertPipedChild(child);
   children.add(child);
   return child;
 }
@@ -225,31 +258,6 @@ function captureOutput(child: ChildProcessWithoutNullStreams): {
       return output;
     },
   };
-}
-
-function waitForExit(
-  child: ChildProcessWithoutNullStreams,
-  timeout = 5_000,
-): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
-  if (child.exitCode !== null || child.signalCode !== null) {
-    return Promise.resolve({ code: child.exitCode, signal: child.signalCode });
-  }
-  return new Promise((resolvePromise, reject) => {
-    const timer = setTimeout(() => {
-      cleanup();
-      reject(new Error("Timed out waiting for development command to exit"));
-    }, timeout);
-    const exited = (code: number | null, signal: NodeJS.Signals | null) => {
-      cleanup();
-      children.delete(child);
-      resolvePromise({ code, signal });
-    };
-    const cleanup = () => {
-      clearTimeout(timer);
-      child.off("exit", exited);
-    };
-    child.once("exit", exited);
-  });
 }
 
 async function unusedPort(): Promise<number> {

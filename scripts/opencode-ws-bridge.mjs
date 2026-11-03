@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { WebSocket, WebSocketServer } from "ws";
+import { forwardBridgeInput } from "./bridge-input.mjs";
 
 const host = process.env.PRETTY_AUI_ACP_HOST ?? "127.0.0.1";
 const port = Number(process.env.PRETTY_AUI_ACP_PORT ?? 7331);
@@ -74,6 +75,7 @@ server.on("connection", (socket) => {
     cwd,
     env: childEnvironment,
     stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
   });
   children.add(child);
   let stdout = "";
@@ -106,11 +108,12 @@ server.on("connection", (socket) => {
   child.stderr.on("data", (chunk) =>
     process.stderr.write(`[opencode:${child.pid}] ${chunk}`),
   );
-  child.stdin.on("error", () => {
-    if (socket.readyState === WebSocket.OPEN)
-      socket.close(1011, "OpenCode input failed");
-    terminateChild(child);
-  });
+  forwardBridgeInput(
+    socket,
+    child.stdin,
+    () => terminateChild(child),
+    maxStdinBuffer,
+  );
   child.on("exit", (code, signal) => {
     children.delete(child);
     if (socket.readyState === WebSocket.OPEN)
@@ -121,29 +124,6 @@ server.on("connection", (socket) => {
     console.error(`Unable to start OpenCode: ${error.message}`);
     if (socket.readyState === WebSocket.OPEN)
       socket.close(1011, "Unable to start OpenCode");
-  });
-  socket.on("message", (data, binary) => {
-    if (binary) {
-      socket.close(1003, "ACP requires JSON text frames");
-      return;
-    }
-    const text = data.toString();
-    if (
-      Buffer.byteLength(text) + 1 + child.stdin.writableLength >
-      maxStdinBuffer
-    ) {
-      socket.close(1009, "ACP input exceeded the bridge buffer limit");
-      terminateChild(child);
-      return;
-    }
-    try {
-      const value = JSON.parse(text);
-      if ((!value || typeof value !== "object") && !Array.isArray(value))
-        throw new Error("not an object");
-      child.stdin.write(`${text}\n`);
-    } catch {
-      socket.close(1007, "Invalid ACP JSON");
-    }
   });
   socket.on("close", () => terminateChild(child));
   socket.on("error", () => terminateChild(child));
@@ -156,15 +136,32 @@ server.on("listening", () => {
 });
 server.on("error", (error) => {
   console.error(error);
-  process.exitCode = 1;
+  requestShutdown(1);
 });
 
-for (const signal of ["SIGINT", "SIGTERM"]) {
-  process.once(signal, () => {
+let shutdownPromise;
+for (const signal of ["SIGINT", "SIGTERM"])
+  process.once(signal, () => requestShutdown(0));
+process.once("disconnect", () => requestShutdown(0));
+
+function requestShutdown(exitCode) {
+  if (shutdownPromise) return;
+  shutdownPromise = (async () => {
+    const stopping = [...children].map(terminateChild);
     for (const socket of server.clients) socket.close(1001, "Bridge stopping");
-    for (const child of children) terminateChild(child);
-    server.close(() => process.exit(0));
-  });
+    const timer = setTimeout(() => {
+      for (const socket of server.clients) socket.terminate();
+    }, 1_000);
+    try {
+      await Promise.all([
+        ...stopping,
+        new Promise((resolve) => server.close(resolve)),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+    process.exit(exitCode);
+  })();
 }
 
 function tokenFromProtocols(header) {
@@ -219,26 +216,31 @@ function displayHost(value) {
   return value.includes(":") ? `[${value}]` : value;
 }
 
-const terminatingChildren = new WeakSet();
+const terminatingChildren = new WeakMap();
 
 function terminateChild(child) {
-  if (
-    terminatingChildren.has(child) ||
-    child.exitCode !== null ||
-    child.signalCode !== null
-  ) {
-    return;
-  }
-  terminatingChildren.add(child);
+  const pending = terminatingChildren.get(child);
+  if (pending) return pending;
+  if (child.exitCode !== null || child.signalCode !== null)
+    return Promise.resolve();
+  const stopped = new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null)
+        child.kill("SIGKILL");
+    }, 5_000);
+    timer.unref();
+    const cleanup = () => {
+      clearTimeout(timer);
+      child.off("exit", cleanup);
+      child.off("error", cleanup);
+      resolve();
+    };
+    child.once("exit", cleanup);
+    child.once("error", cleanup);
+  });
+  terminatingChildren.set(child, stopped);
   child.kill("SIGTERM");
-  const timer = setTimeout(() => {
-    if (child.exitCode === null && child.signalCode === null)
-      child.kill("SIGKILL");
-  }, 5_000);
-  timer.unref();
-  const cleanup = () => clearTimeout(timer);
-  child.once("exit", cleanup);
-  child.once("error", cleanup);
+  return stopped;
 }
 
 function positiveInteger(value, fallback) {

@@ -234,6 +234,14 @@ subprotocol before upgrade; that bridge-only credential is removed from the
 spawned agent environment. It requires both a loopback TCP peer and a loopback
 or explicitly allowed browser Origin, rejects non-loopback binds, and bounds
 connections, frames, subprocess pipes, and WebSocket output buffers.
+Development processes treat loss of their parent IPC channel as a graceful
+shutdown request. The Vite launcher owns the bridge's IPC lifetime and waits
+for its exit, with bounded forced termination as a fallback. Graceful shutdown
+closes Vite, bridge sockets, and Agent children before returning success.
+POSIX signal handlers and terminal Ctrl+C enter the same cleanup path; Windows
+programmatic SIGTERM is forced termination and is not a graceful-shutdown
+interface. Synthetic Agent tests launch Node directly rather than relying on
+executable script shebangs.
 
 ## Source and generated output
 

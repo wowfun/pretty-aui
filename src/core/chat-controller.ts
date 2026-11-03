@@ -769,6 +769,16 @@ class DefaultChatController implements ChatController, ProtocolSink {
 
   onDisconnect(): void {
     if (this.#destroyed) return;
+    if (!this.#driver && this.#connecting) {
+      const generation = this.#connectionGeneration;
+      void this.#connecting.then(
+        () => {
+          if (this.#isConnectionCurrent(generation)) this.onDisconnect();
+        },
+        () => undefined,
+      );
+      return;
+    }
     this.#resolveInteractions();
     this.#fail(
       new PrettyAuiError("CONNECTION_CLOSED", "The ACP connection closed", {

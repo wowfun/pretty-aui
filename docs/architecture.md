@@ -111,6 +111,15 @@ layout, or portals an outer sidebar. Manual assembly is specified in
 
 Controller construction may connect without creating a session, create a new
 session, or open a named session. The default remains new-session creation.
+Protocol adapters classify their own initialization cleanup as client-initiated
+closure. Automatic v2-to-v1 fallback stays in the connecting state while it
+opens a fresh v1 transport; closing the abandoned probe does not publish a
+disconnect error. Failed initialization retains its structured rejection or
+validation error. Transport death before initialization completes is reported
+once as a retryable initialization failure; only an initialized driver's
+unexpected transport closure publishes a disconnect error.
+A transport close racing driver publication remains a connection error after
+readiness settles, rather than being overwritten by the ready state.
 An Agent JSON-RPC rejection of session creation/opening crosses the adapter as
 a structured `SESSION_REJECTED` error with the owning `session/new` or
 `session/open` phase, so hosts can distinguish a stale saved session from

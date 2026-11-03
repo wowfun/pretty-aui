@@ -46,6 +46,8 @@ export interface FakeAgentHarnessOptions {
   readonly afterThoughtDelayMs?: number | undefined;
   readonly afterSubagentDelayMs?: number | undefined;
   readonly beforeInitialize?: (() => Promise<void>) | undefined;
+  readonly initializeProtocolVersion?: AcpProtocolVersion | undefined;
+  readonly omitSessionCapability?: boolean | undefined;
   readonly beforeNewSession?: ((ordinal: number) => Promise<void>) | undefined;
   readonly beforeListSessions?:
     ((ordinal: number) => Promise<void>) | undefined;
@@ -124,7 +126,7 @@ export function createV1Harness(
     .onRequest(v1.methods.agent.initialize, async () => {
       await options.beforeInitialize?.();
       return {
-        protocolVersion: 1,
+        protocolVersion: options.initializeProtocolVersion ?? 1,
         agentInfo: {
           name: "fixture-agent",
           title: "Fixture Agent",
@@ -743,6 +745,8 @@ export function createV2Harness(
   options: Pick<
     FakeAgentHarnessOptions,
     | "beforeElicitationComplete"
+    | "beforeInitialize"
+    | "omitSessionCapability"
     | "beforeListSessions"
     | "beforePromptAck"
     | "cancelIdleDelayMs"
@@ -758,6 +762,14 @@ export function createV2Harness(
     | "v2ReplayUserContent"
   > = {},
 ): FakeAgentHarness {
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  const schedule = (callback: () => void, milliseconds: number) => {
+    const timer = setTimeout(() => {
+      timers.delete(timer);
+      callback();
+    }, milliseconds);
+    timers.add(timer);
+  };
   const prompts: { sessionId: string; prompt: readonly ContentBlock[] }[] = [];
   const elicitationResponses: unknown[] = [];
   const listSessionCursors: (string | undefined)[] = [];
@@ -809,18 +821,33 @@ export function createV2Harness(
   };
   const app = v2
     .agent({ name: "pretty-aui-test-v2" })
-    .onRequest(v2.methods.agent.initialize, () => ({
-      protocolVersion: 2,
-      info: { name: "fixture-v2", title: "Fixture Agent v2", version: "2.0.0" },
-      capabilities: {
-        session: {
-          delete: {},
-          additionalDirectories: {},
-          prompt: { image: {}, audio: {}, embeddedContext: {} },
-          mcp: { stdio: {}, http: {} },
+    .onRequest(v2.methods.agent.initialize, async () => {
+      await options.beforeInitialize?.();
+      return {
+        protocolVersion: 2,
+        info: {
+          name: "fixture-v2",
+          title: "Fixture Agent v2",
+          version: "2.0.0",
         },
-      },
-    }))
+        capabilities: {
+          ...(options.omitSessionCapability
+            ? {}
+            : {
+                session: {
+                  delete: {},
+                  additionalDirectories: {},
+                  prompt: {
+                    image: {},
+                    audio: {},
+                    embeddedContext: {},
+                  },
+                  mcp: { stdio: {}, http: {} },
+                },
+              }),
+        },
+      };
+    })
     .onRequest(v2.methods.agent.auth.logout, () => undefined)
     .onRequest(v2.methods.agent.session.new, ({ params }) => {
       const sessionId = `v2-session-${++sessionCounter}`;
@@ -946,7 +973,7 @@ export function createV2Harness(
         });
         return;
       }
-      setTimeout(() => {
+      schedule(() => {
         void (async () => {
           await client.notify(v2.methods.client.session.update, {
             sessionId: params.sessionId,
@@ -1009,7 +1036,7 @@ export function createV2Harness(
           },
         });
       if (options.cancelIdleDelayMs !== undefined) {
-        setTimeout(() => void notifyIdle(), options.cancelIdleDelayMs);
+        schedule(() => void notifyIdle(), options.cancelIdleDelayMs);
       } else {
         void notifyIdle();
       }
@@ -1018,6 +1045,10 @@ export function createV2Harness(
     elicitationResponses,
     listSessionCursors,
     configUpdates,
+    dispose: () => {
+      for (const timer of timers) clearTimeout(timer);
+      timers.clear();
+    },
   });
 }
 
@@ -1038,6 +1069,7 @@ function harnessFor(
     readonly loadSessionRequests?: number;
     readonly requestStandaloneElicitation?:
       (() => Promise<unknown>) | undefined;
+    readonly dispose?: (() => void) | undefined;
   } = {},
 ): FakeAgentHarness {
   const attempts: { protocol: AcpProtocolVersion; attempt: number }[] = [];
@@ -1116,6 +1148,7 @@ function harnessFor(
       );
     },
     async close() {
+      observations.dispose?.();
       for (const connection of connections) connection.close();
       await Promise.allSettled(
         connections.map((connection) => connection.closed),

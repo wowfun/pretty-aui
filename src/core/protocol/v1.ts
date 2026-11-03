@@ -135,9 +135,9 @@ export async function connectV1(
   }
 
   const connection = app.connect(options.stream as acp.Stream);
-  let closedByClient = false;
+  let reportDisconnect = false;
   void connection.closed.then(() => {
-    if (!closedByClient) sink.onDisconnect();
+    if (reportDisconnect) sink.onDisconnect();
   });
 
   let response: acp.InitializeResponse;
@@ -162,6 +162,7 @@ export async function connectV1(
         elicitation: { form: {}, url: {} },
       },
     });
+    if (connection.signal.aborted) throw connection.signal.reason;
   } catch (error) {
     connection.close(error);
     throw new PrettyAuiError(
@@ -213,9 +214,11 @@ export async function connectV1(
     },
   };
 
-  return new V1Driver(connection, initialization, sink, host, () => {
-    closedByClient = true;
+  const driver = new V1Driver(connection, initialization, sink, host, () => {
+    reportDisconnect = false;
   });
+  reportDisconnect = true;
+  return driver;
 }
 
 class V1Driver implements ProtocolDriver {

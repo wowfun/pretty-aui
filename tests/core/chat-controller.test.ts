@@ -1,12 +1,17 @@
 import { createChat } from "../../src/core/index.js";
 import type {
   ChatEvent,
+  ChatSnapshot,
   ContextItem,
   ContextProvider,
   ContextRequest,
   ContextSelectionItem,
 } from "../../src/core/index.js";
-import { createV1Harness, createV2Harness } from "../helpers/agents.js";
+import {
+  createV1Harness,
+  createV2Harness,
+  type FakeAgentHarness,
+} from "../helpers/agents.js";
 
 const DECOY_ENVELOPE_TOKEN = "11111111111111111111111111111111";
 const CURRENT_ENVELOPE_TOKEN = "22222222222222222222222222222222";
@@ -1218,24 +1223,28 @@ describe("ChatController protocol interface", () => {
     await harness.close();
   });
 
-  it("moves to a retryable error when the active transport disconnects", async () => {
-    const harness = createV1Harness();
-    const controller = createChat({
-      connector: harness.connector,
-      session: { cwd: "/workspace" },
-    });
-    await controller.ready;
+  it.each([1, 2] as const)(
+    "moves to a retryable error when the active v%i transport disconnects",
+    async (protocol) => {
+      const harness = protocol === 1 ? createV1Harness() : createV2Harness();
+      const controller = createChat({
+        connector: harness.connector,
+        protocol,
+        session: { cwd: "/workspace" },
+      });
+      await controller.ready;
 
-    await harness.disconnect();
+      await harness.disconnect();
 
-    await waitFor(() => controller.getSnapshot().phase === "error");
-    expect(controller.getSnapshot().error).toMatchObject({
-      code: "CONNECTION_CLOSED",
-      retryable: true,
-    });
-    await controller.destroy();
-    await harness.close();
-  });
+      await waitFor(() => controller.getSnapshot().phase === "error");
+      expect(controller.getSnapshot().error).toMatchObject({
+        code: "CONNECTION_CLOSED",
+        retryable: true,
+      });
+      await controller.destroy();
+      await harness.close();
+    },
+  );
 
   it("isolates throwing snapshot subscribers during notification fan-out", async () => {
     const harness = createV1Harness();
@@ -3974,23 +3983,237 @@ describe("ChatController protocol interface", () => {
     }
   });
 
-  it("uses a fresh v1 connection when auto negotiation selects v1", async () => {
+  it("uses a fresh v1 connection without transient errors when auto negotiation selects v1", async () => {
     const harness = createV1Harness();
+    const events: ChatEvent[] = [];
     const controller = createChat({
       connector: harness.connector,
       protocol: "auto",
       session: { cwd: "/workspace" },
+      onEvent: (event) => events.push(event),
     });
-    await controller.ready;
-    expect(controller.getSnapshot().protocolVersion).toBe(1);
+    const snapshots: ChatSnapshot[] = [controller.getSnapshot()];
+    const unsubscribe = controller.subscribe(() =>
+      snapshots.push(controller.getSnapshot()),
+    );
+    try {
+      await controller.ready;
+      expect(controller.getSnapshot()).toMatchObject({
+        protocolVersion: 1,
+        phase: "idle",
+      });
+      expect(harness.attempts).toEqual([
+        { protocol: 2, attempt: 1 },
+        { protocol: 1, attempt: 2 },
+      ]);
+      expect(
+        snapshots.filter(
+          (snapshot) => snapshot.phase === "error" || snapshot.error,
+        ),
+      ).toEqual([]);
+      expect(events.filter((event) => event.type === "error")).toEqual([]);
+    } finally {
+      unsubscribe();
+      await controller.destroy();
+      await harness.close();
+    }
+  });
+
+  it.each([1, 2] as const)(
+    "connects directly to v%i without publishing errors",
+    async (protocol) => {
+      const harness = protocol === 1 ? createV1Harness() : createV2Harness();
+      const events: ChatEvent[] = [];
+      const controller = createChat({
+        connector: harness.connector,
+        protocol,
+        session: { cwd: "/workspace" },
+        onEvent: (event) => events.push(event),
+      });
+      try {
+        await controller.ready;
+        expect(controller.getSnapshot()).toMatchObject({
+          phase: "idle",
+          protocolVersion: protocol,
+        });
+        expect(harness.attempts).toEqual([{ protocol, attempt: 1 }]);
+        expect(events.filter((event) => event.type === "error")).toEqual([]);
+      } finally {
+        await controller.destroy();
+        await harness.close();
+      }
+    },
+  );
+
+  it.each([1, 2] as const)(
+    "preserves v%i initialization rejection without a cleanup disconnect",
+    async (protocol) => {
+      const beforeInitialize = async () => {
+        throw new Error("Fixture initialization rejected");
+      };
+      const harness =
+        protocol === 1
+          ? createV1Harness({ beforeInitialize })
+          : createV2Harness(0, { beforeInitialize });
+      await expectInitializationFailure(
+        harness,
+        protocol,
+        "INITIALIZE_REJECTED",
+      );
+    },
+  );
+
+  it.each([1, 2] as const)(
+    "reports transport death during v%i initialization only once",
+    async (protocol) => {
+      const gate = deferred<void>();
+      let initializing = false;
+      const beforeInitialize = () => {
+        initializing = true;
+        return gate.promise;
+      };
+      const harness =
+        protocol === 1
+          ? createV1Harness({ beforeInitialize })
+          : createV2Harness(0, { beforeInitialize });
+      const events: ChatEvent[] = [];
+      const controller = createChat({
+        connector: harness.connector,
+        protocol,
+        session: { cwd: "/workspace" },
+        onEvent: (event) => events.push(event),
+      });
+      try {
+        await waitFor(() => initializing);
+        await harness.disconnect();
+        await expect(controller.ready).rejects.toMatchObject({
+          code: "INITIALIZE_REJECTED",
+          phase: "initialize",
+          retryable: true,
+        });
+        await harness.close();
+        expect(controller.getSnapshot()).toMatchObject({
+          phase: "error",
+          error: { code: "INITIALIZE_REJECTED", retryable: true },
+        });
+        expect(
+          events
+            .filter((event) => event.type === "error")
+            .map((event) => event.error.code),
+        ).toEqual(["INITIALIZE_REJECTED"]);
+      } finally {
+        gate.resolve();
+        await controller.destroy();
+        await harness.close();
+      }
+    },
+  );
+
+  it.each([1, 2] as const)(
+    "retains a v%i transport error that races driver publication",
+    async (protocol) => {
+      const harness = protocol === 1 ? createV1Harness() : createV2Harness();
+      const events: ChatEvent[] = [];
+      const controller = createChat({
+        connector: {
+          async open(request) {
+            const stream = await harness.connector.open(request);
+            const reader = stream.readable.getReader();
+            return {
+              writable: stream.writable,
+              readable: new ReadableStream({
+                async start(output) {
+                  try {
+                    const first = await reader.read();
+                    if (!first.done) output.enqueue(first.value);
+                    output.close();
+                  } finally {
+                    reader.releaseLock();
+                  }
+                },
+              }),
+            };
+          },
+        },
+        protocol,
+        initialSession: { type: "none" },
+        session: { cwd: "/workspace" },
+        onEvent: (event) => events.push(event),
+      });
+      try {
+        await controller.ready;
+        await harness.close();
+        expect(
+          events
+            .filter((event) => event.type === "error")
+            .map((event) => event.error.code),
+        ).toEqual(["CONNECTION_CLOSED"]);
+        expect(controller.getSnapshot().phase).toBe("error");
+      } finally {
+        await controller.destroy();
+        await harness.close();
+      }
+    },
+  );
+
+  it("preserves a v1 protocol mismatch without a cleanup disconnect", async () => {
+    const harness = createV1Harness({ initializeProtocolVersion: 2 });
+    await expectInitializationFailure(harness, 1, "PROTOCOL_VERSION_MISMATCH");
+  });
+
+  it("preserves a missing v2 session capability without a cleanup disconnect", async () => {
+    const harness = createV2Harness(0, { omitSessionCapability: true });
+    await expectInitializationFailure(harness, 2, "CAPABILITY_REQUIRED");
+  });
+
+  it("reports a rejected v1 fallback without an abandoned-probe disconnect", async () => {
+    let initializations = 0;
+    const harness = createV1Harness({
+      beforeInitialize: async () => {
+        if (++initializations === 2)
+          throw new Error("Fallback initialization rejected");
+      },
+    });
+    await expectInitializationFailure(harness, "auto", "INITIALIZE_REJECTED");
     expect(harness.attempts).toEqual([
       { protocol: 2, attempt: 1 },
       { protocol: 1, attempt: 2 },
     ]);
-    await controller.destroy();
-    await harness.close();
   });
 });
+
+async function expectInitializationFailure(
+  harness: FakeAgentHarness,
+  protocol: 1 | 2 | "auto",
+  code: string,
+): Promise<void> {
+  const events: ChatEvent[] = [];
+  const controller = createChat({
+    connector: harness.connector,
+    protocol,
+    session: { cwd: "/workspace" },
+    onEvent: (event) => events.push(event),
+  });
+  try {
+    await expect(controller.ready).rejects.toMatchObject({
+      code,
+      phase: "initialize",
+    });
+    await harness.close();
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: "error",
+      error: { code },
+    });
+    expect(
+      events
+        .filter((event) => event.type === "error")
+        .map((event) => event.error.code),
+    ).toEqual([code]);
+  } finally {
+    await controller.destroy();
+    await harness.close();
+  }
+}
 
 async function waitFor(
   condition: () => boolean,

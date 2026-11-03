@@ -76,10 +76,10 @@ export async function connectV2(
     });
 
   const connection = app.connect(options.stream as acp.Stream);
-  let closedByClient = false;
+  let reportDisconnect = false;
   void connection.closed.then(() => {
     driver?.handleClose();
-    if (!closedByClient) sink.onDisconnect();
+    if (reportDisconnect) sink.onDisconnect();
   });
 
   let response: acp.InitializeResponse;
@@ -98,6 +98,7 @@ export async function connectV2(
         elicitation: { form: {}, url: {} },
       },
     });
+    if (connection.signal.aborted) throw connection.signal.reason;
   } catch (error) {
     connection.close(error);
     throw new PrettyAuiError(
@@ -156,8 +157,9 @@ export async function connectV2(
     },
   };
   driver = new V2Driver(connection, initialization, options.host, () => {
-    closedByClient = true;
+    reportDisconnect = false;
   });
+  reportDisconnect = true;
   return driver;
 }
 

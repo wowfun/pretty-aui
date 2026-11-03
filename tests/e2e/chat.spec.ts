@@ -27,7 +27,19 @@ test("uses one Composer context playground with the fixture source fixed", async
   ]);
   expect(stageBox?.width).toBe(rootBox?.width);
 
-  await page.getByRole("button", { name: "Add context" }).click();
+  const composer = page.getByLabel("Ask anything…");
+  await composer.fill("Keep the draft while choosing context.");
+  const add = page.getByRole("button", { name: "Add to message", exact: true });
+  await expect(add).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "Add context" })).toHaveCount(
+    0,
+  );
+  await add.click();
+  await page
+    .getByRole("menuitem", { name: "Add context", exact: true })
+    .click();
+  await expect(page.getByRole("menu")).toHaveCount(0);
+  await expect(composer).toHaveValue("Keep the draft while choosing context.");
   await expect(
     page.locator('[data-pretty-aui-slot="composer-context-item"]'),
   ).toHaveCount(3);
@@ -59,7 +71,6 @@ test("uses one Composer context playground with the fixture source fixed", async
     page.locator('[data-pretty-aui-slot="composer-context-item"]'),
   ).toHaveCount(2);
 
-  const composer = page.getByLabel("Ask anything…");
   await composer.fill("Review the selected evidence.");
   await composer.press("Enter");
   await expect(page.locator('[data-kind="context"]')).toHaveCount(2);

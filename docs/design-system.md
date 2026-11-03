@@ -217,9 +217,12 @@ authentication request, or error, it occupies the hero position. Once any of
 those exists, it docks at the bottom without becoming a viewport-level fixed
 element.
 
-The input grows to a bounded height and then scrolls. Context chips sit above
-the draft in a wrapping, bounded region. Configuration stays at the leading
-edge of the action row; send or stop occupies the trailing circular action.
+The input grows to a bounded height and then scrolls. ContextProvider chips sit
+above the draft in a wrapping, bounded region. The single `+` menu leads the
+action row and contains image, command, host, and optional context-add actions;
+chips retain their individual remove controls. Configuration shares that row,
+and send or stop occupies the trailing circular action. Menu groups and focus
+behavior follow [Composer actions](composition.md#composer-actions).
 Configuration selects use plain text and a disclosure arrow without an
 enclosing border. Keyboard focus uses a neutral surface tint without changing
 the text color, adding decoration, or restoring a control frame. Their raised

@@ -4,8 +4,13 @@ import { readFile, readdir } from "node:fs/promises";
 
 const dist = new URL("../dist/", import.meta.url);
 const before = await snapshot(dist);
-const command = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
-const child = spawn(command, ["build"], { stdio: "inherit" });
+const packageManager = process.env.npm_execpath;
+if (!packageManager)
+  throw new Error("Run this check through pnpm run check:build");
+const child = spawn(process.execPath, [packageManager, "run", "build"], {
+  stdio: "inherit",
+  windowsHide: true,
+});
 const result = await new Promise((resolvePromise) => {
   child.once("error", (error) => resolvePromise({ error }));
   child.once("exit", (code, signal) => resolvePromise({ code, signal }));

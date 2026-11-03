@@ -38,9 +38,6 @@ const expectedModules = [
   "standalone.d.ts.map",
   "standalone/pretty-aui.js",
   "standalone/pretty-aui.js.map",
-  "standalone/chunks/types.js",
-  "standalone/chunks/v2.js",
-  "standalone/chunks/v2.js.map",
   "standalone/LICENSE",
   "standalone/THIRD_PARTY_LICENSES.txt",
 ];
@@ -114,6 +111,17 @@ for (const [path, source] of coreSources) {
   assert.doesNotMatch(source, /from ["']react(?:\/|["'])/, path);
 }
 
+for (const [path, source] of await javascriptSources(
+  new URL("standalone/", dist),
+)) {
+  await access(new URL(`${path}.map`));
+  for (const match of source.matchAll(
+    /(?:from\s*|import\s*\()\s*["'](\.[^"']+)["']/g,
+  )) {
+    await access(new URL(match[1], path));
+  }
+}
+
 console.log("Distribution smoke check passed");
 
 async function assertMissing(path) {
@@ -135,7 +143,7 @@ async function javascriptSources(directory) {
     );
     if (entry.isDirectory()) result.push(...(await javascriptSources(url)));
     else if (entry.name.endsWith(".js"))
-      result.push([url.pathname, await readFile(url, "utf8")]);
+      result.push([url.href, await readFile(url, "utf8")]);
   }
   return result;
 }

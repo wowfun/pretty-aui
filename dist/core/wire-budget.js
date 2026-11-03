@@ -37,4 +37,11 @@ export function utf8StringWithinBudget(value, limit) {
     }
     return true;
 }
+export function effectiveMessageBudget(value) {
+    if (value === undefined)
+        return MAX_WIRE_MESSAGE_BYTES;
+    if (!Number.isSafeInteger(value) || value <= 0)
+        throw new RangeError("maxMessageBytes must be a positive safe integer");
+    return value;
+}
 //# sourceMappingURL=wire-budget.js.map

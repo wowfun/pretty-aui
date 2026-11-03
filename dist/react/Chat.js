@@ -1,4 +1,8 @@
 import { Fragment as _Fragment, jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
+import { ComposerImages } from "./ComposerImages.js";
+import { EMPTY_DRAFT, MAX_DRAFT_IMAGE_BYTES, imageBytes, } from "../core/composer.js";
+import { ComposerMenu } from "./ComposerMenu.js";
+import { ImageInputError, readComposerImages } from "./composer-images.js";
 import DOMPurify from "isomorphic-dompurify";
 import { Marked, Renderer } from "marked";
 import { Component, createContext, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, } from "react";
@@ -11,6 +15,8 @@ const ChatContext = createContext(undefined);
 const controllerKeys = new WeakMap();
 let controllerKeyCounter = 0;
 const CONNECTING_SNAPSHOT = {
+    draft: EMPTY_DRAFT,
+    promptCapabilities: { image: false, audio: false, embeddedContext: false },
     phase: "connecting",
     loadedSessions: [],
     sessionTrail: [],
@@ -35,6 +41,19 @@ const CONNECTING_SNAPSHOT = {
     },
 };
 const CONNECTING_CONTROLLER = {
+    setDraft() { },
+    appendDraft() { },
+    addDraftImages() { },
+    removeDraftImage() { },
+    selectCommand() { },
+    recoverDraft() { },
+    getComposerActions: () => [],
+    async runComposerAction() {
+        return false;
+    },
+    sendDraft() {
+        throw new Error("The chat session is still connecting");
+    },
     ready: new Promise(() => undefined),
     getSnapshot: () => CONNECTING_SNAPSHOT,
     subscribe: () => () => undefined,
@@ -580,6 +599,8 @@ function ContentView({ block, labels, }) {
     if (markdownHtml !== undefined) {
         return (_jsx("div", { className: "paui-markdown", dangerouslySetInnerHTML: { __html: markdownHtml } }));
     }
+    if (block.type === "image_unavailable")
+        return (_jsx("span", { title: labels.imageUnavailableDetails, children: labels.imageUnavailable }));
     if (block.type === "image" &&
         typeof block.data === "string" &&
         typeof block.mimeType === "string" &&
@@ -635,7 +656,7 @@ function ToolContentView({ value, labels, }) {
 /** Renders draft entry, commands, context, configuration, send, and cancel. */
 export function ChatComposer() {
     const { controller, snapshot, labels, runAction, ids } = useChatContext("ChatComposer");
-    const [value, setValue] = useState("");
+    const value = snapshot.draft.text;
     const [commandIndex, setCommandIndex] = useState(0);
     const [commandsDismissed, setCommandsDismissed] = useState(false);
     const composingRef = useRef(false);
@@ -643,27 +664,39 @@ export function ChatComposer() {
     const composerCardRef = useRef(null);
     const commandsRef = useRef(null);
     const sessionKey = sessionCacheKey(snapshot);
-    const sessionRef = useRef(sessionKey);
-    const draftsRef = useRef(new Map());
+    const fileRef = useRef(null);
+    const [mounted, setMounted] = useState(false);
+    useEffect(() => {
+        setMounted(true);
+    }, []);
+    const imageOwnerRef = useRef(0);
+    useLayoutEffect(() => {
+        imageOwnerRef.current++;
+        return () => {
+            imageOwnerRef.current++;
+        };
+    }, [sessionKey]);
+    const addImages = (files) => runAction(async () => {
+        const owner = snapshot.sessionInstanceId;
+        const generation = imageOwnerRef.current;
+        if (!snapshot.promptCapabilities.image)
+            throw new Error(labels.imagesUnsupported);
+        const images = await readComposerImages(files, controller.getSnapshot().draft.images).catch((error) => {
+            if (error instanceof ImageInputError)
+                throw new Error(labels.imageError(error.issue));
+            throw error;
+        });
+        if (owner !== controller.getSnapshot().sessionInstanceId ||
+            imageOwnerRef.current !== generation)
+            return;
+        controller.addDraftImages(images);
+    });
     const placement = snapshot.activities.some((activity) => activity.type !== "notice") ||
         snapshot.interactions.length ||
         snapshot.phase === "auth_required" ||
         snapshot.error
         ? "docked"
         : "hero";
-    useEffect(() => {
-        if (sessionRef.current !== sessionKey) {
-            const previousSessionKey = sessionRef.current;
-            draftsRef.current.set(previousSessionKey, value);
-            sessionRef.current = sessionKey;
-            let restored = draftsRef.current.get(sessionKey);
-            if (previousSessionKey === undefined && restored === undefined) {
-                restored = value;
-                draftsRef.current.set(sessionKey, value);
-            }
-            setValue(restored ?? "");
-        }
-    }, [sessionKey, value]);
     useLayoutEffect(() => {
         const textarea = textareaRef.current;
         if (!textarea)
@@ -671,45 +704,31 @@ export function ChatComposer() {
         textarea.style.height = "0px";
         textarea.style.height = `${Math.min(textarea.scrollHeight, 336)}px`;
     }, [placement, value]);
-    const disabled = !snapshot.sessionId ||
+    const unavailable = !snapshot.sessionId ||
         snapshot.phase === "connecting" ||
         snapshot.phase === "auth_required" ||
         snapshot.phase === "closed";
+    const disabled = unavailable || snapshot.draft.locked;
     const running = snapshot.phase === "running" ||
         snapshot.phase === "awaiting_user" ||
         snapshot.phase === "cancelling";
     const submit = () => {
-        const prompt = value.trim();
-        if (!prompt || disabled || running)
+        if ((!value.trim() && !snapshot.draft.images.length) || disabled || running)
             return;
-        const ownerSessionKey = sessionKey;
-        draftsRef.current.set(ownerSessionKey, "");
-        setValue("");
         setCommandsDismissed(true);
-        try {
-            const turn = controller.send(prompt);
-            void turn.done.catch(() => {
-                if (!draftsRef.current.get(ownerSessionKey)) {
-                    draftsRef.current.set(ownerSessionKey, prompt);
-                    if (sessionRef.current === ownerSessionKey)
-                        setValue(prompt);
-                }
-            });
-        }
-        catch {
-            draftsRef.current.set(ownerSessionKey, prompt);
-            if (sessionRef.current === ownerSessionKey)
-                setValue(prompt);
-        }
+        runAction(async () => {
+            await controller.sendDraft().done;
+        });
     };
-    const matchingCommands = value.startsWith("/") && !/\s/.test(value.slice(1)) && !commandsDismissed
+    const matchingCommands = !snapshot.draft.locked &&
+        value.startsWith("/") &&
+        !/\s/.test(value.slice(1)) &&
+        !commandsDismissed
         ? snapshot.commands.filter((command) => command.name.startsWith(value.slice(1).split(/\s/, 1)[0] ?? ""))
         : [];
     const selectedCommandIndex = Math.min(commandIndex, Math.max(0, matchingCommands.length - 1));
     const chooseCommand = (name) => {
-        const command = `/${name} `;
-        draftsRef.current.set(sessionKey, command);
-        setValue(command);
+        controller.setDraft(`/${name} `);
         setCommandsDismissed(true);
         textareaRef.current?.focus();
     };
@@ -794,20 +813,49 @@ export function ChatComposer() {
                 option.offsetTop + option.offsetHeight - listbox.clientHeight;
         }
     }, [commandsId, matchingCommands.length, selectedCommandIndex]);
-    return (_jsxs("footer", { className: "paui-composer-wrap", "data-pretty-aui-slot": "composer", "data-placement": placement, children: [matchingCommands.length ? (_jsx("div", { ref: commandsRef, className: "paui-commands", role: "listbox", id: commandsId, "aria-label": labels.commands, children: matchingCommands.map((command, index) => (_jsxs("button", { type: "button", id: `${commandsId}-${index}`, role: "option", "aria-selected": index === selectedCommandIndex, onMouseDown: (event) => event.preventDefault(), onClick: () => chooseCommand(command.name), children: [_jsxs("code", { children: ["/", command.name] }), _jsx("span", { children: command.description })] }, command.name))) })) : null, _jsxs("div", { ref: composerCardRef, className: "paui-composer", "data-pretty-aui-slot": "composer-input", children: [snapshot.contextSelection.items.length ||
-                        snapshot.contextSelection.canAdd ? (_jsxs("div", { className: "paui-composer__context", "data-pretty-aui-slot": "composer-context", role: "group", "aria-label": labels.contextSelection, children: [snapshot.contextSelection.canAdd ? (_jsx("button", { className: "paui-context-add", type: "button", "aria-label": labels.addContext, title: labels.addContext, disabled: disabled || running || snapshot.contextSelection.busy, onMouseDown: (event) => event.preventDefault(), onClick: () => runAction(() => controller.addContext()), children: _jsx("span", { "aria-hidden": "true", children: "+" }) })) : null, snapshot.contextSelection.items.map((item) => (_jsxs("span", { className: "paui-context-chip", "data-pretty-aui-slot": "composer-context-item", title: item.label, children: [_jsx("span", { className: "paui-context-chip__label", children: item.label }), snapshot.contextSelection.canRemove ? (_jsx("button", { type: "button", "aria-label": labels.removeContext(item.label), title: labels.removeContext(item.label), disabled: disabled || running || snapshot.contextSelection.busy, onMouseDown: (event) => event.preventDefault(), onClick: () => runAction(() => controller.removeContext(item.id)), children: _jsx("span", { "aria-hidden": "true", children: "\u00D7" }) })) : null] }, item.id)))] })) : null, _jsx("textarea", { ref: textareaRef, rows: 1, value: value, disabled: disabled, placeholder: labels.composerPlaceholder, "aria-label": labels.composerPlaceholder, role: "combobox", "aria-autocomplete": "list", "aria-haspopup": "listbox", "aria-controls": matchingCommands.length ? commandsId : undefined, "aria-expanded": Boolean(matchingCommands.length), "aria-activedescendant": matchingCommands.length
+    return (_jsxs("footer", { className: "paui-composer-wrap", "data-pretty-aui-slot": "composer", "data-placement": placement, children: [matchingCommands.length ? (_jsx("div", { ref: commandsRef, className: "paui-commands", role: "listbox", id: commandsId, "aria-label": labels.commands, children: matchingCommands.map((command, index) => (_jsxs("button", { type: "button", id: `${commandsId}-${index}`, role: "option", "aria-selected": index === selectedCommandIndex, onMouseDown: (event) => event.preventDefault(), onClick: () => chooseCommand(command.name), children: [_jsxs("code", { children: ["/", command.name] }), _jsx("span", { children: command.description })] }, command.name))) })) : null, _jsxs("div", { ref: composerCardRef, className: "paui-composer", "data-pretty-aui-slot": "composer-input", onDragOver: (event) => {
+                    if (event.dataTransfer.types.includes("Files"))
+                        event.preventDefault();
+                }, onDrop: (event) => {
+                    if (!event.dataTransfer.files.length)
+                        return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (!disabled)
+                        addImages(Array.from(event.dataTransfer.files));
+                }, children: [mounted && (_jsx("input", { ref: fileRef, type: "file", accept: "image/png,image/jpeg,image/webp,image/gif", multiple: true, hidden: true, onChange: (event) => {
+                            const files = Array.from(event.currentTarget.files ?? []);
+                            event.currentTarget.value = "";
+                            if (files.length)
+                                addImages(files);
+                        } })), snapshot.draft.images.length > 0 && (_jsxs("div", { className: "paui-composer-images", role: "group", "aria-label": labels.addImages, children: [_jsx(ComposerImages, { images: snapshot.draft.images, sessionInstanceId: snapshot.sessionInstanceId, disabled: disabled, remove: (id) => controller.removeDraftImage(id), labels: labels }), _jsx("small", { children: labels.imageBudget(imageBytes(snapshot.draft.images), MAX_DRAFT_IMAGE_BYTES - imageBytes(snapshot.draft.images)) })] })), snapshot.draft.recoverable.map((item, index) => {
+                        const preview = (item.text || item.images.map((image) => image.name).join(", "))
+                            .replace(/\s+/g, " ")
+                            .slice(0, 80);
+                        return (_jsxs("button", { type: "button", disabled: disabled, "aria-label": `${labels.recoverDraft} ${index + 1}: ${preview}`, onClick: () => runAction(async () => controller.recoverDraft(item.id)), children: [labels.recoverDraft, " ", _jsxs("small", { children: [index + 1, ". ", preview] })] }, item.id));
+                    }), snapshot.contextSelection.items.length ? (_jsx("div", { className: "paui-composer__context", "data-pretty-aui-slot": "composer-context", role: "group", "aria-label": labels.contextSelection, children: snapshot.contextSelection.items.map((item) => (_jsxs("span", { className: "paui-context-chip", "data-pretty-aui-slot": "composer-context-item", title: item.label, children: [_jsx("span", { className: "paui-context-chip__label", children: item.label }), snapshot.contextSelection.canRemove ? (_jsx("button", { type: "button", "aria-label": labels.removeContext(item.label), title: labels.removeContext(item.label), disabled: disabled || running || snapshot.contextSelection.busy, onMouseDown: (event) => event.preventDefault(), onClick: () => runAction(() => controller.removeContext(item.id)), children: _jsx("span", { "aria-hidden": "true", children: "\u00D7" }) })) : null] }, item.id))) })) : null, _jsx("textarea", { ref: textareaRef, rows: 1, value: value, disabled: unavailable, readOnly: snapshot.draft.locked, "aria-busy": snapshot.draft.locked || undefined, onPaste: (event) => {
+                            if (event.clipboardData.getData("text/plain"))
+                                return;
+                            const files = Array.from(event.clipboardData.files);
+                            if (files.length) {
+                                event.preventDefault();
+                                if (!disabled)
+                                    addImages(files);
+                            }
+                        }, placeholder: labels.composerPlaceholder, "aria-label": labels.composerPlaceholder, role: "combobox", "aria-autocomplete": "list", "aria-haspopup": "listbox", "aria-controls": matchingCommands.length ? commandsId : undefined, "aria-expanded": Boolean(matchingCommands.length), "aria-activedescendant": matchingCommands.length
                             ? `${commandsId}-${selectedCommandIndex}`
                             : undefined, onInput: (event) => {
+                            if (snapshot.draft.locked)
+                                return;
                             const nextValue = event.currentTarget.value;
-                            draftsRef.current.set(sessionKey, nextValue);
-                            setValue(nextValue);
+                            controller.setDraft(nextValue);
                             setCommandIndex(0);
                             setCommandsDismissed(false);
                         }, onCompositionStart: () => {
                             composingRef.current = true;
                         }, onCompositionEnd: () => {
                             composingRef.current = false;
-                        }, onKeyDown: onKeyDown }), _jsxs("div", { className: "paui-composer__actions", "data-pretty-aui-slot": "composer-actions", children: [snapshot.configOptions.length ? (_jsx(ConfigBar, { controller: controller, options: snapshot.configOptions })) : (_jsx("span", {})), running ? (_jsxs("button", { className: "paui-send paui-stop", type: "button", onMouseDown: (event) => event.preventDefault(), onClick: () => runAction(() => controller.cancel()), disabled: snapshot.phase === "cancelling", children: [_jsx(StopIcon, {}), _jsx("span", { className: "paui-sr-only", children: labels.stop })] })) : (_jsxs("button", { className: "paui-send", type: "button", onMouseDown: (event) => event.preventDefault(), onClick: submit, disabled: disabled || !value.trim(), children: [_jsx(SendIcon, {}), _jsx("span", { className: "paui-sr-only", children: labels.send })] }))] })] })] }));
+                        }, onKeyDown: onKeyDown }), _jsxs("div", { className: "paui-composer__actions", "data-pretty-aui-slot": "composer-actions", children: [_jsx(ComposerMenu, { controller: controller, snapshot: snapshot, labels: labels, disabled: disabled, onImages: () => fileRef.current?.click(), runAction: runAction, focusComposer: () => textareaRef.current?.focus() }), snapshot.configOptions.length ? (_jsx(ConfigBar, { controller: controller, options: snapshot.configOptions })) : (_jsx("span", {})), running ? (_jsxs("button", { className: "paui-send paui-stop", type: "button", onMouseDown: (event) => event.preventDefault(), onClick: () => runAction(() => controller.cancel()), disabled: snapshot.phase === "cancelling", children: [_jsx(StopIcon, {}), _jsx("span", { className: "paui-sr-only", children: labels.stop })] })) : (_jsxs("button", { className: "paui-send", type: "button", onMouseDown: (event) => event.preventDefault(), onClick: submit, disabled: disabled || (!value.trim() && !snapshot.draft.images.length), children: [_jsx(SendIcon, {}), _jsx("span", { className: "paui-sr-only", children: labels.send })] }))] })] })] }));
 }
 function ConfigBar({ controller, options, }) {
     const { labels, runAction } = useChatContext("ChatComposer");

@@ -4,6 +4,16 @@ export type ChatSurface = "inline" | "sidebar";
 export type ChatColorScheme = "light" | "dark" | "system";
 /** English presentation strings that can be replaced by the host. */
 export interface ChatLabels {
+    readonly imageUnavailable: string;
+    readonly imageUnavailableDetails: string;
+    readonly imageError: (issue: "count" | "budget" | "type" | "dimensions" | "decode") => string;
+    readonly composerAdd: string;
+    readonly addImages: string;
+    readonly imagesUnsupported: string;
+    readonly removeImage: (name: string) => string;
+    readonly imageBudget: (used: number, remaining: number) => string;
+    readonly recoverDraft: string;
+    readonly back: string;
     readonly accept: string;
     readonly addContext: string;
     readonly agentName: (agent?: string) => string;

@@ -37,6 +37,27 @@ export function validatePrompt(blocks, capabilities, protocol) {
         throw invalidConfiguration(`The agent does not support prompt content type '${block.type}'`, protocol, "prompt");
     }
 }
+/** A queued request may already have reached the Agent, even without a reply. */
+export function promptFailure(error, protocol, dispatched) {
+    const rejected = 
+    // Only request-validation errors establish non-delivery. Application errors
+    // can follow tools or streamed output and must not authorize a replay.
+    error instanceof RequestError &&
+        [-32600, -32601, -32602].includes(error.code);
+    const accepted = error instanceof PrettyAuiError && error.accepted !== undefined
+        ? error.accepted
+        : dispatched && !rejected;
+    return new PrettyAuiError(error instanceof PrettyAuiError ? error.code : "TURN_INTERRUPTED", error instanceof Error ? error.message : String(error), {
+        cause: error,
+        protocol,
+        phase: "prompt",
+        retryable: !accepted,
+        accepted,
+        completionUnknown: error instanceof PrettyAuiError && error.completionUnknown !== undefined
+            ? error.completionUnknown
+            : accepted && !(error instanceof RequestError),
+    });
+}
 export async function requestSessionWithAuthMapping(request, protocol, phase) {
     try {
         return await request();

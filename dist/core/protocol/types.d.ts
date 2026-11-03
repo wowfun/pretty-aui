@@ -1,3 +1,4 @@
+import { PrettyAuiError } from "../errors.js";
 import type { AcpProtocolVersion, AcpWireStream, AuthMethod, ChatCapabilities, ChatCommand, ChatConfigOption, ContentBlock, ElicitationDecision, ElicitationInteraction, PermissionDecision, PermissionInteraction, PromptCapabilities, SessionOptions, SessionPage } from "../types.js";
 export interface ProtocolSession {
     readonly sessionId: string;
@@ -57,5 +58,7 @@ export interface DriverConnectOptions {
 }
 export declare function validateSessionOptions(options: SessionOptions, initialization: ProtocolInitialization, protocol: AcpProtocolVersion, phase: "session/new" | "session/open"): void;
 export declare function validatePrompt(blocks: readonly ContentBlock[], capabilities: PromptCapabilities, protocol?: AcpProtocolVersion): void;
+/** A queued request may already have reached the Agent, even without a reply. */
+export declare function promptFailure(error: unknown, protocol: AcpProtocolVersion, dispatched: boolean): PrettyAuiError;
 export declare function requestSessionWithAuthMapping<Value>(request: () => Promise<Value>, protocol: AcpProtocolVersion, phase: "session/new" | "session/open"): Promise<Value>;
 //# sourceMappingURL=types.d.ts.map

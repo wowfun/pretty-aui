@@ -1,9 +1,10 @@
 import { PrettyAuiError, toChatError } from "./errors.js";
+import { ComposerStore, EMPTY_DRAFT, appendText, commandText, MAX_HISTORY_IMAGE_BYTES, } from "./composer.js";
 import { createUserMessageEnvelopeToken, envelopeUserPrompt, } from "./prompt-envelope.js";
 import { connectProtocol } from "./protocol/connect.js";
 import { boundedRecord, isRecord, TimelineStore, } from "./protocol/normalize.js";
 import { validatePrompt } from "./protocol/types.js";
-import { utf8StringWithinBudget, wireMessageWithinBudget, } from "./wire-budget.js";
+import { utf8StringWithinBudget, effectiveMessageBudget, wireMessageWithinBudget, } from "./wire-budget.js";
 const NO_CAPABILITIES = {
     listSessions: false,
     loadSession: false,
@@ -24,6 +25,12 @@ export function createChat(options) {
     return new DefaultChatController(options);
 }
 class DefaultChatController {
+    #drafts = new ComposerStore();
+    #composerOperations = new Set();
+    #maxMessageBytes;
+    #historyImageOrder = new Map();
+    #historyImageSequence = 0;
+    #historyImageRevisions = new Map();
     ready;
     #options;
     #listeners = new Set();
@@ -57,10 +64,17 @@ class DefaultChatController {
     #sessionTitleRefreshRequested = false;
     constructor(options) {
         this.#options = options;
+        this.#maxMessageBytes = effectiveMessageBudget(options.connector.maxMessageBytes);
         this.#modelPreference = this.#readModelPreference();
         this.#newSessionMode = this.#readNewSessionMode();
         this.#contextSelection = readContextSelection(options.context);
         this.#snapshot = {
+            draft: EMPTY_DRAFT,
+            promptCapabilities: {
+                image: false,
+                audio: false,
+                embeddedContext: false,
+            },
             phase: "connecting",
             loadedSessions: [],
             historyGap: false,
@@ -89,6 +103,99 @@ class DefaultChatController {
     subscribe(listener) {
         this.#listeners.add(listener);
         return () => this.#listeners.delete(listener);
+    }
+    setDraft(text) {
+        this.#drafts.set(this.#requireSession().instanceId, text);
+        this.#publish();
+    }
+    appendDraft(text) {
+        const key = this.#requireSession().instanceId;
+        this.setDraft(appendText(this.#drafts.get(key).text, text));
+    }
+    addDraftImages(images) {
+        const key = this.#requireSession().instanceId;
+        validatePrompt(images, this.#requireDriver().initialized.promptCapabilities, this.#requireDriver().version);
+        const draft = this.#drafts.get(key);
+        this.#drafts.set(key, draft.text, [...draft.images, ...images]);
+        this.#publish();
+    }
+    removeDraftImage(id) {
+        const key = this.#requireSession().instanceId;
+        const draft = this.#drafts.get(key);
+        this.#drafts.set(key, draft.text, draft.images.filter((image) => image.id !== id));
+        this.#publish();
+    }
+    selectCommand(name) {
+        const session = this.#requireSession();
+        this.setDraft(commandText(this.#drafts.get(session.instanceId).text, name, session.commands));
+    }
+    sendDraft() {
+        const session = this.#requireSession();
+        const key = session.instanceId;
+        const submission = this.#drafts.lock(key);
+        try {
+            const input = [
+                ...(submission.text.trim()
+                    ? [{ type: "text", text: submission.text }]
+                    : []),
+                ...submission.images.map(({ data, mimeType }) => ({
+                    type: "image",
+                    data,
+                    mimeType,
+                })),
+            ];
+            const handle = this.send(input);
+            session.activeTurn.draft = { key, submission };
+            this.#publish();
+            return handle;
+        }
+        catch (error) {
+            this.#drafts.unlock(key);
+            this.#publish();
+            throw error;
+        }
+    }
+    recoverDraft(id) {
+        this.#drafts.recover(this.#requireSession().instanceId, id);
+        this.#publish();
+    }
+    getComposerActions() {
+        return this.#options.composerActions?.() ?? [];
+    }
+    async runComposerAction(action) {
+        if (action.disabled || !action.run)
+            return false;
+        const session = this.#requireSession();
+        const selection = this.#selectionRequest;
+        const abort = new AbortController();
+        this.#composerOperations.add(abort);
+        try {
+            const text = await action.run({
+                sessionInstanceId: session.instanceId,
+                signal: abort.signal,
+            });
+            if (this.#destroyed ||
+                abort.signal.aborted ||
+                this.#selectedSession() !== session ||
+                this.#selectionRequest !== selection ||
+                typeof text !== "string")
+                return false;
+            this.appendDraft(text);
+            return true;
+        }
+        finally {
+            this.#composerOperations.delete(abort);
+        }
+    }
+    #validateWirePrompt(sessionId, prompt) {
+        if (!wireMessageWithinBudget({
+            jsonrpc: "2.0",
+            id: Number.MAX_SAFE_INTEGER,
+            method: "session/prompt",
+            params: { sessionId, prompt },
+        }, this.#maxMessageBytes)) {
+            throw new PrettyAuiError("INVALID_CONFIGURATION", `The prepared ACP prompt exceeds the ${this.#maxMessageBytes} byte wire-message limit`, { phase: "prompt", protocol: this.#driver?.version });
+        }
     }
     appendNotice(input) {
         if (this.#destroyed)
@@ -147,6 +254,8 @@ class DefaultChatController {
             throw new PrettyAuiError("INVALID_CONFIGURATION", "A prompt cannot be empty", { phase: "prompt" });
         }
         validatePrompt(blocks, this.#requireDriver().initialized.promptCapabilities, this.#requireDriver().version);
+        if (!this.#options.context)
+            this.#validateWirePrompt(session.sessionId, blocks);
         const turnId = `turn-${++this.#counter}`;
         const abort = new AbortController();
         const turn = {
@@ -321,6 +430,7 @@ class DefaultChatController {
             await driver.closeSession(target.sessionId);
             this.#assertDriverCurrent(driver);
             this.#resolveInteractions(target.sessionId);
+            this.#drafts.delete(target.instanceId);
             this.#sessions.delete(target.sessionId);
             if (this.#snapshot.sessionId === target.sessionId) {
                 const fallback = [...this.#sessions.values()].sort((left, right) => right.lastSelected - left.lastSelected)[0];
@@ -347,6 +457,9 @@ class DefaultChatController {
             this.#assertDriverCurrent(driver);
             if (loaded) {
                 this.#resolveInteractions(sessionId);
+                const closed = this.#sessions.get(sessionId);
+                if (closed)
+                    this.#drafts.delete(closed.instanceId);
                 this.#sessions.delete(sessionId);
             }
             if (this.#snapshot.sessions) {
@@ -409,6 +522,7 @@ class DefaultChatController {
             this.#assertDriverCurrent(driver);
             this.#resolveInteractions();
             this.#sessions.clear();
+            this.#drafts.clear();
             this.#connectionPhase = "auth_required";
             this.#clearSelection();
         });
@@ -435,6 +549,12 @@ class DefaultChatController {
         if (this.#destroyed)
             return;
         this.#destroyed = true;
+        for (const operation of this.#composerOperations)
+            operation.abort();
+        this.#composerOperations.clear();
+        this.#drafts.clear();
+        this.#historyImageOrder.clear();
+        this.#historyImageRevisions.clear();
         this.#contextUnsubscribe?.();
         this.#contextUnsubscribe = undefined;
         this.#contextMutation = undefined;
@@ -445,6 +565,8 @@ class DefaultChatController {
             session.activeTurn?.abort.abort(interrupted);
         }
         this.#resolveInteractions();
+        for (const session of this.#sessions.values())
+            session.timeline.reset();
         const driver = this.#driver;
         this.#driver = undefined;
         this.#staging.clear();
@@ -533,6 +655,14 @@ class DefaultChatController {
     onDisconnect() {
         if (this.#destroyed)
             return;
+        if (!this.#driver && this.#connecting) {
+            const generation = this.#connectionGeneration;
+            void this.#connecting.then(() => {
+                if (this.#isConnectionCurrent(generation))
+                    this.onDisconnect();
+            }, () => undefined);
+            return;
+        }
         this.#resolveInteractions();
         this.#fail(new PrettyAuiError("CONNECTION_CLOSED", "The ACP connection closed", {
             protocol: this.#driver?.version,
@@ -611,6 +741,7 @@ class DefaultChatController {
                 };
                 if (initial.type === "none") {
                     this.#sessions.clear();
+                    this.#drafts.clear();
                     this.#connectionPhase = "ready";
                     this.#clearSelection();
                     return;
@@ -625,6 +756,7 @@ class DefaultChatController {
                 const opened = await this.#newSession(driver);
                 this.#assertConnectionCurrent(generation, driver);
                 this.#sessions.clear();
+                this.#drafts.clear();
                 this.#connectionPhase = "ready";
                 this.#selectSession(this.#createSession(opened));
                 return;
@@ -639,6 +771,7 @@ class DefaultChatController {
                 const opened = await this.#newSession(driver);
                 this.#assertConnectionCurrent(generation, driver);
                 this.#sessions.clear();
+                this.#drafts.clear();
                 this.#connectionPhase = "ready";
                 this.#selectSession(this.#createSession(opened));
                 return;
@@ -737,25 +870,27 @@ class DefaultChatController {
                 ...promptInput,
             ];
             validatePrompt(prompt, driver.initialized.promptCapabilities, driver.version);
-            if (!wireMessageWithinBudget({
-                jsonrpc: "2.0",
-                id: Number.MAX_SAFE_INTEGER,
-                method: "session/prompt",
-                params: { sessionId: session.sessionId, prompt },
-            })) {
-                throw new PrettyAuiError("INVALID_CONFIGURATION", "The prepared ACP prompt exceeds the 2 MiB wire-message limit", { protocol: driver.version, phase: "prompt" });
-            }
+            this.#validateWirePrompt(session.sessionId, prompt);
             throwIfAborted(turn.abort.signal);
             turn.submitted = true;
             const stopReason = await driver.prompt(session.sessionId, prompt, () => {
                 if (this.#destroyed)
                     return;
+                turn.dispatched = true;
+                if (turn.draft)
+                    this.#drafts.dispatched(turn.draft.key);
                 session.timeline.markUserAccepted(submittedContext);
                 this.#refreshSession(session);
             });
             return this.#completeTurn(turn, turn.cancelled ? "cancelled" : stopReason);
         }
         catch (error) {
+            if (turn.draft && !this.#destroyed) {
+                if (!turn.dispatched ||
+                    (error instanceof PrettyAuiError && error.accepted === false))
+                    this.#drafts.failed(turn.draft.key, turn.draft.submission);
+                this.#drafts.settled(turn.draft.key);
+            }
             if (turn.cancelled || error === TURN_CANCELLED) {
                 return this.#completeTurn(turn, "cancelled");
             }
@@ -1193,6 +1328,8 @@ class DefaultChatController {
         return managed;
     }
     #selectSession(session, trail = []) {
+        for (const operation of this.#composerOperations)
+            operation.abort();
         session.lastSelected = ++this.#selectionCounter;
         this.#syncModelPreference(session);
         this.#sessionTrail = [...trail];
@@ -1332,9 +1469,49 @@ class DefaultChatController {
             busy: this.#contextMutation !== undefined,
         };
     }
+    #boundHistoryImages() {
+        const timelines = [...this.#sessions.values()].map((session) => session.timeline);
+        if (timelines.length === this.#historyImageRevisions.size &&
+            timelines.every((timeline) => this.#historyImageRevisions.get(timeline) === timeline.imageRevision))
+            return;
+        const retained = new Set();
+        const candidates = [];
+        let total = 0;
+        for (const session of this.#sessions.values()) {
+            for (const image of session.timeline.imagePayloads()) {
+                const key = `${session.instanceId}:${image.activityId}`;
+                retained.add(key);
+                if (!this.#historyImageOrder.has(key))
+                    this.#historyImageOrder.set(key, ++this.#historyImageSequence);
+                if (image.protected)
+                    continue;
+                total += image.bytes;
+                candidates.push({
+                    session,
+                    id: image.activityId,
+                    key,
+                    bytes: image.bytes,
+                    order: this.#historyImageOrder.get(key),
+                });
+            }
+        }
+        for (const key of this.#historyImageOrder.keys())
+            if (!retained.has(key))
+                this.#historyImageOrder.delete(key);
+        candidates.sort((a, b) => a.order - b.order);
+        for (const candidate of candidates) {
+            if (total <= MAX_HISTORY_IMAGE_BYTES)
+                break;
+            candidate.session.timeline.evictImages(candidate.id);
+            this.#historyImageOrder.delete(candidate.key);
+            total -= candidate.bytes;
+        }
+        this.#historyImageRevisions = new Map(timelines.map((timeline) => [timeline, timeline.imageRevision]));
+    }
     #publish() {
         if (this.#destroyed && this.#connectionPhase !== "closed")
             return;
+        this.#boundHistoryImages();
         const selected = this.#selectedSession();
         const connectionPhase = this.#connectionPhase;
         const phase = connectionPhase === "ready"
@@ -1359,6 +1536,12 @@ class DefaultChatController {
             activities: selected?.timeline.activities ?? [],
             configOptions: selected?.configOptions ?? [],
             commands: selected?.commands ?? [],
+            draft: selected ? this.#drafts.get(selected.instanceId) : EMPTY_DRAFT,
+            promptCapabilities: this.#driver?.initialized.promptCapabilities ?? {
+                image: false,
+                audio: false,
+                embeddedContext: false,
+            },
             contextSelection: this.#contextProjection(),
             interactions: [
                 ...(selected?.interactions ?? []),
@@ -1398,6 +1581,11 @@ class DefaultChatController {
         if (this.#destroyed)
             throw connectionClosedError();
         const session = this.#requireSession(turn.sessionId);
+        if (turn.draft) {
+            this.#drafts.settled(turn.draft.key);
+            if (!turn.dispatched)
+                this.#drafts.unlock(turn.draft.key);
+        }
         if (session.activeTurn === turn)
             session.activeTurn = undefined;
         session.timeline.finishTurn(stopReason === "cancelled" ? undefined : Date.now());

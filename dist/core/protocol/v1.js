@@ -1,3 +1,4 @@
+import { promptFailure } from "./types.js";
 import * as acp from "@agentclientprotocol/sdk";
 import { PrettyAuiError } from "../errors.js";
 import { asString, isRecord, normalizeAuthMethods, normalizeConfigOptions, normalizeModes, normalizeSessions, } from "./normalize.js";
@@ -44,9 +45,9 @@ export async function connectV1(options) {
             .onRequest(acp.methods.client.terminal.kill, async ({ params }) => (await terminal.kill(params)));
     }
     const connection = app.connect(options.stream);
-    let closedByClient = false;
+    let reportDisconnect = false;
     void connection.closed.then(() => {
-        if (!closedByClient)
+        if (reportDisconnect)
             sink.onDisconnect();
     });
     let response;
@@ -71,6 +72,8 @@ export async function connectV1(options) {
                 elicitation: { form: {}, url: {} },
             },
         });
+        if (connection.signal.aborted)
+            throw connection.signal.reason;
     }
     catch (error) {
         connection.close(error);
@@ -112,9 +115,11 @@ export async function connectV1(options) {
             sse: capabilities?.mcpCapabilities?.sse === true,
         },
     };
-    return new V1Driver(connection, initialization, sink, host, () => {
-        closedByClient = true;
+    const driver = new V1Driver(connection, initialization, sink, host, () => {
+        reportDisconnect = false;
     });
+    reportDisconnect = true;
+    return driver;
 }
 class V1Driver {
     connection;
@@ -188,13 +193,17 @@ class V1Driver {
         return true;
     }
     async prompt(sessionId, prompt, onAccepted) {
-        const pending = this.connection.agent.request(acp.methods.agent.session.prompt, {
-            sessionId,
-            prompt: prompt,
-        });
-        onAccepted();
-        const response = await pending;
-        return response.stopReason;
+        let dispatched = false;
+        try {
+            const pending = this.connection.agent.request(acp.methods.agent.session.prompt, { sessionId, prompt: prompt });
+            dispatched = true;
+            onAccepted();
+            const response = await pending;
+            return response.stopReason;
+        }
+        catch (error) {
+            throw promptFailure(error, 1, dispatched);
+        }
     }
     async cancel(sessionId) {
         await this.connection.agent.notify(acp.methods.agent.session.cancel, {

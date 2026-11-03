@@ -1,3 +1,4 @@
+import { promptFailure } from "./types.js";
 import * as acp from "@agentclientprotocol/sdk/experimental/v2";
 import { PrettyAuiError } from "../errors.js";
 import { asString, isRecord, normalizeAuthMethods, normalizeConfigOptions, normalizeSessions, } from "./normalize.js";
@@ -30,10 +31,10 @@ export async function connectV2(options) {
         sink.onElicitationComplete(params.elicitationId);
     });
     const connection = app.connect(options.stream);
-    let closedByClient = false;
+    let reportDisconnect = false;
     void connection.closed.then(() => {
         driver?.handleClose();
-        if (!closedByClient)
+        if (reportDisconnect)
             sink.onDisconnect();
     });
     let response;
@@ -52,6 +53,8 @@ export async function connectV2(options) {
                 elicitation: { form: {}, url: {} },
             },
         });
+        if (connection.signal.aborted)
+            throw connection.signal.reason;
     }
     catch (error) {
         connection.close(error);
@@ -98,8 +101,9 @@ export async function connectV2(options) {
         },
     };
     driver = new V2Driver(connection, initialization, options.host, () => {
-        closedByClient = true;
+        reportDisconnect = false;
     });
+    reportDisconnect = true;
     return driver;
 }
 class V2Driver {
@@ -163,7 +167,7 @@ class V2Driver {
     }
     async prompt(sessionId, prompt, onAccepted) {
         if (this.#pendingTurns.has(sessionId)) {
-            throw new PrettyAuiError("SESSION_BUSY", `Session '${sessionId}' already has a foreground turn`, { protocol: 2 });
+            throw new PrettyAuiError("SESSION_BUSY", `Session '${sessionId}' already has a foreground turn`, { protocol: 2, accepted: false, completionUnknown: false });
         }
         let resolve;
         let reject;
@@ -171,6 +175,9 @@ class V2Driver {
             resolve = resolvePromise;
             reject = rejectPromise;
         });
+        // Connection loss may reject completion while acknowledgement is pending.
+        // Keep the original promise for the caller, but observe it immediately.
+        void promise.catch(() => undefined);
         const pendingTurn = {
             sessionId,
             accepted: false,
@@ -193,7 +200,7 @@ class V2Driver {
         catch (error) {
             if (this.#pendingTurns.get(sessionId) === pendingTurn)
                 this.#pendingTurns.delete(sessionId);
-            throw error;
+            throw promptFailure(error, 2, pendingTurn.accepted);
         }
     }
     async cancel(sessionId) {

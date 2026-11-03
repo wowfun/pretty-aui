@@ -28,7 +28,14 @@ export interface ReducerEffect {
 }
 export declare class TimelineStore {
     #private;
+    get imageRevision(): number;
     get activities(): readonly ChatActivity[];
+    imagePayloads(): {
+        readonly activityId: string;
+        readonly bytes: number;
+        readonly protected: boolean;
+    }[];
+    evictImages(activityId: string): void;
     reset(): void;
     beginTurn(): void;
     addNotice(activity: ChatNoticeActivity): void;

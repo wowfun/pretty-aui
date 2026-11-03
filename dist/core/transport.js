@@ -1,7 +1,7 @@
 import { createHttpStream } from "@agentclientprotocol/sdk/experimental/http-client";
 import { createWebSocketStream } from "@agentclientprotocol/sdk/experimental/ws-client";
 import { PrettyAuiError } from "./errors.js";
-import { wireMessageWithinBudget } from "./wire-budget.js";
+import { effectiveMessageBudget, wireMessageWithinBudget, } from "./wire-budget.js";
 /**
  * Creates an ACP connector backed by the SDK Streamable HTTP transport.
  *
@@ -11,14 +11,16 @@ import { wireMessageWithinBudget } from "./wire-budget.js";
  */
 export function createStreamableHttpConnector(url, options = {}) {
     const fetchImpl = sameOriginFetch(url, options.fetch ?? globalThis.fetch);
+    const maxMessageBytes = effectiveMessageBudget(options.maxMessageBytes);
     return {
+        maxMessageBytes,
         open({ signal }) {
             const stream = createHttpStream(url, {
                 fetch: fetchImpl,
                 ...(options.headers ? { headers: { ...options.headers } } : {}),
                 ...(options.cookies ? { cookies: options.cookies } : {}),
             });
-            return bindLifetime(stream, signal);
+            return bindLifetime(stream, signal, maxMessageBytes);
         },
     };
 }
@@ -29,7 +31,9 @@ export function createStreamableHttpConnector(url, options = {}) {
  * injected constructor such as Node `ws` may support them.
  */
 export function createWebSocketConnector(url, options = {}) {
+    const maxMessageBytes = effectiveMessageBudget(options.maxMessageBytes);
     return {
+        maxMessageBytes,
         open({ signal }) {
             const stream = createWebSocketStream(url, {
                 // The SDK always passes its protocols value as WebSocket's second
@@ -40,7 +44,7 @@ export function createWebSocketConnector(url, options = {}) {
                 ...(options.cookies ? { cookies: options.cookies } : {}),
                 ...(options.WebSocket ? { WebSocket: options.WebSocket } : {}),
             });
-            return bindLifetime(stream, signal);
+            return bindLifetime(stream, signal, maxMessageBytes);
         },
     };
 }
@@ -75,7 +79,7 @@ function sameOriginFetch(endpoint, fetchImpl) {
     };
     return guardedFetch;
 }
-function bindLifetime(stream, signal) {
+function bindLifetime(stream, signal, maxMessageBytes) {
     const reader = stream.readable.getReader();
     const writer = stream.writable.getWriter();
     let readableController;
@@ -114,8 +118,8 @@ function bindLifetime(stream, signal) {
                 controller.close();
                 return;
             }
-            if (!wireMessageWithinBudget(result.value)) {
-                stop(new PrettyAuiError("PROTOCOL_VIOLATION", "ACP wire message exceeded the 2 MiB decoded input limit", { phase: "transport/input" }));
+            if (!wireMessageWithinBudget(result.value, maxMessageBytes)) {
+                stop(new PrettyAuiError("PROTOCOL_VIOLATION", `ACP wire message exceeded the ${maxMessageBytes} byte decoded input limit`, { phase: "transport/input" }));
                 return;
             }
             controller.enqueue(result.value);
@@ -128,8 +132,12 @@ function bindLifetime(stream, signal) {
         write(message) {
             if (stopped)
                 throw new Error("ACP transport lifetime has ended");
-            if (!wireMessageWithinBudget(message)) {
-                throw new PrettyAuiError("PROTOCOL_VIOLATION", "ACP wire message exceeded the 2 MiB decoded output limit", { phase: "transport/output" });
+            if (!wireMessageWithinBudget(message, maxMessageBytes)) {
+                throw new PrettyAuiError("PROTOCOL_VIOLATION", `ACP wire message exceeded the ${maxMessageBytes} byte decoded output limit`, {
+                    phase: "transport/output",
+                    accepted: false,
+                    completionUnknown: false,
+                });
             }
             return writer.write(message);
         },

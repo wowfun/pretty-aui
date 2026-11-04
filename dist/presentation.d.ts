@@ -1,3 +1,17 @@
+import type { SessionInfo } from "./core/types.js";
+export interface SessionDecoration extends SessionInfo {
+    readonly alias?: string;
+    readonly pinned?: boolean;
+    readonly archived?: boolean;
+}
+/**
+ * Keep one adapter instance per Agent. A replacement starts a fresh list read.
+ * The header reads on mount and drawer open. Patch merges only the supplied fields.
+ */
+export interface SessionOrganization {
+    list(): Promise<readonly SessionDecoration[]>;
+    patch(session: SessionInfo, changes: Pick<SessionDecoration, "alias" | "pinned" | "archived">): Promise<SessionDecoration | null>;
+}
 /** Host composition selected by the embedding application. */
 export type ChatSurface = "inline" | "sidebar";
 /** Color preference applied within one chat root. */
@@ -13,7 +27,6 @@ export interface ChatLabels {
     readonly removeImage: (name: string) => string;
     readonly imageBudget: (used: number, remaining: number) => string;
     readonly recoverDraft: string;
-    readonly back: string;
     readonly accept: string;
     readonly addContext: string;
     readonly agentName: (agent?: string) => string;
@@ -46,6 +59,9 @@ export interface ChatLabels {
     readonly historyGapTitle: string;
     readonly loadMore: string;
     readonly mode: string;
+    readonly modelSearch: string;
+    readonly noMatchingModels: string;
+    readonly back: string;
     readonly newChat: string;
     readonly noSessions: string;
     readonly openLink: string;
@@ -58,11 +74,21 @@ export interface ChatLabels {
     readonly resource: string;
     readonly scrollToLatest: string;
     readonly send: string;
-    readonly sessionAge: (value: number, unit: "now" | "minute" | "hour" | "day" | "month" | "year") => string;
+    readonly sessionAge: (value: number, unit: "now" | "minute" | "hour" | "day" | "week" | "month" | "year") => string;
     readonly sessionActions: (title: string) => string;
     readonly sessionPhase: (phase: string) => string;
     readonly sessionUntitled: string;
     readonly sessions: string;
+    readonly pinned: string;
+    readonly sessionTimeUnknown: string;
+    readonly pinSession: string;
+    readonly unpinSession: string;
+    readonly renameSession: string;
+    readonly archiveSession: string;
+    readonly restoreSession: string;
+    readonly archivedSessions: string;
+    readonly defaultWorkspace: string;
+    readonly turnCompleted: (seconds?: number) => string;
     readonly stop: string;
     readonly thinking: string;
     readonly terminalOutputInActivity: string;

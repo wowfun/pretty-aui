@@ -117,6 +117,7 @@ export class FakeChatController implements ChatController {
     this.#drafts.recover(this.#draftKey(), id);
     this.setSnapshot({ draft: this.#drafts.get(this.#draftKey()) });
   }
+  refreshComposerActions() {}
   getComposerActions(): readonly ComposerAction[] {
     return [];
   }

@@ -3,6 +3,7 @@ import { createChat } from "./core/chat-controller.js";
 import type { ChatController, ChatOptions } from "./core/types.js";
 import { Chat } from "./react/Chat.js";
 import type {
+  SessionOrganization,
   ChatColorScheme,
   ChatLabels,
   ChatSurface,
@@ -22,6 +23,7 @@ const mountedTargets = new WeakMap<Element, MountState>();
 const ownedShadowRoots = new WeakMap<Element, ShadowRoot>();
 
 interface MountPresentationOptions {
+  readonly sessionOrganization?: SessionOrganization | undefined;
   readonly surface?: ChatSurface | undefined;
   readonly colorScheme?: ChatColorScheme | undefined;
   readonly labels?: Partial<ChatLabels> | undefined;
@@ -102,6 +104,7 @@ export function mountChat(
   const root = createRoot(container);
   root.render(
     <Chat
+      sessionOrganization={options.sessionOrganization}
       controller={controller}
       surface={surface}
       colorScheme={colorScheme}

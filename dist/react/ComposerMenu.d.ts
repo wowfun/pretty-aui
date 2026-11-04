@@ -1,12 +1,13 @@
-import type { ChatController, ChatSnapshot } from "../core/types.js";
-import type { ChatLabels } from "../presentation.js";
-export declare function ComposerMenu({ controller, snapshot, labels, disabled, onImages, runAction, focusComposer, }: {
-    controller: ChatController;
-    snapshot: ChatSnapshot;
-    labels: ChatLabels;
+import { type KeyboardEvent } from "react";
+import type { ComposerAction } from "../core/types.js";
+export declare function ComposerMenu({ label, variant, actions, disabled, onChoose, onOpen, }: {
+    label: string;
+    variant: "add" | "shortcut";
+    actions: readonly ComposerAction[] | (() => readonly ComposerAction[]);
     disabled: boolean;
-    onImages: () => void;
-    runAction: (operation: () => Promise<unknown>) => void;
-    focusComposer: () => void;
+    onOpen: () => void;
+    onChoose: (action: ComposerAction) => void;
 }): import("react").JSX.Element;
+export declare function moveMenuFocus(event: KeyboardEvent<HTMLElement>): void;
+export declare function fitComposerPanel(panel: HTMLElement | null): (() => void | undefined) | undefined;
 //# sourceMappingURL=ComposerMenu.d.ts.map

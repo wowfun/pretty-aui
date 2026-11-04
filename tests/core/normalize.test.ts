@@ -314,6 +314,48 @@ describe("TimelineStore", () => {
     ).toEqual({ used: 1, size: 10 });
   });
 
+  it("retains the Agent group name with normalized model choices", () => {
+    expect(
+      normalizeConfigOptions([
+        {
+          id: "model",
+          type: "select",
+          options: [
+            {
+              group: "p",
+              name: "Provider",
+              options: [{ value: "a", name: "Model A" }],
+            },
+          ],
+        },
+      ])[0]?.options,
+    ).toEqual([{ group: "Provider", value: "a", name: "Model A" }]);
+  });
+
+  it("shares one 256-choice budget across a select's flat entries and groups", () => {
+    const entries = Array.from({ length: 200 }, (_, i) => ({
+      value: String(i),
+    }));
+    const config = normalizeConfigOptions([
+      {
+        id: "model",
+        options: [
+          { value: "first" },
+          { name: "A", options: entries },
+          { name: "B", options: entries },
+        ],
+      },
+      { id: "effort", options: [{ value: "low" }] },
+    ]);
+    expect(config[0]?.options).toHaveLength(256);
+    expect(config[0]?.options?.at(-1)).toEqual({
+      value: "54",
+      name: "54",
+      group: "B",
+    });
+    expect(config[1]?.options).toHaveLength(1);
+  });
+
   it("bounds retained config values, currencies, and unsupported diagnostics", () => {
     const huge = "x".repeat(32 * 1024);
     expect(

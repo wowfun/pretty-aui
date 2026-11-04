@@ -18,6 +18,96 @@ const CURRENT_ENVELOPE_TOKEN = "22222222222222222222222222222222";
 const INCOMPLETE_ENVELOPE_TOKEN = "33333333333333333333333333333333";
 
 describe("ChatController protocol interface", () => {
+  it("publishes host action revisions without changing the selected session or draft", async () => {
+    const harness = createV1Harness();
+    let actions = [{ id: "initial", label: "Initial action" }];
+    const controller = createChat({
+      connector: harness.connector,
+      session: { cwd: "/workspace" },
+      composerActions: () => actions,
+    });
+    try {
+      await controller.ready;
+      controller.setDraft("keep editing");
+      const before = controller.getSnapshot();
+      const listener = vi.fn();
+      controller.subscribe(listener);
+      actions = [{ id: "updated", label: "Updated action" }];
+      controller.refreshComposerActions();
+      expect(listener).toHaveBeenCalledTimes(1);
+      const revision = (before.composerActionsRevision ?? 0) + 1;
+      expect(controller.getSnapshot()).toMatchObject({
+        composerActionsRevision: revision,
+        sessionInstanceId: before.sessionInstanceId,
+        draft: before.draft,
+      });
+      expect(controller.getComposerActions()).toEqual(actions);
+      controller.setDraft("still editing");
+      expect(controller.getSnapshot().composerActionsRevision).toBe(revision);
+    } finally {
+      await controller.destroy();
+      await harness.close();
+    }
+  });
+
+  it.each([
+    undefined,
+    "end_turn",
+    "max_tokens",
+    "max_turn_requests",
+    "refusal",
+    "cancelled",
+  ] as const)(
+    "distinguishes replay evidence from a live completion time for %s",
+    async (stopReason) => {
+      const harness = createV2Harness(0, {
+        v2ReplayUserContent: [{ type: "text", text: "Earlier question" }],
+        v2StopReason: stopReason,
+      });
+      const controller = createChat({
+        connector: harness.connector,
+        protocol: 2,
+        session: { cwd: "/workspace" },
+        initialSession: { type: "open", sessionId: "history" },
+      });
+      try {
+        await controller.ready;
+        const lastAnswer = () =>
+          controller
+            .getSnapshot()
+            .activities.filter(
+              (activity) =>
+                activity.type === "message" && activity.role === "assistant",
+            )
+            .at(-1);
+        const replay = lastAnswer();
+        expect(replay).toBeDefined();
+        expect(replay).not.toHaveProperty("timestamp");
+        if (stopReason === undefined)
+          expect(replay).not.toHaveProperty("replayCompleted");
+        else
+          expect(replay).toHaveProperty(
+            "replayCompleted",
+            stopReason === "end_turn",
+          );
+
+        const reason = stopReason ?? "end_turn";
+        await expect(controller.send("Next question").done).resolves.toEqual({
+          stopReason: reason,
+        });
+        const live = lastAnswer();
+        expect(live).toBeDefined();
+        expect(live).not.toEqual(replay);
+        if (reason === "end_turn")
+          expect(live).toHaveProperty("timestamp", expect.any(Number));
+        else expect(live).not.toHaveProperty("timestamp");
+      } finally {
+        await controller.destroy();
+        await harness.close();
+      }
+    },
+  );
+
   it("can connect without creating an orphan initial session", async () => {
     const harness = createV1Harness();
     const controller = createChat({

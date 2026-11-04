@@ -94,10 +94,11 @@ connections. It does not print or place the token in a page URL.
 
 ## Composer integration
 
-The single `+` menu combines images, Agent commands, host `composerActions` and
-an optional ContextProvider add action. Host actions return text for the
-controller to append; nested `children` define submenus. They never send a turn
-or write the DOM. Commands preserve body text and images.
+The full-width `+` menu groups images, Agent commands, host actions and the
+optional ContextProvider add action. Set `placement: "shortcut"` on a host
+`composerActions` entry to show it above the editor. Its `children` supply the
+grouped choices. Choosing an action appends editable text to the draft.
+Commands preserve body text and images.
 
 Use `controller.setDraft`, `appendDraft`, `addDraftImages` and `sendDraft` after a
 session is ready. `getSnapshot().draft` projects text, images, revision, preparation

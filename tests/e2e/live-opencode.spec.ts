@@ -173,8 +173,12 @@ async function selectModel(page: import("@playwright/test").Page) {
     liveModel,
   );
   if (!modelName) throw new Error(`Model ${liveModel} has no display name`);
-  await page.getByRole("combobox", { name: "Model" }).click();
-  await page.getByRole("option", { name: modelName, exact: true }).click();
+  await page.getByRole("button", { name: "Model", exact: true }).click();
+  await page.getByRole("menuitem", { name: /Model/ }).click();
+  await page
+    .getByRole("option", { name: modelName, exact: true })
+    .or(page.getByRole("menuitemradio", { name: modelName, exact: true }))
+    .click();
   await page.waitForFunction(
     (modelId) =>
       window.__PRETTY_AUI__

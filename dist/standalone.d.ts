@@ -1,6 +1,7 @@
 import type { ChatController, ChatOptions } from "./core/types.js";
-import type { ChatColorScheme, ChatLabels, ChatSurface } from "./presentation.js";
+import type { SessionOrganization, ChatColorScheme, ChatLabels, ChatSurface } from "./presentation.js";
 interface MountPresentationOptions {
+    readonly sessionOrganization?: SessionOrganization | undefined;
     readonly surface?: ChatSurface | undefined;
     readonly colorScheme?: ChatColorScheme | undefined;
     readonly labels?: Partial<ChatLabels> | undefined;

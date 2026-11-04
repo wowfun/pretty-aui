@@ -15,7 +15,6 @@ export const defaultLabels = {
     removeImage: (name) => `Remove image: ${name}`,
     imageBudget: (used, remaining) => `${(used / 1048576).toFixed(2)} MiB used · ${(remaining / 1048576).toFixed(2)} MiB remaining`,
     recoverDraft: "Append undelivered draft",
-    back: "Back",
     accept: "Continue",
     addContext: "Add context",
     agentName: (agent) => (agent ? `${titleCase(agent)} Agent` : "Agent"),
@@ -48,6 +47,9 @@ export const defaultLabels = {
     historyGapTitle: "Partial history",
     loadMore: "Load more",
     mode: "Mode",
+    modelSearch: "Search models",
+    noMatchingModels: "No matching models",
+    back: "Back",
     newChat: "New chat",
     noSessions: "No previous sessions",
     openLink: "Open link",
@@ -64,10 +66,11 @@ export const defaultLabels = {
         if (unit === "now")
             return "now";
         const suffix = {
-            minute: "m",
+            minute: "min",
             hour: "h",
             day: "d",
-            month: "mo",
+            week: "w",
+            month: "m",
             year: "y",
         }[unit];
         return `${value}${suffix}`;
@@ -76,6 +79,18 @@ export const defaultLabels = {
     sessionPhase: (phase) => titleCase(phase),
     sessionUntitled: "Untitled session",
     sessions: "Sessions",
+    pinned: "Pinned",
+    sessionTimeUnknown: "Time unavailable",
+    pinSession: "Pin session",
+    unpinSession: "Unpin session",
+    renameSession: "Rename session",
+    archiveSession: "Archive session",
+    restoreSession: "Restore session",
+    archivedSessions: "Archived",
+    defaultWorkspace: "Default workspace",
+    turnCompleted: (seconds) => seconds === undefined
+        ? "Completed"
+        : `Completed in ${seconds >= 60 ? Math.floor(seconds / 60) + "min " : ""}${seconds % 60}s`,
     stop: "Stop",
     thinking: "Thinking",
     terminalOutputInActivity: "Terminal output is shown in the activity stream.",

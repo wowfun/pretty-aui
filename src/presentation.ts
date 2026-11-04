@@ -1,3 +1,23 @@
+import type { SessionInfo } from "./core/types.js";
+
+export interface SessionDecoration extends SessionInfo {
+  readonly alias?: string;
+  readonly pinned?: boolean;
+  readonly archived?: boolean;
+}
+
+/**
+ * Keep one adapter instance per Agent. A replacement starts a fresh list read.
+ * The header reads on mount and drawer open. Patch merges only the supplied fields.
+ */
+export interface SessionOrganization {
+  list(): Promise<readonly SessionDecoration[]>;
+  patch(
+    session: SessionInfo,
+    changes: Pick<SessionDecoration, "alias" | "pinned" | "archived">,
+  ): Promise<SessionDecoration | null>;
+}
+
 /** Host composition selected by the embedding application. */
 export type ChatSurface = "inline" | "sidebar";
 
@@ -17,7 +37,6 @@ export interface ChatLabels {
   readonly removeImage: (name: string) => string;
   readonly imageBudget: (used: number, remaining: number) => string;
   readonly recoverDraft: string;
-  readonly back: string;
   readonly accept: string;
   readonly addContext: string;
   readonly agentName: (agent?: string) => string;
@@ -50,6 +69,9 @@ export interface ChatLabels {
   readonly historyGapTitle: string;
   readonly loadMore: string;
   readonly mode: string;
+  readonly modelSearch: string;
+  readonly noMatchingModels: string;
+  readonly back: string;
   readonly newChat: string;
   readonly noSessions: string;
   readonly openLink: string;
@@ -64,12 +86,22 @@ export interface ChatLabels {
   readonly send: string;
   readonly sessionAge: (
     value: number,
-    unit: "now" | "minute" | "hour" | "day" | "month" | "year",
+    unit: "now" | "minute" | "hour" | "day" | "week" | "month" | "year",
   ) => string;
   readonly sessionActions: (title: string) => string;
   readonly sessionPhase: (phase: string) => string;
   readonly sessionUntitled: string;
   readonly sessions: string;
+  readonly pinned: string;
+  readonly sessionTimeUnknown: string;
+  readonly pinSession: string;
+  readonly unpinSession: string;
+  readonly renameSession: string;
+  readonly archiveSession: string;
+  readonly restoreSession: string;
+  readonly archivedSessions: string;
+  readonly defaultWorkspace: string;
+  readonly turnCompleted: (seconds?: number) => string;
   readonly stop: string;
   readonly thinking: string;
   readonly terminalOutputInActivity: string;
@@ -110,7 +142,6 @@ export const defaultLabels: ChatLabels = {
   imageBudget: (used, remaining) =>
     `${(used / 1048576).toFixed(2)} MiB used · ${(remaining / 1048576).toFixed(2)} MiB remaining`,
   recoverDraft: "Append undelivered draft",
-  back: "Back",
   accept: "Continue",
   addContext: "Add context",
   agentName: (agent) => (agent ? `${titleCase(agent)} Agent` : "Agent"),
@@ -144,6 +175,9 @@ export const defaultLabels: ChatLabels = {
   historyGapTitle: "Partial history",
   loadMore: "Load more",
   mode: "Mode",
+  modelSearch: "Search models",
+  noMatchingModels: "No matching models",
+  back: "Back",
   newChat: "New chat",
   noSessions: "No previous sessions",
   openLink: "Open link",
@@ -160,10 +194,11 @@ export const defaultLabels: ChatLabels = {
   sessionAge: (value, unit) => {
     if (unit === "now") return "now";
     const suffix = {
-      minute: "m",
+      minute: "min",
       hour: "h",
       day: "d",
-      month: "mo",
+      week: "w",
+      month: "m",
       year: "y",
     }[unit];
     return `${value}${suffix}`;
@@ -172,6 +207,19 @@ export const defaultLabels: ChatLabels = {
   sessionPhase: (phase) => titleCase(phase),
   sessionUntitled: "Untitled session",
   sessions: "Sessions",
+  pinned: "Pinned",
+  sessionTimeUnknown: "Time unavailable",
+  pinSession: "Pin session",
+  unpinSession: "Unpin session",
+  renameSession: "Rename session",
+  archiveSession: "Archive session",
+  restoreSession: "Restore session",
+  archivedSessions: "Archived",
+  defaultWorkspace: "Default workspace",
+  turnCompleted: (seconds) =>
+    seconds === undefined
+      ? "Completed"
+      : `Completed in ${seconds >= 60 ? Math.floor(seconds / 60) + "min " : ""}${seconds % 60}s`,
   stop: "Stop",
   thinking: "Thinking",
   terminalOutputInActivity: "Terminal output is shown in the activity stream.",

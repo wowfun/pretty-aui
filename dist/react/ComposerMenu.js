@@ -1,135 +1,95 @@
 import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
-import { useEffect, useRef, useState } from "react";
-export function ComposerMenu({ controller, snapshot, labels, disabled, onImages, runAction, focusComposer, }) {
-    const [levels, setLevels] = useState([]);
+import { useEffect, useId, useLayoutEffect, useRef, useState, } from "react";
+export function ComposerMenu({ label, variant, actions, disabled, onChoose, onOpen, }) {
+    const [open, setOpen] = useState(false);
+    const menuId = useId();
     const trigger = useRef(null);
     const menu = useRef(null);
-    const parentFocus = useRef([]);
-    const restoreFocus = useRef(undefined);
+    useLayoutEffect(() => (open ? fitComposerPanel(menu.current) : undefined), [open]);
     const close = () => {
-        setLevels([]);
+        setOpen(false);
         trigger.current?.focus();
     };
     useEffect(() => {
-        setLevels([]);
-    }, [snapshot.sessionInstanceId]);
-    useEffect(() => {
-        if (!levels.length)
+        if (!open)
             return;
-        const buttons = Array.from(menu.current?.querySelectorAll("button:not(:disabled)") ?? []);
-        (buttons.find((button) => button.dataset.action === restoreFocus.current) ?? buttons[0])?.focus();
-        restoreFocus.current = undefined;
+        menu.current
+            ?.querySelector("button:not(:disabled)")
+            ?.focus();
         const outside = (event) => {
             if (!event.composedPath().includes(menu.current) &&
                 !event.composedPath().includes(trigger.current))
-                setLevels([]);
+                setOpen(false);
         };
         document.addEventListener("pointerdown", outside);
-        return () => document.removeEventListener("pointerdown", outside);
-    }, [levels]);
-    const back = () => {
-        if (levels.length <= 1) {
-            close();
-            return;
-        }
-        restoreFocus.current = parentFocus.current.pop();
-        setLevels(levels.slice(0, -1));
-    };
-    const open = () => {
-        if (levels.length) {
-            close();
-            return;
-        }
-        parentFocus.current = [];
-        const actions = [
-            {
-                id: "images",
-                label: labels.addImages,
-                disabled: !snapshot.promptCapabilities.image,
-                ...(!snapshot.promptCapabilities.image
-                    ? { description: labels.imagesUnsupported }
-                    : {}),
-                run: () => {
-                    onImages();
-                    return undefined;
-                },
-            },
-            ...(snapshot.commands.length
-                ? [
-                    {
-                        id: "commands",
-                        label: labels.commands,
-                        children: snapshot.commands.map((command) => ({
-                            id: `command:${command.name}`,
-                            label: `/${command.name}`,
-                            run: () => {
-                                controller.selectCommand(command.name);
-                                focusComposer();
-                                return undefined;
-                            },
-                        })),
-                    },
-                ]
-                : []),
-            ...controller.getComposerActions(),
-            ...(snapshot.contextSelection.canAdd
-                ? [
-                    {
-                        id: "context",
-                        label: labels.addContext,
-                        disabled: snapshot.contextSelection.busy,
-                        run: async () => {
-                            await controller.addContext();
-                            return undefined;
-                        },
-                    },
-                ]
-                : []),
-        ];
-        setLevels([actions]);
-    };
-    return (_jsxs("div", { className: "paui-composer-menu", children: [_jsx("button", { ref: trigger, type: "button", className: "paui-context-add", "aria-label": labels.composerAdd, "aria-haspopup": "menu", "aria-expanded": Boolean(levels.length), disabled: disabled, onClick: open, children: "+" }), levels.length > 0 && (_jsxs("div", { ref: menu, role: "menu", "aria-label": labels.composerAdd, className: "paui-composer-menu__panel", onKeyDown: (event) => {
+        document.addEventListener("focusin", outside);
+        return () => {
+            document.removeEventListener("pointerdown", outside);
+            document.removeEventListener("focusin", outside);
+        };
+    }, [open]);
+    function rows(items, parentId) {
+        return items.map((action, index) => {
+            const id = `${parentId}-${index}`;
+            if (action.children) {
+                return action.children.length ? (_jsxs("div", { role: "group", "aria-label": action.label, children: [_jsx("small", { children: action.label }), rows(action.children, id)] }, action.id)) : null;
+            }
+            return (_jsxs("button", { type: "button", role: "menuitem", "data-action": action.id, disabled: action.disabled, "aria-label": action.label, "aria-describedby": action.description ? id : undefined, title: action.description, onClick: () => {
+                    close();
+                    onChoose(action);
+                }, children: [_jsx("span", { children: action.label }), action.description && _jsx("small", { id: id, children: action.description })] }, action.id));
+        });
+    }
+    return (_jsxs("div", { className: "paui-composer-menu", children: [_jsx("button", { ref: trigger, type: "button", className: variant === "add" ? "paui-context-add" : "paui-shortcut", "aria-label": label, "aria-haspopup": "menu", "aria-expanded": open, disabled: disabled, onClick: () => {
+                    if (!open)
+                        onOpen();
+                    setOpen(!open);
+                }, children: variant === "add" ? "+" : label }), open && (_jsx("div", { ref: menu, role: "menu", "aria-label": label, className: "paui-composer-menu__panel", onKeyDown: (event) => {
                     if (event.key === "Escape" || event.key === "ArrowLeft") {
                         event.preventDefault();
                         event.stopPropagation();
-                        back();
-                    }
-                    else if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
-                        event.preventDefault();
-                        const buttons = Array.from(menu.current?.querySelectorAll("button:not(:disabled)") ?? []);
-                        const index = buttons.indexOf(event.target);
-                        const next = event.key === "Home"
-                            ? 0
-                            : event.key === "End"
-                                ? buttons.length - 1
-                                : (index +
-                                    (event.key === "ArrowDown" ? 1 : -1) +
-                                    buttons.length) %
-                                    buttons.length;
-                        buttons[next]?.focus();
-                    }
-                    else if (event.key === "ArrowRight") {
-                        const target = event.target;
-                        if (target.getAttribute("aria-haspopup") === "menu") {
-                            event.preventDefault();
-                            target.click();
-                        }
+                        close();
                     }
                     else if (event.key === "Tab")
-                        setLevels([]);
-                }, children: [levels.length > 1 && (_jsxs("button", { type: "button", role: "menuitem", onClick: back, children: ["\u2190 ", labels.back] })), levels.at(-1).map((action) => (_jsxs("button", { type: "button", role: "menuitem", "data-action": action.id, disabled: action.disabled, title: action.description, "aria-description": action.description, "aria-haspopup": action.children ? "menu" : undefined, onClick: () => {
-                            if (action.children) {
-                                parentFocus.current.push(action.id);
-                                setLevels([...levels, action.children]);
-                            }
-                            else {
-                                close();
-                                runAction(async () => {
-                                    const inserted = await controller.runComposerAction(action);
-                                    if (inserted)
-                                        focusComposer();
-                                });
-                            }
-                        }, children: [action.label, action.children ? " ›" : ""] }, action.id)))] }))] }));
+                        setOpen(false);
+                    else
+                        moveMenuFocus(event);
+                }, children: rows(typeof actions === "function" ? actions() : actions, menuId) }))] }));
+}
+export function moveMenuFocus(event) {
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key))
+        return;
+    const items = Array.from(event.currentTarget.querySelectorAll('button[role="menuitem"]:not(:disabled)'));
+    if (!items.length)
+        return;
+    event.preventDefault();
+    const index = items.indexOf(event.target);
+    const next = event.key === "Home"
+        ? 0
+        : event.key === "End"
+            ? items.length - 1
+            : (index + (event.key === "ArrowDown" ? 1 : -1) + items.length) %
+                items.length;
+    items[next]?.focus();
+}
+export function fitComposerPanel(panel) {
+    const unit = panel
+        ?.closest(".paui-composer-wrap")
+        ?.querySelector(".paui-composer-unit");
+    const root = panel?.closest(".pretty-aui");
+    if (!panel || !unit || !root)
+        return;
+    const fit = () => {
+        const available = unit.getBoundingClientRect().top - root.getBoundingClientRect().top - 8;
+        panel.style.maxHeight =
+            Math.max(48, Math.min(320, Math.floor(available))) + "px";
+    };
+    fit();
+    const observer = globalThis.ResizeObserver
+        ? new ResizeObserver(fit)
+        : undefined;
+    observer?.observe(root);
+    observer?.observe(unit);
+    return () => observer?.disconnect();
 }
 //# sourceMappingURL=ComposerMenu.js.map

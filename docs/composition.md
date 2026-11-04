@@ -35,13 +35,23 @@ The session drawer also receives bounded summaries for every loaded session so
 running turns, pending interactions, and failures remain discoverable without
 rendering background transcripts. Draft and transcript scroll state are kept
 per loaded session. Selecting a session never interrupts work in another one.
-The drawer keeps those summaries in one compact line: loaded sessions expose
-their phase and pending interactions, while catalog-only sessions expose a
-compact relative update time. A non-current session exposes its supported
-actions from a keyboard-accessible trailing menu; the built-in menu contains
-only Agent-supported deletion and confirms before deleting. Closing a loaded
-session remains a controller lifecycle operation and is not presented as a row
-action.
+The drawer shows activity time for idle sessions and a status for active turns,
+pending interactions or errors. It offers Agent-supported deletion with confirmation.
+
+Pass a `sessionOrganization` adapter to `Chat`, `ChatRoot` or standalone
+mount options to enable pinning, renaming and archiving. Its `list()` returns
+all sparse decorations for the Agent. Pins and archives can surface sessions
+outside the current catalog page using saved title and activity hints. An
+alias alone applies when the session is loaded or listed. The Agent and loaded
+session supply the current title and activity time when available.
+
+Keep the adapter stable for the lifetime of its Agent. The header reads it on
+mount for the current alias and refreshes on drawer open. Overlapping reads
+share the pending `list()`. Adapters should reject failed reads so a later
+open can retry. The drawer keeps previously loaded actions available during
+refresh and reports storage errors locally. The adapter's
+`patch(session, changes)` merges supplied fields. An empty alias restores the Agent title. Return the updated
+decoration, or `null` when no preferences remain.
 
 Pass a `modelPreference` store in `ChatOptions` when new sessions should reuse
 the model selected in another controller lifetime. The controller recognizes
@@ -198,10 +208,12 @@ continues to own outer placement and sizing.
 ## Composer actions
 
 Host composer actions return insertion text. The controller appends it after a
-blank paragraph without replacing existing draft text or sending. Nested action
-groups share the package-owned menu, keyboard navigation and focus restoration.
-Images and Agent commands use that same menu. ContextProvider chips remain
-removable and its add operation is another menu action, never a second `+`.
+blank paragraph. Host shortcuts can run directly or display grouped choices
+in a flat panel. The add panel groups images, Agent commands and other actions
+across the full composer width. Both panels support keyboard navigation and
+restore focus. Call `controller.refreshComposerActions()` when the available
+actions change. ContextProvider chips remain removable and the add operation
+appears in the same menu.
 Standalone draft operations delegate to the controller. Draft lifecycle,
 submission recovery and image limits are owned by the
 [architecture contract](architecture.md#composer-ownership-and-delivery).

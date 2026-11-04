@@ -1,214 +1,168 @@
-import { useEffect, useRef, useState } from "react";
-import type {
-  ChatController,
-  ChatSnapshot,
-  ComposerAction,
-} from "../core/types.js";
-import type { ChatLabels } from "../presentation.js";
+import {
+  type KeyboardEvent,
+  type ReactNode,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import type { ComposerAction } from "../core/types.js";
 
 export function ComposerMenu({
-  controller,
-  snapshot,
-  labels,
+  label,
+  variant,
+  actions,
   disabled,
-  onImages,
-  runAction,
-  focusComposer,
+  onChoose,
+  onOpen,
 }: {
-  controller: ChatController;
-  snapshot: ChatSnapshot;
-  labels: ChatLabels;
+  label: string;
+  variant: "add" | "shortcut";
+  actions: readonly ComposerAction[] | (() => readonly ComposerAction[]);
   disabled: boolean;
-  onImages: () => void;
-  runAction: (operation: () => Promise<unknown>) => void;
-  focusComposer: () => void;
+  onOpen: () => void;
+  onChoose: (action: ComposerAction) => void;
 }) {
-  const [levels, setLevels] = useState<readonly (readonly ComposerAction[])[]>(
-    [],
-  );
+  const [open, setOpen] = useState(false);
+  const menuId = useId();
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
-  const parentFocus = useRef<string[]>([]);
-  const restoreFocus = useRef<string | undefined>(undefined);
+  useLayoutEffect(
+    () => (open ? fitComposerPanel(menu.current) : undefined),
+    [open],
+  );
   const close = () => {
-    setLevels([]);
+    setOpen(false);
     trigger.current?.focus();
   };
   useEffect(() => {
-    setLevels([]);
-  }, [snapshot.sessionInstanceId]);
-  useEffect(() => {
-    if (!levels.length) return;
-    const buttons = Array.from(
-      menu.current?.querySelectorAll<HTMLButtonElement>(
-        "button:not(:disabled)",
-      ) ?? [],
-    );
-    (
-      buttons.find(
-        (button) => button.dataset.action === restoreFocus.current,
-      ) ?? buttons[0]
-    )?.focus();
-    restoreFocus.current = undefined;
-    const outside = (event: PointerEvent) => {
+    if (!open) return;
+    menu.current
+      ?.querySelector<HTMLButtonElement>("button:not(:disabled)")
+      ?.focus();
+    const outside = (event: Event) => {
       if (
         !event.composedPath().includes(menu.current!) &&
         !event.composedPath().includes(trigger.current!)
       )
-        setLevels([]);
+        setOpen(false);
     };
     document.addEventListener("pointerdown", outside);
-    return () => document.removeEventListener("pointerdown", outside);
-  }, [levels]);
-  const back = () => {
-    if (levels.length <= 1) {
-      close();
-      return;
-    }
-    restoreFocus.current = parentFocus.current.pop();
-    setLevels(levels.slice(0, -1));
-  };
-  const open = () => {
-    if (levels.length) {
-      close();
-      return;
-    }
-    parentFocus.current = [];
-    const actions: ComposerAction[] = [
-      {
-        id: "images",
-        label: labels.addImages,
-        disabled: !snapshot.promptCapabilities.image,
-        ...(!snapshot.promptCapabilities.image
-          ? { description: labels.imagesUnsupported }
-          : {}),
-        run: () => {
-          onImages();
-          return undefined;
-        },
-      },
-      ...(snapshot.commands.length
-        ? [
-            {
-              id: "commands",
-              label: labels.commands,
-              children: snapshot.commands.map((command) => ({
-                id: `command:${command.name}`,
-                label: `/${command.name}`,
-                run: () => {
-                  controller.selectCommand(command.name);
-                  focusComposer();
-                  return undefined;
-                },
-              })),
-            },
-          ]
-        : []),
-      ...controller.getComposerActions(),
-      ...(snapshot.contextSelection.canAdd
-        ? [
-            {
-              id: "context",
-              label: labels.addContext,
-              disabled: snapshot.contextSelection.busy,
-              run: async () => {
-                await controller.addContext();
-                return undefined;
-              },
-            },
-          ]
-        : []),
-    ];
-    setLevels([actions]);
-  };
+    document.addEventListener("focusin", outside);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("focusin", outside);
+    };
+  }, [open]);
+  function rows(items: readonly ComposerAction[], parentId: string): ReactNode {
+    return items.map((action, index) => {
+      const id = `${parentId}-${index}`;
+      if (action.children) {
+        return action.children.length ? (
+          <div key={action.id} role="group" aria-label={action.label}>
+            <small>{action.label}</small>
+            {rows(action.children, id)}
+          </div>
+        ) : null;
+      }
+      return (
+        <button
+          key={action.id}
+          type="button"
+          role="menuitem"
+          data-action={action.id}
+          disabled={action.disabled}
+          aria-label={action.label}
+          aria-describedby={action.description ? id : undefined}
+          title={action.description}
+          onClick={() => {
+            close();
+            onChoose(action);
+          }}
+        >
+          <span>{action.label}</span>
+          {action.description && <small id={id}>{action.description}</small>}
+        </button>
+      );
+    });
+  }
   return (
     <div className="paui-composer-menu">
       <button
         ref={trigger}
         type="button"
-        className="paui-context-add"
-        aria-label={labels.composerAdd}
+        className={variant === "add" ? "paui-context-add" : "paui-shortcut"}
+        aria-label={label}
         aria-haspopup="menu"
-        aria-expanded={Boolean(levels.length)}
+        aria-expanded={open}
         disabled={disabled}
-        onClick={open}
+        onClick={() => {
+          if (!open) onOpen();
+          setOpen(!open);
+        }}
       >
-        +
+        {variant === "add" ? "+" : label}
       </button>
-      {levels.length > 0 && (
+      {open && (
         <div
           ref={menu}
           role="menu"
-          aria-label={labels.composerAdd}
+          aria-label={label}
           className="paui-composer-menu__panel"
           onKeyDown={(event) => {
             if (event.key === "Escape" || event.key === "ArrowLeft") {
               event.preventDefault();
               event.stopPropagation();
-              back();
-            } else if (
-              ["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)
-            ) {
-              event.preventDefault();
-              const buttons = Array.from(
-                menu.current?.querySelectorAll<HTMLButtonElement>(
-                  "button:not(:disabled)",
-                ) ?? [],
-              );
-              const index = buttons.indexOf(event.target as HTMLButtonElement);
-              const next =
-                event.key === "Home"
-                  ? 0
-                  : event.key === "End"
-                    ? buttons.length - 1
-                    : (index +
-                        (event.key === "ArrowDown" ? 1 : -1) +
-                        buttons.length) %
-                      buttons.length;
-              buttons[next]?.focus();
-            } else if (event.key === "ArrowRight") {
-              const target = event.target as HTMLButtonElement;
-              if (target.getAttribute("aria-haspopup") === "menu") {
-                event.preventDefault();
-                target.click();
-              }
-            } else if (event.key === "Tab") setLevels([]);
+              close();
+            } else if (event.key === "Tab") setOpen(false);
+            else moveMenuFocus(event);
           }}
         >
-          {levels.length > 1 && (
-            <button type="button" role="menuitem" onClick={back}>
-              ← {labels.back}
-            </button>
-          )}
-          {levels.at(-1)!.map((action) => (
-            <button
-              key={action.id}
-              type="button"
-              role="menuitem"
-              data-action={action.id}
-              disabled={action.disabled}
-              title={action.description}
-              aria-description={action.description}
-              aria-haspopup={action.children ? "menu" : undefined}
-              onClick={() => {
-                if (action.children) {
-                  parentFocus.current.push(action.id);
-                  setLevels([...levels, action.children]);
-                } else {
-                  close();
-                  runAction(async () => {
-                    const inserted = await controller.runComposerAction(action);
-                    if (inserted) focusComposer();
-                  });
-                }
-              }}
-            >
-              {action.label}
-              {action.children ? " ›" : ""}
-            </button>
-          ))}
+          {rows(typeof actions === "function" ? actions() : actions, menuId)}
         </div>
       )}
     </div>
   );
+}
+
+export function moveMenuFocus(event: KeyboardEvent<HTMLElement>) {
+  if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+  const items = Array.from(
+    event.currentTarget.querySelectorAll<HTMLButtonElement>(
+      'button[role="menuitem"]:not(:disabled)',
+    ),
+  );
+  if (!items.length) return;
+  event.preventDefault();
+  const index = items.indexOf(event.target as HTMLButtonElement);
+  const next =
+    event.key === "Home"
+      ? 0
+      : event.key === "End"
+        ? items.length - 1
+        : (index + (event.key === "ArrowDown" ? 1 : -1) + items.length) %
+          items.length;
+  items[next]?.focus();
+}
+
+export function fitComposerPanel(panel: HTMLElement | null) {
+  const unit = panel
+    ?.closest(".paui-composer-wrap")
+    ?.querySelector(".paui-composer-unit");
+  const root = panel?.closest(".pretty-aui");
+  if (!panel || !unit || !root) return;
+  const fit = () => {
+    const available =
+      unit.getBoundingClientRect().top - root.getBoundingClientRect().top - 8;
+    panel.style.maxHeight =
+      Math.max(48, Math.min(320, Math.floor(available))) + "px";
+  };
+  fit();
+  const observer = globalThis.ResizeObserver
+    ? new ResizeObserver(fit)
+    : undefined;
+  observer?.observe(root);
+  observer?.observe(unit);
+  return () => observer?.disconnect();
 }

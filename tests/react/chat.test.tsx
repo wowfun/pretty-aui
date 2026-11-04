@@ -17,6 +17,7 @@ import {
   ChatTranscript,
   formatSessionAge,
 } from "../../src/react/Chat.js";
+import type { SessionDecoration } from "../../src/presentation.js";
 import { formatMessageTimestamp } from "../../src/react/MessageActions.js";
 import type {
   ChatActivity,
@@ -148,6 +149,222 @@ describe("Chat composition", () => {
     expect(new Set(interactionIds).size).toBe(2);
   });
 
+  it("reads an inline organization adapter once per host identity, independent of snapshot updates", async () => {
+    const controller = new FakeChatController();
+    const list = vi.fn(async () => [
+      { sessionId: "session-1", alias: "Shared name" },
+    ]);
+    const patch = vi.fn();
+    const host = () => (
+      <Chat controller={controller} sessionOrganization={{ list, patch }} />
+    );
+    const view = render(host());
+    await screen.findByText("Shared name");
+    act(() => controller.setDraft("typing"));
+    expect(list).toHaveBeenCalledTimes(1);
+    view.rerender(host());
+    await screen.findByText("Shared name");
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it("scopes organization errors to the drawer and retries on open", async () => {
+    const mountRead = deferred<SessionDecoration[]>();
+    const adapter = {
+      list: vi
+        .fn()
+        .mockReturnValueOnce(mountRead.promise)
+        .mockRejectedValueOnce(new Error("Metadata unavailable"))
+        .mockResolvedValue([
+          { sessionId: "session-1", alias: "Restored title" },
+        ]),
+      patch: vi.fn(),
+    };
+    const controller = new FakeChatController();
+    render(<Chat controller={controller} sessionOrganization={adapter} />);
+    await act(async () => mountRead.reject(new Error("Mount read failed")));
+    expect(screen.queryByRole("alert")).toBeNull();
+    const open = screen.getByRole("button", { name: "Sessions" });
+    fireEvent.click(open);
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("dialog")).getByRole("alert"),
+      ).toHaveTextContent("Metadata unavailable"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    fireEvent.click(open);
+    expect(await screen.findByText("Restored title")).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(adapter.patch).not.toHaveBeenCalled();
+  });
+
+  it("returns focus to the renamed row after save, cancel, and Escape", async () => {
+    const session = { sessionId: "session-1", title: "Original" };
+    const adapter = {
+      list: vi.fn(async () => []),
+      patch: vi.fn(async (_row: unknown, changes: { alias?: string }) => ({
+        ...session,
+        ...changes,
+      })),
+    };
+    const controller = new FakeChatController({
+      sessions: { sessions: [session] },
+    });
+    render(<Chat controller={controller} sessionOrganization={adapter} />);
+    fireEvent.click(screen.getByRole("button", { name: "Sessions" }));
+    const dialog = within(screen.getByRole("dialog"));
+    for (const method of ["save", "cancel", "escape"]) {
+      fireEvent.click(
+        await dialog.findByRole("button", { name: /^Actions for / }),
+      );
+      fireEvent.click(dialog.getByRole("menuitem", { name: "Rename session" }));
+      const input = dialog.getByRole("textbox", { name: "Rename session" });
+      expect(input).toHaveFocus();
+      fireEvent.contextMenu(input);
+      expect(dialog.queryByRole("menu")).toBeNull();
+      if (method === "save") {
+        fireEvent.change(input, { target: { value: "Renamed" } });
+        fireEvent.click(dialog.getByRole("button", { name: "Continue" }));
+      } else if (method === "cancel") {
+        fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+      } else fireEvent.keyDown(input, { key: "Escape" });
+      await waitFor(() =>
+        expect(
+          dialog.getByRole("button", { name: "Actions for Renamed" }),
+        ).toHaveFocus(),
+      );
+    }
+    expect(adapter.patch).toHaveBeenCalledTimes(1);
+    const archive = dialog.getByRole("button", { name: "Archive session" });
+    fireEvent.contextMenu(archive);
+    expect(dialog.queryByRole("menu")).toBeNull();
+  });
+
+  it("retains organization actions during refresh and merges edits with other refreshed rows", async () => {
+    const refresh = deferred<SessionDecoration[]>();
+    const catalog = { sessionId: "session-1", title: "Agent title" };
+    const adapter = {
+      list: vi
+        .fn()
+        .mockResolvedValueOnce([
+          { ...catalog, title: "Old hint", alias: "Selected alias" },
+        ])
+        .mockReturnValueOnce(refresh.promise),
+      patch: vi.fn().mockResolvedValue({
+        ...catalog,
+        alias: "Selected alias",
+        pinned: true,
+      }),
+    };
+    const controller = new FakeChatController({
+      sessions: { sessions: [catalog] },
+    });
+    render(
+      <Chat
+        controller={controller}
+        sessionOrganization={adapter}
+        labels={{ sessionAge: () => "Last active" }}
+      />,
+    );
+    await screen.findByText("Selected alias");
+    fireEvent.click(screen.getByRole("button", { name: "Sessions" }));
+    const drawer = within(screen.getByRole("dialog"));
+    expect(drawer.getByRole("button", { name: "Archived" })).toBeVisible();
+    fireEvent.click(
+      drawer.getByRole("button", { name: "Actions for Selected alias" }),
+    );
+    fireEvent.click(drawer.getByRole("menuitem", { name: "Pin session" }));
+    expect(await drawer.findByRole("img", { name: "Pinned" })).toHaveAttribute(
+      "title",
+      "Pinned",
+    );
+    await act(async () =>
+      refresh.resolve([
+        { ...catalog, alias: "Stale alias" },
+        { sessionId: "off-page", alias: "Alias only" },
+        {
+          sessionId: "other-pin",
+          pinned: true,
+          title: "Off-page pin",
+          updatedAt: "2026-08-29T12:00:00Z",
+        },
+      ]),
+    );
+    expect(drawer.getByText("Off-page pin")).toBeVisible();
+    expect(drawer.queryByText("Alias only")).toBeNull();
+    expect(
+      drawer.getByRole("button", { name: /Selected alias/, current: "page" }),
+    ).toBeVisible();
+    expect(drawer.getAllByRole("img", { name: "Pinned" })).toHaveLength(2);
+    const row = drawer.getByText("Off-page pin").closest(".paui-session")!;
+    const select = row.querySelector(".paui-session__select")!;
+    const date = new Intl.DateTimeFormat(undefined, {
+      dateStyle: "long",
+      timeStyle: "medium",
+    }).format(new Date("2026-08-29T12:00:00Z"));
+    expect(select).toHaveAccessibleDescription(`Last active ${date}`);
+    act(() =>
+      controller.setSnapshot({
+        loadedSessions: [
+          { sessionId: "other-pin", phase: "idle", interactionCount: 0 },
+        ],
+      }),
+    );
+    expect(select).toHaveAccessibleDescription(`Last active ${date}`);
+    expect(adapter.patch).toHaveBeenCalledTimes(1);
+  });
+
+  it("shares an in-flight mount read with the drawer and discards the previous adapter's result", async () => {
+    const read = deferred<SessionDecoration[]>();
+    const first = { list: vi.fn(() => read.promise), patch: vi.fn() };
+    const second = {
+      list: vi.fn(async () => [
+        { sessionId: "session-1", alias: "Current Agent" },
+      ]),
+      patch: vi.fn(),
+    };
+    const controller = new FakeChatController();
+    const view = render(
+      <Chat controller={controller} sessionOrganization={first} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Sessions" }));
+    expect(first.list).toHaveBeenCalledTimes(1);
+    view.rerender(
+      <Chat controller={controller} sessionOrganization={second} />,
+    );
+    await screen.findByText("Current Agent");
+    await act(async () =>
+      read.resolve([{ sessionId: "session-1", alias: "Previous Agent" }]),
+    );
+    expect(screen.queryByText("Previous Agent")).toBeNull();
+    expect(second.list).toHaveBeenCalledTimes(1);
+  });
+
+  it("styles host shortcuts independently of their labels", () => {
+    const controller = new FakeChatController();
+    vi.spyOn(controller, "getComposerActions").mockReturnValue([
+      {
+        id: "plus",
+        label: "+",
+        placement: "shortcut",
+        children: [{ id: "note", label: "Note", run: () => "note" }],
+      },
+    ]);
+    render(<Chat controller={controller} />);
+    expect(screen.getByRole("button", { name: "+" })).toHaveClass(
+      "paui-shortcut",
+    );
+    const add = screen.getByRole("button", {
+      name: "Add to message",
+    });
+    fireEvent.click(add);
+    expect(
+      within(screen.getByRole("menu")).queryByText("Add to message", {
+        exact: true,
+      }),
+    ).toBeNull();
+  });
+
   it("traps focus in the modal session drawer and restores its opener", () => {
     const controller = new FakeChatController({
       sessions: { sessions: [] },
@@ -266,14 +483,11 @@ describe("Chat composition", () => {
       closable.querySelector(".paui-session__spinner"),
     ).not.toBeInTheDocument();
     expect(
-      within(background as HTMLElement).getByText("Awaiting User"),
-    ).toBeVisible();
-    expect(
       within(background as HTMLElement).getByText("2 pending interactions"),
     ).toBeVisible();
     expect(
-      background.querySelector(".paui-session__meta-separator"),
-    ).toHaveTextContent("·");
+      within(closable as HTMLElement).getByText("Time unavailable"),
+    ).toBeVisible();
     expect(
       within(active as HTMLElement).queryByRole("button", {
         name: "Actions for Active work",
@@ -375,10 +589,11 @@ describe("Chat composition", () => {
       "now",
     );
     expect(formatSessionAge(ago(minute - 1), now)).toBe("now");
-    expect(formatSessionAge(ago(5 * minute), now)).toBe("5m");
+    expect(formatSessionAge(ago(5 * minute), now)).toBe("5min");
     expect(formatSessionAge(ago(3 * hour), now)).toBe("3h");
     expect(formatSessionAge(ago(2 * day), now)).toBe("2d");
-    expect(formatSessionAge(ago(60 * day), now)).toBe("2mo");
+    expect(formatSessionAge(ago(7 * day), now)).toBe("1w");
+    expect(formatSessionAge(ago(60 * day), now)).toBe("2m");
     expect(formatSessionAge(ago(400 * day), now)).toBe("1y");
   });
 
@@ -413,7 +628,14 @@ describe("Chat composition", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Sessions" }));
 
-    expect(screen.getByText("now:0")).toBeInTheDocument();
+    const row = screen.getByText("now:0").closest(".paui-session");
+    fireEvent.focus(row!.querySelector(".paui-session__select")!);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(
+      new Intl.DateTimeFormat(undefined, {
+        dateStyle: "long",
+        timeStyle: "medium",
+      }).format(new Date("2999-01-01T00:00:00Z")),
+    );
   });
 
   it("allows a new session while the selected session is running", () => {
@@ -614,6 +836,9 @@ describe("Transcript", () => {
     fireEvent.input(composer, { target: { value: "xss" } });
     fireEvent.keyDown(composer, { key: "Enter", code: "Enter" });
     await waitFor(() => expect(screen.getByText("answer")).toBeInTheDocument());
+    const summary = await screen.findByRole("button", { name: /Completed in/ });
+    expect(view.container.querySelector(".paui-tool")).toBeNull();
+    fireEvent.click(summary);
     expect(
       view.container.querySelectorAll(".paui-thought .paui-markdown"),
     ).toHaveLength(1);
@@ -651,6 +876,10 @@ describe("Transcript", () => {
     });
     render(<Chat controller={controller} />);
 
+    for (const summary of screen.getAllByRole("button", {
+      name: /Completed in 1s/,
+    }))
+      fireEvent.click(summary);
     expect(screen.getAllByRole("button", { name: "Copy" })).toHaveLength(4);
     expect(
       within(
@@ -663,6 +892,184 @@ describe("Transcript", () => {
         { name: "Copy" },
       ),
     ).toBeNull();
+  });
+
+  it("folds a confirmed replay without inventing time and leaves the uncertain tail open", () => {
+    const controller = new FakeChatController({
+      activities: [
+        message("user", "old question"),
+        message("thought", "old steps"),
+        message("assistant", "old answer"),
+        message("user", "last question"),
+        message("thought", "last steps"),
+        message("assistant", "last answer"),
+      ],
+    });
+    const view = render(<Chat controller={controller} />);
+    const summary = screen.getByRole("button", {
+      name: "Completed",
+    });
+    expect(view.container.querySelectorAll("time")).toHaveLength(0);
+    expect(
+      view.container.querySelector(".paui-thought .paui-flow-preview"),
+    ).toHaveTextContent("last steps");
+    fireEvent.click(summary);
+    act(() => controller.setSnapshot({ phase: "running" }));
+    expect(screen.getByRole("button", { name: "Completed" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    expect(
+      screen.getByText("old steps", { selector: ".paui-flow-preview" }),
+    ).toBeVisible();
+  });
+
+  it("leaves an explicitly interrupted replay expanded when a later turn completes", () => {
+    const controller = new FakeChatController({
+      activities: [
+        message("user", "first"),
+        message("thought", "partial steps"),
+        { ...message("assistant", "partial answer"), replayCompleted: false },
+        message("user", "next", 1_000),
+        message("thought", "completed steps"),
+        message("assistant", "final answer", 2_000),
+      ],
+    });
+    render(<Chat controller={controller} />);
+    expect(
+      screen.getByText("partial steps", { selector: ".paui-flow-preview" }),
+    ).toBeVisible();
+    expect(screen.getByText("partial answer")).toBeVisible();
+    expect(screen.queryByText("completed steps")).toBeNull();
+    expect(screen.getAllByRole("button", { name: /Completed/ })).toHaveLength(
+      1,
+    );
+  });
+
+  it("keeps interleaved notices visible and remembers opened steps across session selection", () => {
+    const activities = [
+      message("user", "question", 1_000),
+      message("assistant", "intermediate"),
+      {
+        type: "notice" as const,
+        id: "notice",
+        text: "Host update",
+        level: "info" as const,
+      },
+      message("assistant", "final answer", 4_000),
+    ];
+    const controller = new FakeChatController({ activities });
+    render(<Chat controller={controller} />);
+    expect(screen.getByText("Host update")).toBeVisible();
+    expect(screen.queryByText("intermediate")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Completed in 3s/ }));
+    act(() => controller.setSnapshot({ sessionId: "other", activities }));
+    expect(screen.queryByText("intermediate")).toBeNull();
+    act(() =>
+      controller.setSnapshot({
+        sessionId: "session-1",
+        activities: activities.map((item) => ({ ...item })),
+      }),
+    );
+    expect(screen.getByText("intermediate")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: /Completed in 3s/ }),
+    ).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("offers effort inside the model selector and directly when effort is the only option", () => {
+    const model = {
+      type: "select" as const,
+      id: "model",
+      category: "model",
+      name: "Model",
+      currentValue: "large",
+      options: [{ value: "large", name: "Large" }],
+    };
+    const effort = {
+      type: "select" as const,
+      id: "effort",
+      category: "thought_level",
+      name: "Effort",
+      currentValue: "high",
+      options: [
+        { value: "high", name: "High" },
+        { value: "low", name: "Low" },
+      ],
+    };
+    const controller = new FakeChatController({
+      configOptions: [effort, { ...model, currentValue: "", options: [] }],
+    });
+    render(<Chat controller={controller} />);
+    const trigger = screen.getByRole("button", { name: "Model" });
+    fireEvent.click(trigger);
+    expect(screen.getByRole("menuitem", { name: /Model/ })).toBeDisabled();
+    fireEvent.click(screen.getByRole("menuitem", { name: /Effort/ }));
+    expect(screen.getByRole("menuitemradio", { name: "High" })).toBeVisible();
+    fireEvent.keyDown(screen.getByRole("menu", { name: "Effort" }), {
+      key: "Escape",
+    });
+    expect(screen.getByRole("menuitem", { name: /Effort/ })).toHaveFocus();
+    fireEvent.click(trigger);
+    act(() => controller.setSnapshot({ configOptions: [effort, model] }));
+    expect(trigger).toHaveTextContent("LargeHigh");
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole("menuitem", { name: /Effort/ }));
+    expect(screen.getByRole("menu", { name: "Effort" })).toBeVisible();
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Low" }));
+    act(() => controller.setSnapshot({ configOptions: [effort] }));
+    expect(screen.getByRole("combobox", { name: "Effort" })).toBeVisible();
+  });
+
+  it("filters a grouped model catalog and commits the highlighted choice from search", () => {
+    const controller = new FakeChatController({
+      configOptions: [
+        {
+          id: "model",
+          name: "Model",
+          type: "select",
+          currentValue: "deepseek/pro",
+          options: [
+            { value: "deepseek/pro", name: "deepseek/DeepSeek Pro" },
+            { value: "router/other", name: "DeepSeek Flash", group: "Gateway" },
+            { value: "deepseek/flash", name: "deepseek/DeepSeek Flash" },
+            { value: "router/org/model", name: "org/model", group: "Gateway" },
+            { value: "local", name: "Local" },
+          ],
+        },
+      ],
+    });
+    render(<Chat controller={controller} />);
+    const trigger = screen.getByRole("button", { name: "Model" });
+    expect(trigger).toHaveTextContent(/^DeepSeek Pro$/);
+    expect(trigger).toHaveAttribute("title", "DeepSeek Pro");
+    fireEvent.click(trigger);
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "Model DeepSeek Pro" }),
+    );
+    const search = screen.getByRole("combobox", { name: "Search models" });
+    expect(search).toHaveFocus();
+    expect(screen.getByText("deepseek", { exact: true })).toBeVisible();
+    expect(screen.getByText("Gateway", { exact: true })).toBeVisible();
+    expect(
+      screen.getAllByRole("option", { name: "DeepSeek Flash" }),
+    ).toHaveLength(2);
+    expect(
+      screen.getByRole("option", { name: "org/model" }),
+    ).toHaveAccessibleDescription("Gateway");
+    fireEvent.change(search, { target: { value: "dskf" } });
+    expect(screen.getAllByRole("option")).toHaveLength(2);
+    fireEvent.keyDown(search, { key: "Escape" });
+    const modelRow = screen.getByRole("menuitem", { name: /Model/ });
+    expect(modelRow).toHaveFocus();
+    fireEvent.keyDown(modelRow, { key: "Tab" });
+    const input = screen.getByRole("combobox", { name: "Search models" });
+    fireEvent.change(input, { target: { value: "gateway" } });
+    fireEvent.keyDown(input, { key: "Tab" });
+    expect(controller.configChanges).toEqual([
+      { id: "model", value: "router/other" },
+    ]);
+    expect(trigger).toHaveFocus();
   });
 
   it("withholds final-answer actions until the active turn settles", () => {
@@ -2354,9 +2761,10 @@ describe("Composer", () => {
     fireEvent.input(composer, { target: { value: "/rev" } });
     fireEvent.click(screen.getByRole("option", { name: /\/review/ }));
     expect(composer).toHaveValue("/review ");
-    const model = screen.getByRole("combobox", { name: "Model" });
+    const model = screen.getByRole("button", { name: "Model" });
     fireEvent.click(model);
-    fireEvent.click(screen.getByRole("option", { name: "Fast" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Model/ }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Fast" }));
     expect(controller.configChanges).toEqual([{ id: "model", value: "fast" }]);
   });
 
@@ -2379,7 +2787,12 @@ describe("Composer", () => {
 
     render(<Chat controller={controller} labels={{ mode: "模式" }} />);
 
-    expect(screen.getByRole("combobox", { name: "模式" })).toBeVisible();
+    const mode = screen.getByRole("combobox", { name: "模式" });
+    expect(mode).toBeVisible();
+    const add = screen.getByRole("button", { name: "Add to message" });
+    expect(add.compareDocumentPosition(mode)).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
     expect(screen.queryByRole("combobox", { name: "Mode" })).toBeNull();
   });
 
@@ -2387,8 +2800,8 @@ describe("Composer", () => {
     const controller = new FakeChatController({
       configOptions: [
         {
-          id: "model",
-          name: "Model",
+          id: "latency",
+          name: "Latency",
           type: "select",
           currentValue: "balanced",
           options: [
@@ -2399,7 +2812,7 @@ describe("Composer", () => {
       ],
     });
     render(<Chat controller={controller} />);
-    const model = screen.getByRole("combobox", { name: "Model" });
+    const model = screen.getByRole("combobox", { name: "Latency" });
     model.focus();
 
     fireEvent.keyDown(model, { key: "ArrowUp" });
@@ -2411,12 +2824,14 @@ describe("Composer", () => {
     expect(document.activeElement).toBe(model);
 
     fireEvent.keyDown(model, { key: "Escape" });
-    expect(screen.queryByRole("listbox", { name: "Model" })).toBeNull();
+    expect(screen.queryByRole("listbox", { name: "Latency" })).toBeNull();
     expect(document.activeElement).toBe(model);
 
     fireEvent.keyDown(model, { key: "ArrowUp" });
     fireEvent.keyDown(model, { key: "Enter" });
-    expect(controller.configChanges).toEqual([{ id: "model", value: "fast" }]);
+    expect(controller.configChanges).toEqual([
+      { id: "latency", value: "fast" },
+    ]);
     expect(document.activeElement).toBe(model);
   });
 

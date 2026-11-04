@@ -61,6 +61,24 @@
                 respond(message.id, {
                   sessionId: `dist-session-${sessionCount}`,
                   modes: { currentModeId: "", availableModes: [] },
+                  configOptions: [
+                    {
+                      id: "model",
+                      name: "Model",
+                      type: "select",
+                      currentValue: "fixture/balanced",
+                      options: [
+                        "balanced",
+                        "fast",
+                        "small",
+                        "medium",
+                        "large",
+                      ].map((model) => ({
+                        value: `fixture/${model}`,
+                        name: `fixture/${model}`,
+                      })),
+                    },
+                  ],
                 });
               } else if (message.method === "session/prompt") {
                 promptCount += 1;

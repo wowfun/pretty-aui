@@ -1,7 +1,8 @@
 import { Fragment as _Fragment, jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
+import { ModelMenu } from "./ModelMenu.js";
 import { ComposerImages } from "./ComposerImages.js";
 import { EMPTY_DRAFT, MAX_DRAFT_IMAGE_BYTES, imageBytes, } from "../core/composer.js";
-import { ComposerMenu } from "./ComposerMenu.js";
+import { ComposerMenu, fitComposerPanel, moveMenuFocus, } from "./ComposerMenu.js";
 import { ImageInputError, readComposerImages } from "./composer-images.js";
 import DOMPurify from "isomorphic-dompurify";
 import { Marked, Renderer } from "marked";
@@ -47,6 +48,7 @@ const CONNECTING_CONTROLLER = {
     removeDraftImage() { },
     selectCommand() { },
     recoverDraft() { },
+    refreshComposerActions() { },
     getComposerActions: () => [],
     async runComposerAction() {
         return false;
@@ -140,6 +142,7 @@ function SubscribedChatRoot(props) {
         controller,
         snapshot,
         labels,
+        sessionOrganization: props.sessionOrganization,
         toolActivityRenderer: props.toolActivityRenderer,
         actionError,
         runAction,
@@ -152,17 +155,88 @@ function SubscribedChatRoot(props) {
         controller,
         id,
         labels,
+        props.sessionOrganization,
         props.toolActivityRenderer,
         runAction,
         snapshot,
     ]);
     return (_jsx("section", { className: ["pretty-aui", props.className].filter(Boolean).join(" "), "data-pretty-aui-slot": "root", "data-surface": surface, "data-scheme": colorScheme, "data-phase": snapshot.phase, style: props.style, "aria-label": snapshot.agentName ?? labels.assistantName, children: _jsx(ChatContext.Provider, { value: value, children: props.children }) }));
 }
+const SESSION_DATE_FORMAT = new Intl.DateTimeFormat(undefined, {
+    dateStyle: "long",
+    timeStyle: "medium",
+});
+const EMPTY_DECORATIONS = new Map();
+function applyDecoration(rows, id, row) {
+    if (row)
+        rows.set(id, row);
+    else
+        rows.delete(id);
+}
 /** Renders session identity, protocol state, new-session, and history actions. */
 export function ChatHeader() {
-    const { controller, snapshot, labels, runAction } = useChatContext("ChatHeader");
+    const { controller, snapshot, labels, runAction, sessionOrganization } = useChatContext("ChatHeader");
     const [sessionsOpen, setSessionsOpen] = useState(false);
-    const currentTitle = snapshot.sessionTitle ?? labels.sessionUntitled;
+    const [organization, setOrganization] = useState();
+    const pendingRead = useRef(null);
+    const cached = organization?.adapter === sessionOrganization ? organization : undefined;
+    const decorations = cached?.rows ?? EMPTY_DECORATIONS;
+    const refreshOrganization = useCallback(async () => {
+        if (!sessionOrganization ||
+            pendingRead.current?.adapter === sessionOrganization)
+            return;
+        const read = {
+            adapter: sessionOrganization,
+            writes: new Map(),
+        };
+        pendingRead.current = read;
+        try {
+            const rows = await read.adapter.list();
+            if (pendingRead.current !== read)
+                return;
+            const next = new Map(rows.map((row) => [row.sessionId, row]));
+            // A slow list response can arrive after a successful local edit.
+            for (const [id, row] of read.writes)
+                applyDecoration(next, id, row);
+            setOrganization({ adapter: read.adapter, rows: next });
+        }
+        catch (reason) {
+            if (pendingRead.current !== read)
+                return;
+            setOrganization((previous) => ({
+                adapter: read.adapter,
+                rows: previous?.adapter === read.adapter ? previous.rows : undefined,
+                error: reason instanceof Error ? reason.message : String(reason),
+            }));
+        }
+        finally {
+            if (pendingRead.current === read)
+                pendingRead.current = null;
+        }
+    }, [sessionOrganization]);
+    useEffect(() => {
+        void refreshOrganization();
+        return () => {
+            pendingRead.current = null;
+        };
+    }, [refreshOrganization]);
+    const updateDecoration = cached?.rows
+        ? async (session, changes) => {
+            const row = await cached.adapter.patch(session, changes);
+            const read = pendingRead.current;
+            if (read?.adapter === cached.adapter)
+                read.writes.set(session.sessionId, row);
+            setOrganization((previous) => {
+                if (!previous?.rows || previous.adapter !== cached.adapter)
+                    return previous;
+                const rows = new Map(previous.rows);
+                applyDecoration(rows, session.sessionId, row);
+                return { ...previous, rows };
+            });
+        }
+        : undefined;
+    const currentTitle = decorations.get(snapshot.sessionId ?? "")?.alias ||
+        (snapshot.sessionTitle ?? labels.sessionUntitled);
     const parent = snapshot.sessionTrail.at(-1);
     const canCreateSession = snapshot.protocolVersion !== undefined &&
         snapshot.phase !== "connecting" &&
@@ -177,7 +251,11 @@ export function ChatHeader() {
                                             : snapshot.phase })] })) : (_jsxs("div", { children: [_jsx("strong", { children: currentTitle }), _jsx("span", { className: "paui-protocol", children: snapshot.protocolVersion
                                             ? `ACP v${snapshot.protocolVersion}`
                                             : snapshot.phase })] }))] }), _jsxs("div", { className: "paui-header__actions", children: [snapshot.usage ? (_jsx("span", { className: "paui-usage", children: labels.usage(snapshot.usage.used, snapshot.usage.size) })) : null, snapshot.capabilities.listSessions ||
-                                snapshot.loadedSessions.length > 1 ? (_jsxs("button", { className: "paui-icon-button", type: "button", onClick: () => setSessionsOpen(true), children: [_jsx(HistoryIcon, {}), _jsx("span", { className: "paui-sr-only", children: labels.sessions })] })) : null, _jsxs("button", { className: "paui-icon-button", type: "button", disabled: !canCreateSession, onClick: () => runAction(() => controller.newSession()), children: [_jsx(NewChatIcon, {}), _jsx("span", { className: "paui-sr-only", children: labels.newChat })] })] })] }), sessionsOpen ? (_jsx(SessionDrawer, { controller: controller, snapshot: snapshot, labels: labels, onClose: () => setSessionsOpen(false) })) : null] }));
+                                sessionOrganization ||
+                                snapshot.loadedSessions.length > 1 ? (_jsxs("button", { className: "paui-icon-button", type: "button", onClick: () => {
+                                    setSessionsOpen(true);
+                                    void refreshOrganization();
+                                }, children: [_jsx(HistoryIcon, {}), _jsx("span", { className: "paui-sr-only", children: labels.sessions })] })) : null, _jsxs("button", { className: "paui-icon-button", type: "button", disabled: !canCreateSession, onClick: () => runAction(() => controller.newSession()), children: [_jsx(NewChatIcon, {}), _jsx("span", { className: "paui-sr-only", children: labels.newChat })] })] })] }), sessionsOpen ? (_jsx(SessionDrawer, { controller: controller, snapshot: snapshot, labels: labels, decorations: decorations, organizationError: cached?.error, updateDecoration: updateDecoration, onClose: () => setSessionsOpen(false) })) : null] }));
 }
 /** Renders normalized conversation history and owns transcript scrolling. */
 export function ChatTranscript() {
@@ -259,13 +337,39 @@ export function ChatTranscript() {
             observer.observe(scrollerRef.current);
         return () => observer.disconnect();
     }, [scrollToBottom]);
-    const groups = useMemo(() => groupActivities(snapshot.activities), [snapshot.activities]);
+    const turns = useMemo(() => groupTurns(snapshot.activities), [snapshot.activities]);
+    const [disclosures, setDisclosures] = useState(() => new Map());
+    const saved = disclosures.get(snapshot.sessionId);
+    const expandedTurns = saved?.instance === snapshot.sessionInstanceId ? saved?.turns : undefined;
+    const toggleTurn = (id) => {
+        // Retain only loaded sessions and turns still present, on a user toggle
+        // rather than scanning retained disclosures on every streaming update.
+        const next = new Map(disclosures);
+        for (const session of next.keys()) {
+            if (session !== snapshot.sessionId &&
+                !snapshot.loadedSessions.some((row) => row.sessionId === session))
+                next.delete(session);
+        }
+        const ids = new Set(turns
+            .filter((turn) => expandedTurns?.has(turn.id))
+            .map((turn) => turn.id));
+        if (ids.has(id))
+            ids.delete(id);
+        else
+            ids.add(id);
+        if (ids.size)
+            next.set(snapshot.sessionId, {
+                instance: snapshot.sessionInstanceId,
+                turns: ids,
+            });
+        else
+            next.delete(snapshot.sessionId);
+        setDisclosures(next);
+    };
     const turnActive = snapshot.phase === "running" ||
         snapshot.phase === "awaiting_user" ||
         snapshot.phase === "cancelling";
-    const activeGroupIndex = turnActive ? lastTurnGroupIndex(groups) : -1;
-    const completedAnswerIds = useMemo(() => settledAssistantMessageIds(snapshot.activities, turnActive), [snapshot.activities, turnActive]);
-    return (_jsxs(_Fragment, { children: [_jsx("main", { ref: scrollerRef, className: "paui-body", "data-pretty-aui-slot": "transcript", tabIndex: 0, onScroll: updatePinned, children: _jsxs("div", { className: "paui-transcript", ref: contentRef, children: [snapshot.historyGap ? (_jsxs("aside", { className: "paui-notice", role: "status", children: [_jsx(InfoIcon, {}), _jsxs("div", { children: [_jsx("strong", { children: labels.historyGapTitle }), _jsx("span", { children: labels.historyGap })] })] })) : null, !snapshot.activities.length ? (_jsxs("div", { className: "paui-empty", children: [_jsx(SparkIcon, {}), _jsx("strong", { children: labels.emptyTitle }), _jsx("p", { children: labels.emptyDescription })] })) : null, groups.map((group, index) => group.kind === "notice" ? (_jsx(NoticeGroup, { group: group, labels: labels }, group.id)) : (_jsx(TurnGroup, { group: group, labels: labels, toolActivityRenderer: toolActivityRenderer, active: index === activeGroupIndex, completedAnswerIds: completedAnswerIds }, group.id)))] }) }), !pinned ? (_jsx("div", { className: "paui-to-bottom-row", children: _jsx("button", { className: "paui-to-bottom", type: "button", onClick: () => scrollToBottom("smooth"), "aria-label": labels.scrollToLatest, children: _jsx(DownIcon, {}) }) })) : null] }));
+    return (_jsxs(_Fragment, { children: [_jsx("main", { ref: scrollerRef, className: "paui-body", "data-pretty-aui-slot": "transcript", tabIndex: 0, onScroll: updatePinned, children: _jsxs("div", { className: "paui-transcript", ref: contentRef, children: [snapshot.historyGap ? (_jsxs("aside", { className: "paui-notice", role: "status", children: [_jsx(InfoIcon, {}), _jsxs("div", { children: [_jsx("strong", { children: labels.historyGapTitle }), _jsx("span", { children: labels.historyGap })] })] })) : null, !snapshot.activities.length ? (_jsxs("div", { className: "paui-empty", children: [_jsx(SparkIcon, {}), _jsx("strong", { children: labels.emptyTitle }), _jsx("p", { children: labels.emptyDescription })] })) : null, turns.map((turn, index) => (_jsx(TurnGroup, { turn: turn, followedByTurn: index < turns.length - 1, labels: labels, expanded: expandedTurns?.has(turn.id) ?? false, onToggle: toggleTurn, toolActivityRenderer: toolActivityRenderer, active: turnActive && index === turns.length - 1 }, sessionKey + turn.id)))] }) }), !pinned ? (_jsx("div", { className: "paui-to-bottom-row", children: _jsx("button", { className: "paui-to-bottom", type: "button", onClick: () => scrollToBottom("smooth"), "aria-label": labels.scrollToLatest, children: _jsx(DownIcon, {}) }) })) : null] }));
 }
 /** Renders authentication, ACP interactions, and reconnectable errors. */
 export function ChatInteractions() {
@@ -287,58 +391,64 @@ export function ChatInteractions() {
     }, [interactionIdentity, snapshot.interactions.length]);
     return (_jsxs("div", { ref: interactionsRef, className: "paui-interactions", "data-pretty-aui-slot": "interactions", children: [snapshot.phase === "auth_required" ? _jsx(AuthPanel, {}) : null, snapshot.interactions.map((interaction) => interaction.type === "permission" ? (_jsx(PermissionCard, { interaction: interaction, controller: controller, labels: labels }, interaction.id)) : (_jsx(ElicitationCard, { interaction: interaction, controller: controller, labels: labels }, interaction.id))), snapshot.error ? (_jsxs("aside", { className: "paui-error", role: "alert", children: [_jsxs("div", { children: [_jsx("strong", { children: labels.error }), _jsx("span", { children: snapshot.error.message })] }), snapshot.error.retryable ? (_jsx("button", { type: "button", onClick: () => runAction(() => controller.reconnect()), children: labels.retry })) : null] })) : null, actionError && !snapshot.error ? (_jsx("aside", { className: "paui-error", role: "alert", children: _jsxs("div", { children: [_jsx("strong", { children: labels.error }), _jsx("span", { children: actionError })] }) })) : null] }));
 }
-function lastTurnGroupIndex(groups) {
-    for (let index = groups.length - 1; index >= 0; index -= 1) {
-        if (groups[index]?.kind === "turn")
-            return index;
-    }
-    return -1;
-}
-function groupActivities(activities) {
-    const groups = [];
+// Notices keep their own flow rows without breaking the surrounding turn.
+function groupTurns(activities) {
+    const turns = [];
     let turn;
-    const flushTurn = () => {
-        if (!turn)
-            return;
-        groups.push({ kind: "turn", ...turn });
-        turn = undefined;
-    };
     for (const activity of activities) {
-        if (activity.type === "notice") {
-            flushTurn();
-            const previous = groups.at(-1);
-            if (previous?.kind === "notice") {
-                groups[groups.length - 1] = {
-                    ...previous,
-                    activities: [...previous.activities, activity],
-                };
+        const user = activity.type === "message" && activity.role === "user";
+        if (user || !turn) {
+            turn = { id: activity.id, steps: 0, groups: [] };
+            turns.push(turn);
+            if (user) {
+                turn.user = activity;
+                turn.groups.push({ notice: false, activities: [] });
+                continue;
             }
-            else {
-                groups.push({
-                    kind: "notice",
-                    id: activity.id,
-                    activities: [activity],
-                });
-            }
-            continue;
         }
-        if (activity.type === "message" && activity.role === "user") {
-            flushTurn();
-            turn = { id: activity.id, user: activity, activities: [] };
+        const notice = activity.type === "notice";
+        let group = turn.groups.at(-1);
+        if (!group || group.notice !== notice) {
+            group = { notice, activities: [] };
+            turn.groups.push(group);
         }
-        else {
-            turn ??= { id: activity.id, activities: [] };
-            turn.activities.push(activity);
+        group.activities.push(activity);
+        if (!notice) {
+            turn.steps++;
+            turn.last = activity;
+            if (activity.type === "message" && activity.role === "assistant")
+                turn.answer = activity;
         }
     }
-    flushTurn();
-    return groups;
+    return turns;
 }
-function NoticeGroup({ group, labels, }) {
-    return (_jsx("div", { className: "paui-notice-group", children: group.activities.map((activity) => (_jsx(ActivityRow, { activity: activity, labels: labels, running: false, showMessageActions: false }, activity.id))) }));
-}
-function TurnGroup({ group, labels, toolActivityRenderer, active, completedAnswerIds, }) {
-    return (_jsxs("article", { className: "paui-turn", children: [group.user ? (_jsx(MessageView, { message: group.user, labels: labels, showActions: true })) : null, group.activities.length ? (_jsx("div", { className: "paui-activities", children: group.activities.map((activity, index) => (_jsx(ActivityRow, { activity: activity, labels: labels, toolActivityRenderer: toolActivityRenderer, running: active && index === group.activities.length - 1, showMessageActions: completedAnswerIds.has(activity.id) }, activity.id))) })) : null] }));
+function TurnGroup({ turn, followedByTurn, active, labels, toolActivityRenderer, expanded, onToggle, }) {
+    const { user, answer } = turn;
+    const fold = !active &&
+        user &&
+        answer &&
+        turn.steps > 1 &&
+        (answer.replayCompleted ??
+            (answer.timestamp !== undefined ||
+                (followedByTurn &&
+                    user.timestamp === undefined &&
+                    turn.last === answer)));
+    const seconds = fold && user.timestamp !== undefined && answer.timestamp !== undefined
+        ? Math.max(0, Math.floor((answer.timestamp - user.timestamp) / 1000))
+        : undefined;
+    const row = (activity) => (_jsx(ActivityRow, { activity: activity, labels: labels, toolActivityRenderer: toolActivityRenderer, running: active && activity === turn.last, showMessageActions: !active && activity === answer }, activity.id));
+    return (_jsx(_Fragment, { children: turn.groups.map((group, index) => {
+            if (group.notice)
+                return (_jsx("div", { className: "paui-notice-group", children: group.activities.map(row) }, index));
+            const visible = fold && !expanded
+                ? group.activities.includes(answer)
+                    ? row(answer)
+                    : null
+                : group.activities.map(row);
+            if (index > 0 && !visible)
+                return null;
+            return (_jsxs("article", { className: "paui-turn", children: [index === 0 && user && (_jsx(MessageView, { message: user, labels: labels, showActions: true })), (group.activities.length > 0 || fold) && (_jsxs("div", { className: "paui-activities", children: [index === 0 && fold && (_jsxs("button", { type: "button", className: "paui-turn-summary", "aria-expanded": expanded, onClick: () => onToggle(turn.id), children: [labels.turnCompleted(seconds), " ", _jsx("span", { "aria-hidden": "true", children: expanded ? "⌃" : "⌄" })] })), visible] }))] }, index));
+        }) }));
 }
 const ActivityRow = memo(function ActivityRow({ activity, labels, toolActivityRenderer, running, showMessageActions, }) {
     return (_jsx("div", { className: "paui-activity", "data-pretty-aui-slot": "activity", "data-kind": activity.type === "message"
@@ -460,35 +570,7 @@ function MessageView({ message, labels, running = false, showActions = false, })
     if (message.role === "thought") {
         return (_jsx(ThoughtDisclosure, { message: message, labels: labels, running: running }));
     }
-    return (_jsxs("div", { className: "paui-message", "data-pretty-aui-slot": "message", "data-role": message.role, "data-pending": message.pending || undefined, "data-time-hover-root": showActions || undefined, "aria-live": message.role === "assistant" && running ? "polite" : undefined, "aria-atomic": message.role === "assistant" && running ? "false" : undefined, children: [_jsxs("div", { className: "paui-message__bubble", children: [_jsx("span", { className: "paui-message__label", children: message.role === "user" ? labels.you : labels.assistantName }), _jsx("div", { className: "paui-message__content", children: message.content.map((block, index) => (_jsx(ContentView, { block: block, labels: labels }, index))) })] }), showActions ? (_jsx(MessageActions, { content: message.content, timestamp: message.timestamp, clock: message.role === "user" ? "start" : "end", labels: labels })) : null] }));
-}
-function settledAssistantMessageIds(activities, active) {
-    const settled = new Set();
-    let hasTurnActivity = false;
-    let lastAssistantId;
-    const settleTurn = () => {
-        if (lastAssistantId)
-            settled.add(lastAssistantId);
-        hasTurnActivity = false;
-        lastAssistantId = undefined;
-    };
-    for (const activity of activities) {
-        if (activity.type === "notice")
-            continue;
-        if (activity.type === "message" && activity.role === "user") {
-            if (hasTurnActivity)
-                settleTurn();
-            hasTurnActivity = true;
-            continue;
-        }
-        hasTurnActivity = true;
-        if (activity.type === "message" && activity.role === "assistant") {
-            lastAssistantId = activity.id;
-        }
-    }
-    if (!active && hasTurnActivity)
-        settleTurn();
-    return settled;
+    return (_jsxs("div", { className: "paui-message", "data-pretty-aui-slot": "message", "data-role": message.role, "data-pending": message.pending || undefined, "aria-live": message.role === "assistant" && running ? "polite" : undefined, "aria-atomic": message.role === "assistant" && running ? "false" : undefined, children: [_jsxs("div", { className: "paui-message__bubble", children: [_jsx("span", { className: "paui-message__label", children: message.role === "user" ? labels.you : labels.assistantName }), _jsx("div", { className: "paui-message__content", children: message.content.map((block, index) => (_jsx(ContentView, { block: block, labels: labels }, index))) })] }), showActions ? (_jsx(MessageActions, { content: message.content, timestamp: message.timestamp, clock: message.role === "user" ? "start" : "end", labels: labels })) : null] }));
 }
 function ThoughtDisclosure({ message, labels, running, }) {
     const previewRef = useRef(null);
@@ -661,7 +743,6 @@ export function ChatComposer() {
     const [commandsDismissed, setCommandsDismissed] = useState(false);
     const composingRef = useRef(false);
     const textareaRef = useRef(null);
-    const composerCardRef = useRef(null);
     const commandsRef = useRef(null);
     const sessionKey = sessionCacheKey(snapshot);
     const fileRef = useRef(null);
@@ -691,6 +772,57 @@ export function ChatComposer() {
             return;
         controller.addDraftImages(images);
     });
+    const hostActions = useMemo(() => controller.getComposerActions(), [controller, snapshot.composerActionsRevision]);
+    const chooseAction = (action) => runAction(async () => {
+        if (await controller.runComposerAction(action))
+            textareaRef.current?.focus();
+    });
+    const mode = snapshot.configOptions.find((o) => o.category === "mode" || o.id === "mode");
+    const model = snapshot.configOptions.find((o) => o.type === "select" && (o.category === "model" || o.id === "model"));
+    const effort = snapshot.configOptions.find((o) => o.type === "select" &&
+        (o.category === "thought_level" || o.id === "effort"));
+    const addActions = () => [
+        {
+            id: "images",
+            label: labels.addImages,
+            disabled: !snapshot.promptCapabilities.image,
+            ...(!snapshot.promptCapabilities.image
+                ? { description: labels.imagesUnsupported }
+                : {}),
+            run: () => {
+                fileRef.current?.click();
+                return undefined;
+            },
+        },
+        ...(snapshot.contextSelection.canAdd
+            ? [
+                {
+                    id: "context",
+                    label: labels.addContext,
+                    disabled: snapshot.contextSelection.busy,
+                    run: async () => {
+                        await controller.addContext();
+                        return undefined;
+                    },
+                },
+            ]
+            : []),
+        ...hostActions.filter((action) => !action.placement),
+        {
+            id: "commands",
+            label: labels.commands,
+            children: snapshot.commands.map((cmd) => ({
+                id: `command:${cmd.name}`,
+                label: `/${cmd.name}`,
+                description: cmd.description,
+                run: () => {
+                    controller.selectCommand(cmd.name);
+                    textareaRef.current?.focus();
+                    return undefined;
+                },
+            })),
+        },
+    ];
     const placement = snapshot.activities.some((activity) => activity.type !== "notice") ||
         snapshot.interactions.length ||
         snapshot.phase === "auth_required" ||
@@ -771,34 +903,7 @@ export function ChatComposer() {
         }
     };
     const commandsId = `${ids.instance}-commands`;
-    useLayoutEffect(() => {
-        const listbox = commandsRef.current;
-        const composer = composerCardRef.current;
-        const root = listbox?.closest(".pretty-aui");
-        if (!listbox || !composer || !root)
-            return;
-        const updateHeight = () => {
-            const available = composer.getBoundingClientRect().top -
-                root.getBoundingClientRect().top -
-                8;
-            listbox.style.maxHeight = `${Math.max(48, Math.min(320, Math.floor(available)))}px`;
-        };
-        updateHeight();
-        const observer = globalThis.ResizeObserver
-            ? new ResizeObserver(updateHeight)
-            : undefined;
-        observer?.observe(root);
-        observer?.observe(composer);
-        globalThis.addEventListener?.("resize", updateHeight);
-        return () => {
-            observer?.disconnect();
-            globalThis.removeEventListener?.("resize", updateHeight);
-        };
-    }, [
-        matchingCommands.length,
-        placement,
-        snapshot.contextSelection.items.length,
-    ]);
+    useLayoutEffect(() => fitComposerPanel(commandsRef.current), [matchingCommands.length, placement]);
     useLayoutEffect(() => {
         const listbox = commandsRef.current;
         const option = listbox?.querySelector(`#${commandsId}-${selectedCommandIndex}`);
@@ -813,49 +918,51 @@ export function ChatComposer() {
                 option.offsetTop + option.offsetHeight - listbox.clientHeight;
         }
     }, [commandsId, matchingCommands.length, selectedCommandIndex]);
-    return (_jsxs("footer", { className: "paui-composer-wrap", "data-pretty-aui-slot": "composer", "data-placement": placement, children: [matchingCommands.length ? (_jsx("div", { ref: commandsRef, className: "paui-commands", role: "listbox", id: commandsId, "aria-label": labels.commands, children: matchingCommands.map((command, index) => (_jsxs("button", { type: "button", id: `${commandsId}-${index}`, role: "option", "aria-selected": index === selectedCommandIndex, onMouseDown: (event) => event.preventDefault(), onClick: () => chooseCommand(command.name), children: [_jsxs("code", { children: ["/", command.name] }), _jsx("span", { children: command.description })] }, command.name))) })) : null, _jsxs("div", { ref: composerCardRef, className: "paui-composer", "data-pretty-aui-slot": "composer-input", onDragOver: (event) => {
-                    if (event.dataTransfer.types.includes("Files"))
-                        event.preventDefault();
-                }, onDrop: (event) => {
-                    if (!event.dataTransfer.files.length)
-                        return;
-                    event.preventDefault();
-                    event.stopPropagation();
-                    if (!disabled)
-                        addImages(Array.from(event.dataTransfer.files));
-                }, children: [mounted && (_jsx("input", { ref: fileRef, type: "file", accept: "image/png,image/jpeg,image/webp,image/gif", multiple: true, hidden: true, onChange: (event) => {
-                            const files = Array.from(event.currentTarget.files ?? []);
-                            event.currentTarget.value = "";
-                            if (files.length)
-                                addImages(files);
-                        } })), snapshot.draft.images.length > 0 && (_jsxs("div", { className: "paui-composer-images", role: "group", "aria-label": labels.addImages, children: [_jsx(ComposerImages, { images: snapshot.draft.images, sessionInstanceId: snapshot.sessionInstanceId, disabled: disabled, remove: (id) => controller.removeDraftImage(id), labels: labels }), _jsx("small", { children: labels.imageBudget(imageBytes(snapshot.draft.images), MAX_DRAFT_IMAGE_BYTES - imageBytes(snapshot.draft.images)) })] })), snapshot.draft.recoverable.map((item, index) => {
-                        const preview = (item.text || item.images.map((image) => image.name).join(", "))
-                            .replace(/\s+/g, " ")
-                            .slice(0, 80);
-                        return (_jsxs("button", { type: "button", disabled: disabled, "aria-label": `${labels.recoverDraft} ${index + 1}: ${preview}`, onClick: () => runAction(async () => controller.recoverDraft(item.id)), children: [labels.recoverDraft, " ", _jsxs("small", { children: [index + 1, ". ", preview] })] }, item.id));
-                    }), snapshot.contextSelection.items.length ? (_jsx("div", { className: "paui-composer__context", "data-pretty-aui-slot": "composer-context", role: "group", "aria-label": labels.contextSelection, children: snapshot.contextSelection.items.map((item) => (_jsxs("span", { className: "paui-context-chip", "data-pretty-aui-slot": "composer-context-item", title: item.label, children: [_jsx("span", { className: "paui-context-chip__label", children: item.label }), snapshot.contextSelection.canRemove ? (_jsx("button", { type: "button", "aria-label": labels.removeContext(item.label), title: labels.removeContext(item.label), disabled: disabled || running || snapshot.contextSelection.busy, onMouseDown: (event) => event.preventDefault(), onClick: () => runAction(() => controller.removeContext(item.id)), children: _jsx("span", { "aria-hidden": "true", children: "\u00D7" }) })) : null] }, item.id))) })) : null, _jsx("textarea", { ref: textareaRef, rows: 1, value: value, disabled: unavailable, readOnly: snapshot.draft.locked, "aria-busy": snapshot.draft.locked || undefined, onPaste: (event) => {
-                            if (event.clipboardData.getData("text/plain"))
-                                return;
-                            const files = Array.from(event.clipboardData.files);
-                            if (files.length) {
+    return (_jsxs("footer", { className: "paui-composer-wrap", "data-pretty-aui-slot": "composer", "data-placement": placement, children: [matchingCommands.length ? (_jsx("div", { ref: commandsRef, className: "paui-commands", role: "listbox", id: commandsId, "aria-label": labels.commands, children: matchingCommands.map((command, index) => (_jsxs("button", { type: "button", id: `${commandsId}-${index}`, role: "option", "aria-selected": index === selectedCommandIndex, onMouseDown: (event) => event.preventDefault(), onClick: () => chooseCommand(command.name), children: [_jsxs("code", { children: ["/", command.name] }), _jsx("span", { children: command.description })] }, command.name))) })) : null, _jsxs("div", { className: "paui-composer-unit", children: [hostActions.some((action) => action.placement === "shortcut") && (_jsx("div", { className: "paui-shortcuts", children: hostActions
+                            .filter((action) => action.placement === "shortcut")
+                            .map((action) => action.children ? (_jsx(ComposerMenu, { label: action.label, variant: "shortcut", actions: action.children, disabled: disabled || !!action.disabled, onOpen: () => setCommandsDismissed(true), onChoose: chooseAction }, sessionKey + action.id)) : (_jsx("button", { className: "paui-shortcut", type: "button", disabled: disabled || action.disabled, onClick: () => chooseAction(action), children: action.label }, action.id))) })), _jsxs("div", { className: "paui-composer", "data-pretty-aui-slot": "composer-input", onDragOver: (event) => {
+                            if (event.dataTransfer.types.includes("Files"))
                                 event.preventDefault();
-                                if (!disabled)
-                                    addImages(files);
-                            }
-                        }, placeholder: labels.composerPlaceholder, "aria-label": labels.composerPlaceholder, role: "combobox", "aria-autocomplete": "list", "aria-haspopup": "listbox", "aria-controls": matchingCommands.length ? commandsId : undefined, "aria-expanded": Boolean(matchingCommands.length), "aria-activedescendant": matchingCommands.length
-                            ? `${commandsId}-${selectedCommandIndex}`
-                            : undefined, onInput: (event) => {
-                            if (snapshot.draft.locked)
+                        }, onDrop: (event) => {
+                            if (!event.dataTransfer.files.length)
                                 return;
-                            const nextValue = event.currentTarget.value;
-                            controller.setDraft(nextValue);
-                            setCommandIndex(0);
-                            setCommandsDismissed(false);
-                        }, onCompositionStart: () => {
-                            composingRef.current = true;
-                        }, onCompositionEnd: () => {
-                            composingRef.current = false;
-                        }, onKeyDown: onKeyDown }), _jsxs("div", { className: "paui-composer__actions", "data-pretty-aui-slot": "composer-actions", children: [_jsx(ComposerMenu, { controller: controller, snapshot: snapshot, labels: labels, disabled: disabled, onImages: () => fileRef.current?.click(), runAction: runAction, focusComposer: () => textareaRef.current?.focus() }), snapshot.configOptions.length ? (_jsx(ConfigBar, { controller: controller, options: snapshot.configOptions })) : (_jsx("span", {})), running ? (_jsxs("button", { className: "paui-send paui-stop", type: "button", onMouseDown: (event) => event.preventDefault(), onClick: () => runAction(() => controller.cancel()), disabled: snapshot.phase === "cancelling", children: [_jsx(StopIcon, {}), _jsx("span", { className: "paui-sr-only", children: labels.stop })] })) : (_jsxs("button", { className: "paui-send", type: "button", onMouseDown: (event) => event.preventDefault(), onClick: submit, disabled: disabled || (!value.trim() && !snapshot.draft.images.length), children: [_jsx(SendIcon, {}), _jsx("span", { className: "paui-sr-only", children: labels.send })] }))] })] })] }));
+                            event.preventDefault();
+                            event.stopPropagation();
+                            if (!disabled)
+                                addImages(Array.from(event.dataTransfer.files));
+                        }, children: [mounted && (_jsx("input", { ref: fileRef, type: "file", accept: "image/png,image/jpeg,image/webp,image/gif", multiple: true, hidden: true, onChange: (event) => {
+                                    const files = Array.from(event.currentTarget.files ?? []);
+                                    event.currentTarget.value = "";
+                                    if (files.length)
+                                        addImages(files);
+                                } })), snapshot.draft.images.length > 0 && (_jsxs("div", { className: "paui-composer-images", role: "group", "aria-label": labels.addImages, children: [_jsx(ComposerImages, { images: snapshot.draft.images, sessionInstanceId: snapshot.sessionInstanceId, disabled: disabled, remove: (id) => controller.removeDraftImage(id), labels: labels }), _jsx("small", { children: labels.imageBudget(imageBytes(snapshot.draft.images), MAX_DRAFT_IMAGE_BYTES - imageBytes(snapshot.draft.images)) })] })), snapshot.draft.recoverable.map((item, index) => {
+                                const preview = (item.text || item.images.map((image) => image.name).join(", "))
+                                    .replace(/\s+/g, " ")
+                                    .slice(0, 80);
+                                return (_jsxs("button", { type: "button", disabled: disabled, "aria-label": `${labels.recoverDraft} ${index + 1}: ${preview}`, onClick: () => runAction(async () => controller.recoverDraft(item.id)), children: [labels.recoverDraft, " ", _jsxs("small", { children: [index + 1, ". ", preview] })] }, item.id));
+                            }), snapshot.contextSelection.items.length ? (_jsx("div", { className: "paui-composer__context", "data-pretty-aui-slot": "composer-context", role: "group", "aria-label": labels.contextSelection, children: snapshot.contextSelection.items.map((item) => (_jsxs("span", { className: "paui-context-chip", "data-pretty-aui-slot": "composer-context-item", title: item.label, children: [_jsx("span", { className: "paui-context-chip__label", children: item.label }), snapshot.contextSelection.canRemove ? (_jsx("button", { type: "button", "aria-label": labels.removeContext(item.label), title: labels.removeContext(item.label), disabled: disabled || running || snapshot.contextSelection.busy, onMouseDown: (event) => event.preventDefault(), onClick: () => runAction(() => controller.removeContext(item.id)), children: _jsx("span", { "aria-hidden": "true", children: "\u00D7" }) })) : null] }, item.id))) })) : null, _jsx("textarea", { ref: textareaRef, rows: 1, value: value, disabled: unavailable, readOnly: snapshot.draft.locked, "aria-busy": snapshot.draft.locked || undefined, onPaste: (event) => {
+                                    if (event.clipboardData.getData("text/plain"))
+                                        return;
+                                    const files = Array.from(event.clipboardData.files);
+                                    if (files.length) {
+                                        event.preventDefault();
+                                        if (!disabled)
+                                            addImages(files);
+                                    }
+                                }, placeholder: labels.composerPlaceholder, "aria-label": labels.composerPlaceholder, role: "combobox", "aria-autocomplete": "list", "aria-haspopup": "listbox", "aria-controls": matchingCommands.length ? commandsId : undefined, "aria-expanded": Boolean(matchingCommands.length), "aria-activedescendant": matchingCommands.length
+                                    ? `${commandsId}-${selectedCommandIndex}`
+                                    : undefined, onInput: (event) => {
+                                    if (snapshot.draft.locked)
+                                        return;
+                                    const nextValue = event.currentTarget.value;
+                                    controller.setDraft(nextValue);
+                                    setCommandIndex(0);
+                                    setCommandsDismissed(false);
+                                }, onCompositionStart: () => {
+                                    composingRef.current = true;
+                                }, onCompositionEnd: () => {
+                                    composingRef.current = false;
+                                }, onKeyDown: onKeyDown }), _jsxs("div", { className: "paui-composer__actions", "data-pretty-aui-slot": "composer-actions", children: [_jsx(ComposerMenu, { label: labels.composerAdd, variant: "add", actions: addActions, disabled: disabled, onOpen: () => setCommandsDismissed(true), onChoose: chooseAction }, sessionKey), mode && _jsx(ConfigBar, { controller: controller, options: [mode] }), _jsx(ConfigBar, { controller: controller, options: snapshot.configOptions.filter((o) => o !== mode && o !== model && o !== effort) }), _jsx("span", { className: "paui-composer-spacer" }), model ? (_jsx(ModelMenu, { model: model, effort: effort, labels: labels, onSelect: (id, value) => controller.setConfigOption(id, value), runAction: runAction }, sessionKey + model.id)) : (effort && (_jsx(ConfigSelect, { controller: controller, label: effort.name, option: effort }, sessionKey + effort.id))), running ? (_jsxs("button", { className: "paui-send paui-stop", type: "button", onMouseDown: (event) => event.preventDefault(), onClick: () => runAction(() => controller.cancel()), disabled: snapshot.phase === "cancelling", children: [_jsx(StopIcon, {}), _jsx("span", { className: "paui-sr-only", children: labels.stop })] })) : (_jsxs("button", { className: "paui-send", type: "button", onMouseDown: (event) => event.preventDefault(), onClick: submit, disabled: disabled || (!value.trim() && !snapshot.draft.images.length), children: [_jsx(SendIcon, {}), _jsx("span", { className: "paui-sr-only", children: labels.send })] }))] })] })] })] }));
 }
 function ConfigBar({ controller, options, }) {
     const { labels, runAction } = useChatContext("ChatComposer");
@@ -1051,7 +1158,7 @@ function AuthPanel() {
     const { controller, snapshot, labels, runAction } = useChatContext("ChatInteractions");
     return (_jsxs("section", { className: "paui-auth", children: [_jsx(ShieldIcon, {}), _jsx("strong", { children: labels.authRequired }), _jsx("div", { children: snapshot.authMethods.map((method) => (_jsx("button", { type: "button", onClick: () => runAction(() => controller.authenticate(method.id)), children: method.name }, method.id))) })] }));
 }
-function SessionDrawer({ controller, snapshot, labels, onClose, }) {
+function SessionDrawer({ controller, snapshot, labels, decorations, organizationError, updateDecoration, onClose, }) {
     const { ids } = useChatContext("ChatHeader");
     const closeRef = useRef(null);
     const dialogRef = useRef(null);
@@ -1062,7 +1169,49 @@ function SessionDrawer({ controller, snapshot, labels, onClose, }) {
     const [error, setError] = useState();
     const [menuSessionId, setMenuSessionId] = useState();
     const [menuPosition, setMenuPosition] = useState();
-    const sessions = mergeDrawerSessions(snapshot);
+    const openMenu = (trigger, sessionId) => {
+        menuTriggerRef.current = trigger;
+        setMenuSessionId(sessionId);
+    };
+    const [archived, setArchived] = useState(false);
+    const [renaming, setRenaming] = useState();
+    const [name, setName] = useState("");
+    const returnToSession = useRef(undefined);
+    const returnAction = useRef(null);
+    useLayoutEffect(() => {
+        if (!returnToSession.current || loading || renaming)
+            return;
+        returnToSession.current = undefined;
+        const drawer = dialogRef.current;
+        if (!drawer?.contains(activeElementFor(drawer)))
+            (returnAction.current ?? closeRef.current)?.focus();
+    }, [loading, renaming]);
+    const sessions = useMemo(() => mergeDrawerSessions(snapshot, decorations, archived), [snapshot.sessions, snapshot.loadedSessions, decorations, archived]);
+    const sections = useMemo(() => {
+        const groups = new Map();
+        for (const row of sessions) {
+            const key = row.pinned ? "pinned" : "cwd:" + (row.cwd ?? "");
+            const group = groups.get(key);
+            if (group)
+                group.push(row);
+            else
+                groups.set(key, [row]);
+        }
+        return [...groups];
+    }, [sessions]);
+    const [collapsed, setCollapsed] = useState(() => new Set());
+    const [preview, setPreview] = useState();
+    const previewSession = preview && sessions.find((row) => row.sessionId === preview.id);
+    const showPreview = (element, id) => {
+        const box = element.getBoundingClientRect();
+        const drawer = dialogRef.current.getBoundingClientRect();
+        const below = box.top - drawer.top < drawer.height / 2;
+        setPreview({
+            id,
+            below,
+            y: below ? box.top - drawer.top : drawer.bottom - box.bottom,
+        });
+    };
     const menuSession = sessions.find((session) => session.sessionId === menuSessionId);
     const drawerNow = Date.now();
     const menuDeleteDisabled = loading ||
@@ -1149,6 +1298,11 @@ function SessionDrawer({ controller, snapshot, labels, onClose, }) {
                     closeMenu(true);
                     return;
                 }
+                if (renaming) {
+                    returnToSession.current = renaming;
+                    setRenaming(undefined);
+                    return;
+                }
                 onClose();
                 return;
             }
@@ -1159,8 +1313,9 @@ function SessionDrawer({ controller, snapshot, labels, onClose, }) {
                     ...dialogRef.current.querySelectorAll(FOCUSABLE_SELECTOR),
                 ].filter((element) => !element.hasAttribute("disabled"))
                 : [];
-            const first = focusable[0];
-            const last = focusable.at(-1);
+            const visible = (element) => getComputedStyle(element).display !== "none";
+            const first = focusable.find(visible);
+            const last = focusable.reverse().find(visible);
             if (!first || !last)
                 return;
             const activeElement = activeElementFor(dialogRef.current);
@@ -1180,7 +1335,7 @@ function SessionDrawer({ controller, snapshot, labels, onClose, }) {
         };
         window.addEventListener("keydown", onKey, true);
         return () => window.removeEventListener("keydown", onKey, true);
-    }, [closeMenu, menuSessionId, onClose]);
+    }, [closeMenu, menuSessionId, onClose, renaming]);
     const select = async (sessionId) => {
         setLoading(true);
         setError(undefined);
@@ -1208,17 +1363,41 @@ function SessionDrawer({ controller, snapshot, labels, onClose, }) {
             setLoading(false);
         }
     };
+    const apply = async (session, changes) => {
+        returnToSession.current = session.sessionId;
+        closeMenu();
+        setPreview(undefined);
+        setLoading(true);
+        setError(undefined);
+        try {
+            await updateDecoration?.(session, changes);
+            setRenaming(undefined);
+        }
+        catch (reason) {
+            setError(reason instanceof Error ? reason.message : String(reason));
+        }
+        finally {
+            setLoading(false);
+        }
+    };
     const deleteSession = async (session) => {
         const title = session.title ?? labels.sessionUntitled;
         if (!window.confirm(labels.confirmDeleteSession(title))) {
             closeMenu(true);
             return;
         }
+        returnToSession.current = session.sessionId;
         closeMenu();
         setLoading(true);
         setError(undefined);
         try {
             await controller.deleteSession(session.sessionId);
+            if (decorations.has(session.sessionId))
+                await updateDecoration?.(session, {
+                    pinned: false,
+                    archived: false,
+                    alias: "",
+                });
         }
         catch (reason) {
             setError(reason instanceof Error ? reason.message : String(reason));
@@ -1230,45 +1409,144 @@ function SessionDrawer({ controller, snapshot, labels, onClose, }) {
     return (_jsx("div", { className: "paui-drawer-backdrop", role: "presentation", onMouseDown: (event) => {
             if (event.target === event.currentTarget)
                 onClose();
-        }, children: _jsxs("aside", { ref: dialogRef, className: "paui-drawer", role: "dialog", "aria-modal": "true", "aria-labelledby": ids.sessionsTitle, children: [_jsxs("header", { children: [_jsx("strong", { id: ids.sessionsTitle, children: labels.sessions }), _jsxs("button", { ref: closeRef, className: "paui-icon-button", type: "button", onClick: onClose, children: [_jsx(CloseIcon, {}), _jsx("span", { className: "paui-sr-only", children: labels.close })] })] }), _jsxs("div", { className: "paui-session-list", children: [loading && !snapshot.sessions ? (_jsx("span", { className: "paui-muted", children: "\u2026" })) : null, !loading && !sessions.length ? (_jsx("span", { className: "paui-muted", children: labels.noSessions })) : null, sessions.map((session) => {
-                            const active = session.sessionId === snapshot.sessionId;
-                            const title = session.title ?? labels.sessionUntitled;
-                            const hasActions = snapshot.capabilities.deleteSession && !active;
-                            const menuOpen = session.sessionId === menuSessionId;
-                            return (_jsxs("div", { className: "paui-session", "data-active": active || undefined, "data-has-actions": hasActions || undefined, "data-loaded": session.loaded !== undefined || undefined, "data-menu-open": menuOpen || undefined, children: [_jsxs("button", { className: "paui-session__select", type: "button", "aria-current": active ? "page" : undefined, disabled: loading || active, onClick: () => void select(session.sessionId), children: [session.loaded?.phase === "running" ? (_jsx("span", { className: "paui-session__spinner", "aria-hidden": "true" })) : null, _jsx("strong", { className: "paui-session__title", children: title })] }), _jsxs("span", { className: "paui-session__trailing", children: [_jsxs("span", { className: "paui-session__meta", children: [_jsx("span", { children: session.loaded
-                                                            ? labels.sessionPhase(session.loaded.phase)
-                                                            : formatSessionAge(session.updatedAt, drawerNow, labels.sessionAge) }), session.loaded?.interactionCount ? (_jsxs(_Fragment, { children: [_jsx("span", { className: "paui-session__meta-separator", "aria-hidden": "true", children: "\u00B7" }), _jsx("span", { children: labels.pendingInteractions(session.loaded.interactionCount) })] })) : null] }), hasActions ? (_jsx("button", { className: "paui-session__action", type: "button", "aria-controls": menuOpen ? `${ids.instance}-session-menu` : undefined, "aria-expanded": menuOpen, "aria-haspopup": "menu", "aria-label": labels.sessionActions(title), disabled: loading, onClick: (event) => {
-                                                    event.stopPropagation();
-                                                    if (menuOpen) {
-                                                        closeMenu(true);
+        }, children: _jsxs("aside", { ref: dialogRef, className: "paui-drawer", role: "dialog", "aria-modal": "true", "aria-labelledby": ids.sessionsTitle, children: [_jsxs("header", { children: [_jsx("strong", { id: ids.sessionsTitle, children: archived ? labels.archivedSessions : labels.sessions }), updateDecoration && (_jsx("button", { className: "paui-session-switch", type: "button", onClick: () => {
+                                setArchived(!archived);
+                                setRenaming(undefined);
+                                closeMenu();
+                            }, children: archived ? labels.sessions : labels.archivedSessions })), _jsxs("button", { ref: closeRef, className: "paui-icon-button", type: "button", onClick: onClose, children: [_jsx(CloseIcon, {}), _jsx("span", { className: "paui-sr-only", children: labels.close })] })] }), _jsxs("div", { className: "paui-session-list", onScroll: () => setPreview(undefined), children: [loading && !snapshot.sessions ? (_jsx("span", { className: "paui-muted", children: "\u2026" })) : null, !loading && !sessions.length ? (_jsx("span", { className: "paui-muted", children: labels.noSessions })) : null, sections.map(([key, members], groupIndex) => {
+                            const cwd = members[0]?.cwd;
+                            const groupName = key === "pinned"
+                                ? labels.pinned
+                                : cwd?.split(/[\\/]/).filter(Boolean).at(-1) ||
+                                    cwd ||
+                                    labels.defaultWorkspace;
+                            return (_jsxs("div", { role: "group", "aria-label": groupName, children: [_jsxs("button", { type: "button", className: "paui-session-group", title: key === "pinned" ? groupName : cwd, "aria-expanded": !collapsed.has(key), onClick: () => {
+                                            setCollapsed((current) => {
+                                                const next = new Set(current);
+                                                if (next.has(key))
+                                                    next.delete(key);
+                                                else
+                                                    next.add(key);
+                                                return next;
+                                            });
+                                            closeMenu();
+                                            setPreview(undefined);
+                                        }, children: [key === "pinned" ? _jsx(PinIcon, {}) : _jsx(FolderIcon, {}), _jsx("span", { children: groupName })] }), !collapsed.has(key) &&
+                                        members.map((session, index) => {
+                                            const active = session.sessionId === snapshot.sessionId;
+                                            const title = session.alias ||
+                                                (session.title ?? labels.sessionUntitled);
+                                            const status = session.loaded?.interactionCount
+                                                ? labels.pendingInteractions(session.loaded.interactionCount)
+                                                : session.loaded && session.loaded.phase !== "idle"
+                                                    ? labels.sessionPhase(session.loaded.phase)
+                                                    : formatSessionAge(session.updatedAt, drawerNow, labels.sessionAge) || labels.sessionTimeUnknown;
+                                            const hasActions = !!updateDecoration ||
+                                                (snapshot.capabilities.deleteSession && !active);
+                                            const menuOpen = session.sessionId === menuSessionId;
+                                            const statusId = `${ids.instance}-status-${groupIndex}-${index}`;
+                                            return (_jsxs("div", { className: "paui-session", onContextMenu: (e) => {
+                                                    if (e.target instanceof Element &&
+                                                        e.target.closest("form, .paui-session__actions"))
                                                         return;
-                                                    }
-                                                    menuTriggerRef.current = event.currentTarget;
-                                                    setMenuPosition(undefined);
-                                                    setMenuSessionId(session.sessionId);
-                                                }, children: _jsx(EllipsisIcon, {}) })) : null] })] }, session.sessionId));
-                        }), snapshot.sessions?.nextCursor ? (_jsx("button", { className: "paui-load-more", type: "button", disabled: loading, onClick: () => void loadMore(snapshot.sessions?.nextCursor), children: labels.loadMore })) : null, error ? (_jsx("span", { className: "paui-error-text", role: "alert", children: error })) : null] }), menuSession &&
-                    snapshot.capabilities.deleteSession &&
-                    menuSession.sessionId !== snapshot.sessionId ? (_jsx("div", { ref: menuRef, id: `${ids.instance}-session-menu`, className: "paui-session-menu", role: "menu", "aria-label": labels.sessionActions(menuSession.title ?? labels.sessionUntitled), style: menuPosition ?? { visibility: "hidden" }, children: _jsxs("button", { ref: menuItemRef, type: "button", role: "menuitem", "aria-disabled": menuDeleteDisabled, onClick: () => {
-                            if (menuDeleteDisabled)
-                                return;
-                            void deleteSession(menuSession);
-                        }, children: [_jsx(TrashIcon, {}), _jsx("span", { children: labels.deleteSession })] }) })) : null] }) }));
+                                                    const trigger = e.currentTarget.querySelector("[aria-haspopup=menu]:enabled");
+                                                    if (!trigger)
+                                                        return;
+                                                    e.preventDefault();
+                                                    openMenu(trigger, session.sessionId);
+                                                }, onPointerEnter: (e) => {
+                                                    if (e.pointerType === "mouse")
+                                                        showPreview(e.currentTarget, session.sessionId);
+                                                }, onPointerLeave: () => setPreview(undefined), onFocusCapture: (e) => showPreview(e.currentTarget, session.sessionId), onBlurCapture: (e) => {
+                                                    if (!e.currentTarget.contains(e.relatedTarget))
+                                                        setPreview(undefined);
+                                                }, "data-active": active || undefined, "data-has-actions": hasActions || undefined, "data-loaded": session.loaded !== undefined || undefined, "data-menu-open": menuOpen || undefined, children: [renaming === session.sessionId ? (_jsxs("form", { className: "paui-session__rename", onSubmit: (e) => {
+                                                            e.preventDefault();
+                                                            void apply(session, { alias: name.trim() });
+                                                        }, children: [_jsx("input", { autoFocus: true, "aria-label": labels.renameSession, maxLength: 256, value: name, onChange: (e) => setName(e.target.value) }), _jsx("button", { type: "submit", disabled: loading, children: labels.accept }), _jsx("button", { type: "button", onClick: () => {
+                                                                    returnToSession.current = session.sessionId;
+                                                                    setRenaming(undefined);
+                                                                }, children: labels.cancel })] })) : (_jsxs("button", { className: "paui-session__select", type: "button", "aria-current": active ? "page" : undefined, "aria-describedby": session.fullTime
+                                                            ? `${statusId} ${statusId}-time`
+                                                            : statusId, disabled: loading || active, onClick: () => void select(session.sessionId), children: [session.loaded?.phase === "running" ? (_jsx("span", { className: "paui-session__spinner", "aria-hidden": "true" })) : null, session.pinned && (_jsx("span", { role: "img", "aria-label": labels.pinned, title: labels.pinned, children: _jsx(PinIcon, {}) })), _jsx("strong", { className: "paui-session__title", children: _jsx("span", { children: title }) })] })), _jsxs("span", { className: "paui-session__trailing", children: [_jsx("span", { className: "paui-session__meta", id: statusId, children: status }), session.fullTime && (_jsx("span", { hidden: true, id: `${statusId}-time`, children: session.fullTime })), hasActions && !renaming ? (_jsxs("span", { className: "paui-session__actions", children: [_jsx("button", { className: "paui-session__action", type: "button", ref: returnToSession.current === session.sessionId
+                                                                            ? returnAction
+                                                                            : undefined, "aria-controls": menuOpen
+                                                                            ? `${ids.instance}-session-menu`
+                                                                            : undefined, "aria-expanded": menuOpen, "aria-haspopup": "menu", "aria-label": labels.sessionActions(title), disabled: loading, onClick: (event) => {
+                                                                            event.stopPropagation();
+                                                                            if (menuOpen) {
+                                                                                closeMenu(true);
+                                                                                return;
+                                                                            }
+                                                                            openMenu(event.currentTarget, session.sessionId);
+                                                                        }, children: _jsx(EllipsisIcon, {}) }), updateDecoration && (_jsxs(_Fragment, { children: [_jsx("button", { type: "button", className: "paui-session__action paui-session__quick", "aria-label": session.archived
+                                                                                    ? labels.restoreSession
+                                                                                    : labels.archiveSession, title: session.archived
+                                                                                    ? labels.restoreSession
+                                                                                    : labels.archiveSession, disabled: loading, onClick: () => void apply(session, {
+                                                                                    archived: !session.archived,
+                                                                                }), children: _jsx(ArchiveIcon, {}) }), _jsx("button", { type: "button", className: "paui-session__action paui-session__quick", "aria-label": session.pinned
+                                                                                    ? labels.unpinSession
+                                                                                    : labels.pinSession, "aria-pressed": !!session.pinned, title: session.pinned
+                                                                                    ? labels.unpinSession
+                                                                                    : labels.pinSession, disabled: loading, onClick: () => void apply(session, {
+                                                                                    pinned: !session.pinned,
+                                                                                }), children: _jsx(PinIcon, {}) })] }))] })) : null] })] }, session.sessionId));
+                                        })] }, key));
+                        }), snapshot.sessions?.nextCursor ? (_jsx("button", { className: "paui-load-more", type: "button", disabled: loading, onClick: () => void loadMore(snapshot.sessions?.nextCursor), children: labels.loadMore })) : null, error || organizationError ? (_jsx("span", { className: "paui-error-text", role: "alert", children: error ?? organizationError })) : null] }), previewSession && preview && !menuSession && !renaming && (_jsxs("div", { className: "paui-session-preview", role: "tooltip", style: preview.below ? { top: preview.y } : { bottom: preview.y }, children: [_jsx("strong", { children: previewSession.alias ||
+                                previewSession.title ||
+                                labels.sessionUntitled }), previewSession.cwd && _jsx("small", { children: previewSession.cwd }), previewSession.fullTime && (_jsx("small", { children: previewSession.fullTime })), previewSession.loaded && (_jsx("small", { className: "paui-session-preview__state", children: previewSession.loaded.interactionCount
+                                ? labels.pendingInteractions(previewSession.loaded.interactionCount)
+                                : labels.sessionPhase(previewSession.loaded.phase) }))] })), menuSession ? (_jsxs("div", { ref: menuRef, id: `${ids.instance}-session-menu`, className: "paui-session-menu", onKeyDown: moveMenuFocus, role: "menu", "aria-label": labels.sessionActions(menuSession.alias ||
+                        (menuSession.title ?? labels.sessionUntitled)), style: menuPosition ?? { visibility: "hidden" }, children: [updateDecoration && (_jsxs(_Fragment, { children: [_jsx("button", { ref: menuItemRef, type: "button", role: "menuitem", onClick: () => void apply(menuSession, { pinned: !menuSession.pinned }), children: menuSession.pinned ? labels.unpinSession : labels.pinSession }), _jsx("button", { type: "button", role: "menuitem", onClick: () => {
+                                        setRenaming(menuSession.sessionId);
+                                        setName(menuSession.alias || (menuSession.title ?? ""));
+                                        closeMenu();
+                                    }, children: labels.renameSession }), _jsx("button", { type: "button", role: "menuitem", onClick: () => void apply(menuSession, { archived: !menuSession.archived }), children: menuSession.archived
+                                        ? labels.restoreSession
+                                        : labels.archiveSession })] })), snapshot.capabilities.deleteSession &&
+                            menuSession.sessionId !== snapshot.sessionId && (_jsxs("button", { ref: updateDecoration ? undefined : menuItemRef, type: "button", role: "menuitem", "data-danger": "true", "aria-disabled": menuDeleteDisabled, onClick: () => {
+                                if (menuDeleteDisabled)
+                                    return;
+                                void deleteSession(menuSession);
+                            }, children: [_jsx(TrashIcon, {}), _jsx("span", { children: labels.deleteSession })] }))] })) : null] }) }));
 }
-function mergeDrawerSessions(snapshot) {
-    const catalog = new Map((snapshot.sessions?.sessions ?? []).map((session) => [
-        session.sessionId,
-        session,
-    ]));
-    const loadedIds = new Set(snapshot.loadedSessions.map((session) => session.sessionId));
-    return [
-        ...snapshot.loadedSessions.map((session) => ({
-            ...catalog.get(session.sessionId),
-            ...session,
-            loaded: session,
-        })),
-        ...(snapshot.sessions?.sessions ?? []).filter((session) => !loadedIds.has(session.sessionId)),
-    ];
+function mergeDrawerSessions(snapshot, decorations, archived) {
+    const rows = new Map();
+    for (const row of snapshot.sessions?.sessions ?? [])
+        rows.set(row.sessionId, row);
+    for (const loaded of snapshot.loadedSessions) {
+        const catalog = rows.get(loaded.sessionId);
+        const updatedAt = (Date.parse(catalog?.updatedAt ?? "") || 0) >
+            (Date.parse(loaded.updatedAt ?? "") || 0)
+            ? catalog?.updatedAt
+            : (loaded.updatedAt ?? catalog?.updatedAt);
+        rows.set(loaded.sessionId, { ...catalog, ...loaded, updatedAt, loaded });
+    }
+    for (const [id, metadata] of decorations) {
+        const row = rows.get(id);
+        if (row || metadata.pinned || metadata.archived)
+            rows.set(id, {
+                ...metadata,
+                ...row,
+                title: row?.title ?? metadata.title,
+                updatedAt: row?.updatedAt ?? metadata.updatedAt,
+            });
+    }
+    return [...rows.values()]
+        .filter((row) => !!row.archived === archived)
+        .map((row) => {
+        const timestamp = Date.parse(row.updatedAt ?? "");
+        return {
+            ...row,
+            activityTime: timestamp || 0,
+            fullTime: Number.isFinite(timestamp)
+                ? SESSION_DATE_FORMAT.format(timestamp)
+                : undefined,
+        };
+    })
+        .sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned) ||
+        b.activityTime - a.activityTime);
 }
 function activeElementFor(element) {
     const root = element?.getRootNode();
@@ -1419,8 +1697,10 @@ export function formatSessionAge(value, now = Date.now(), format = defaultLabels
         return format(Math.floor(diff / minute), "minute");
     if (diff < day)
         return format(Math.floor(diff / hour), "hour");
-    if (diff < 30 * day)
+    if (diff < 7 * day)
         return format(Math.floor(diff / day), "day");
+    if (diff < 30 * day)
+        return format(Math.floor(diff / (7 * day)), "week");
     if (diff < 365 * day)
         return format(Math.floor(diff / (30 * day)), "month");
     return format(Math.floor(diff / (365 * day)), "year");
@@ -1438,6 +1718,9 @@ const HistoryIcon = () => (_jsx(Icon, { children: _jsx("path", { d: "M3 10a7 7 0
 const NewChatIcon = () => (_jsx(Icon, { children: _jsx("path", { d: "M4 4h8a3 3 0 0 1 3 3v4a3 3 0 0 1-3 3H8l-4 3v-3a3 3 0 0 1-1-2V7a3 3 0 0 1 3-3M10 7v5M7.5 9.5h5" }) }));
 const CloseIcon = () => (_jsx(Icon, { children: _jsx("path", { d: "m5 5 10 10M15 5 5 15" }) }));
 const EllipsisIcon = () => (_jsxs(Icon, { children: [_jsx("circle", { cx: "5", cy: "10", r: "1", fill: "currentColor", stroke: "none" }), _jsx("circle", { cx: "10", cy: "10", r: "1", fill: "currentColor", stroke: "none" }), _jsx("circle", { cx: "15", cy: "10", r: "1", fill: "currentColor", stroke: "none" })] }));
+const PinIcon = () => (_jsx(Icon, { children: _jsx("path", { d: "m12 3 5 5-2 1-1.5 4-2 2-2.5-3-5 5 4-6-2.5-2.5 2-2 4-1.5z" }) }));
+const ArchiveIcon = () => (_jsxs(Icon, { children: [_jsx("rect", { x: "3", y: "4", width: "14", height: "3", rx: "1" }), _jsx("path", { d: "M4.5 7v9h11V7M8 10h4" })] }));
+const FolderIcon = () => (_jsx(Icon, { children: _jsx("path", { d: "M2.5 6V4.5h6l2 2H17v2.2M2.5 7.5h15l-2 8h-12z" }) }));
 const TrashIcon = () => (_jsx(Icon, { children: _jsx("path", { d: "M4 6h12M8 3h4l1 3M6 6l1 11h6l1-11M9 9v5M12 9v5" }) }));
 const SendIcon = () => (_jsx("svg", { viewBox: "0 0 16 16", "aria-hidden": "true", focusable: "false", children: _jsx("path", { d: "M8.3125.9802c.3552.0729.6665.224 0.9502.4521.2245.1807.4676.4256.7168.6748L14.707 6.8347 13.293 8.2487 9 3.9558v11.0859H7V3.9558L2.707 8.2487 1.293 6.8347l4.7275-4.7276c.2492-.2492.4923-.4941.7168-.6748.2393-.1924.5471-.3883.9502-.4521.2098-.0332.4156-.025.625 0Z", fill: "currentColor" }) }));
 const StopIcon = () => (_jsx("svg", { viewBox: "0 0 16 16", "aria-hidden": "true", focusable: "false", children: _jsx("rect", { x: "3", y: "3", width: "10", height: "10", rx: "3", fill: "currentColor" }) }));

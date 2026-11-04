@@ -40,6 +40,34 @@ test("runs the built standalone bundle against an offline ACP fixture", async ({
   ).toEqual([]);
 });
 
+test("model search focuses its existing border and keeps an outline in forced colors", async ({
+  page,
+}) => {
+  await page.goto("http://127.0.0.1:4174/");
+  const model = page.getByRole("button", { name: "Model", exact: true });
+  await expect(model).toHaveText("balanced");
+  await model.click();
+  await page.getByRole("menuitem", { name: "Model balanced" }).click();
+  await expect(page.getByText("fixture", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("option", { name: "balanced", exact: true }),
+  ).toHaveAttribute("aria-selected", "true");
+  const search = page.getByRole("combobox", { name: "Search models" });
+  await expect(search).toBeFocused();
+  await expect(search).toHaveCSS("outline-style", "none");
+  const focusedBorder = await search.evaluate(
+    (el) => getComputedStyle(el).borderColor,
+  );
+  await page.getByRole("button", { name: "Back", exact: true }).focus();
+  await expect(search).not.toHaveCSS("border-color", focusedBorder);
+  await search.focus();
+  await search.press("ArrowDown");
+  await expect(search).toBeFocused();
+  await page.emulateMedia({ forcedColors: "active" });
+  await expect(search).toHaveCSS("outline-style", "solid");
+  await expect(search).toHaveCSS("outline-width", "2px");
+});
+
 test("keeps a fixed-height standalone host scrollable with a long transcript", async ({
   page,
 }) => {

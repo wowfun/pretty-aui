@@ -92,6 +92,7 @@ export interface FakeAgentHarnessOptions {
   readonly modeConfig?: boolean | undefined;
   readonly modeConfigId?: string | undefined;
   readonly v2ReplayUserContent?: readonly ContentBlock[] | undefined;
+  readonly v2StopReason?: v2.StopReason | undefined;
   readonly usage?: { readonly used: number; readonly size: number } | undefined;
 }
 
@@ -763,6 +764,7 @@ export function createV2Harness(
     | "modeConfigId"
     | "configOptionFailure"
     | "v2ReplayUserContent"
+    | "v2StopReason"
   > = {},
 ): FakeAgentHarness {
   const timers = new Set<ReturnType<typeof setTimeout>>();
@@ -906,6 +908,16 @@ export function createV2Harness(
             content: [{ type: "text", text: "V2 replay" }],
           },
         });
+        if (options.v2StopReason) {
+          await client.notify(v2.methods.client.session.update, {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: "state_update",
+              state: "idle",
+              stopReason: options.v2StopReason,
+            },
+          });
+        }
       }
       return {};
     })
@@ -1020,7 +1032,7 @@ export function createV2Harness(
               update: {
                 sessionUpdate: "state_update",
                 state: "idle",
-                stopReason: "end_turn",
+                stopReason: options.v2StopReason ?? "end_turn",
               },
             });
           }

@@ -1,10 +1,15 @@
+import { ModelMenu } from "./ModelMenu.js";
 import { ComposerImages } from "./ComposerImages.js";
 import {
   EMPTY_DRAFT,
   MAX_DRAFT_IMAGE_BYTES,
   imageBytes,
 } from "../core/composer.js";
-import { ComposerMenu } from "./ComposerMenu.js";
+import {
+  ComposerMenu,
+  fitComposerPanel,
+  moveMenuFocus,
+} from "./ComposerMenu.js";
 import { ImageInputError, readComposerImages } from "./composer-images.js";
 import DOMPurify from "isomorphic-dompurify";
 import { Marked, Renderer } from "marked";
@@ -27,11 +32,12 @@ import {
 } from "react";
 import { createChat } from "../core/chat-controller.js";
 import type {
+  ComposerAction,
   ChatActivity,
   ChatContextActivity,
   ChatController,
   ChatConfigOption,
-  ChatNoticeActivity,
+  ChatMessage,
   ChatOptions,
   ChatSnapshot,
   ChatToolCall,
@@ -47,11 +53,16 @@ import type {
   ChatRootProps,
   ToolActivityRenderer,
 } from "./types.js";
+import type {
+  SessionDecoration,
+  SessionOrganization,
+} from "../presentation.js";
 import { MessageActions } from "./MessageActions.js";
 import { BuiltInToolBody } from "./ToolBlocks.js";
 import { formatToolValue } from "./tool-block-model.js";
 
 interface ChatContextValue {
+  readonly sessionOrganization?: SessionOrganization | undefined;
   readonly controller: ChatController;
   readonly snapshot: ChatSnapshot;
   readonly labels: ChatLabels;
@@ -102,6 +113,7 @@ const CONNECTING_CONTROLLER: ChatController = {
   removeDraftImage() {},
   selectCommand() {},
   recoverDraft() {},
+  refreshComposerActions() {},
   getComposerActions: () => [],
   async runComposerAction() {
     return false;
@@ -246,6 +258,7 @@ function SubscribedChatRoot(
       controller,
       snapshot,
       labels,
+      sessionOrganization: props.sessionOrganization,
       toolActivityRenderer: props.toolActivityRenderer,
       actionError,
       runAction,
@@ -259,6 +272,7 @@ function SubscribedChatRoot(
       controller,
       id,
       labels,
+      props.sessionOrganization,
       props.toolActivityRenderer,
       runAction,
       snapshot,
@@ -282,12 +296,94 @@ function SubscribedChatRoot(
   );
 }
 
+const SESSION_DATE_FORMAT = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "long",
+  timeStyle: "medium",
+});
+const EMPTY_DECORATIONS: ReadonlyMap<string, SessionDecoration> = new Map();
+
+function applyDecoration(
+  rows: Map<string, SessionDecoration>,
+  id: string,
+  row: SessionDecoration | null,
+) {
+  if (row) rows.set(id, row);
+  else rows.delete(id);
+}
+
 /** Renders session identity, protocol state, new-session, and history actions. */
 export function ChatHeader() {
-  const { controller, snapshot, labels, runAction } =
+  const { controller, snapshot, labels, runAction, sessionOrganization } =
     useChatContext("ChatHeader");
   const [sessionsOpen, setSessionsOpen] = useState(false);
-  const currentTitle = snapshot.sessionTitle ?? labels.sessionUntitled;
+  const [organization, setOrganization] = useState<{
+    adapter: SessionOrganization;
+    rows?: ReadonlyMap<string, SessionDecoration> | undefined;
+    error?: string;
+  }>();
+  const pendingRead = useRef<{
+    adapter: SessionOrganization;
+    writes: Map<string, SessionDecoration | null>;
+  } | null>(null);
+  const cached =
+    organization?.adapter === sessionOrganization ? organization : undefined;
+  const decorations = cached?.rows ?? EMPTY_DECORATIONS;
+  const refreshOrganization = useCallback(async () => {
+    if (
+      !sessionOrganization ||
+      pendingRead.current?.adapter === sessionOrganization
+    )
+      return;
+    const read = {
+      adapter: sessionOrganization,
+      writes: new Map<string, SessionDecoration | null>(),
+    };
+    pendingRead.current = read;
+    try {
+      const rows = await read.adapter.list();
+      if (pendingRead.current !== read) return;
+      const next = new Map(rows.map((row) => [row.sessionId, row]));
+      // A slow list response can arrive after a successful local edit.
+      for (const [id, row] of read.writes) applyDecoration(next, id, row);
+      setOrganization({ adapter: read.adapter, rows: next });
+    } catch (reason) {
+      if (pendingRead.current !== read) return;
+      setOrganization((previous) => ({
+        adapter: read.adapter,
+        rows: previous?.adapter === read.adapter ? previous.rows : undefined,
+        error: reason instanceof Error ? reason.message : String(reason),
+      }));
+    } finally {
+      if (pendingRead.current === read) pendingRead.current = null;
+    }
+  }, [sessionOrganization]);
+  useEffect(() => {
+    void refreshOrganization();
+    return () => {
+      pendingRead.current = null;
+    };
+  }, [refreshOrganization]);
+  const updateDecoration = cached?.rows
+    ? async (
+        session: SessionInfo,
+        changes: Pick<SessionDecoration, "alias" | "pinned" | "archived">,
+      ) => {
+        const row = await cached.adapter.patch(session, changes);
+        const read = pendingRead.current;
+        if (read?.adapter === cached.adapter)
+          read.writes.set(session.sessionId, row);
+        setOrganization((previous) => {
+          if (!previous?.rows || previous.adapter !== cached.adapter)
+            return previous;
+          const rows = new Map(previous.rows);
+          applyDecoration(rows, session.sessionId, row);
+          return { ...previous, rows };
+        });
+      }
+    : undefined;
+  const currentTitle =
+    decorations.get(snapshot.sessionId ?? "")?.alias ||
+    (snapshot.sessionTitle ?? labels.sessionUntitled);
   const parent = snapshot.sessionTrail.at(-1);
   const canCreateSession =
     snapshot.protocolVersion !== undefined &&
@@ -375,11 +471,15 @@ export function ChatHeader() {
             </span>
           ) : null}
           {snapshot.capabilities.listSessions ||
+          sessionOrganization ||
           snapshot.loadedSessions.length > 1 ? (
             <button
               className="paui-icon-button"
               type="button"
-              onClick={() => setSessionsOpen(true)}
+              onClick={() => {
+                setSessionsOpen(true);
+                void refreshOrganization();
+              }}
             >
               <HistoryIcon />
               <span className="paui-sr-only">{labels.sessions}</span>
@@ -401,6 +501,9 @@ export function ChatHeader() {
           controller={controller}
           snapshot={snapshot}
           labels={labels}
+          decorations={decorations}
+          organizationError={cached?.error}
+          updateDecoration={updateDecoration}
           onClose={() => setSessionsOpen(false)}
         />
       ) : null}
@@ -489,19 +592,50 @@ export function ChatTranscript() {
     return () => observer.disconnect();
   }, [scrollToBottom]);
 
-  const groups = useMemo(
-    () => groupActivities(snapshot.activities),
+  const turns = useMemo(
+    () => groupTurns(snapshot.activities),
     [snapshot.activities],
   );
+  const [disclosures, setDisclosures] = useState(
+    () =>
+      new Map<
+        string | undefined,
+        { instance: string | undefined; turns: Set<string> }
+      >(),
+  );
+  const saved = disclosures.get(snapshot.sessionId);
+  const expandedTurns =
+    saved?.instance === snapshot.sessionInstanceId ? saved?.turns : undefined;
+  const toggleTurn = (id: string) => {
+    // Retain only loaded sessions and turns still present, on a user toggle
+    // rather than scanning retained disclosures on every streaming update.
+    const next = new Map(disclosures);
+    for (const session of next.keys()) {
+      if (
+        session !== snapshot.sessionId &&
+        !snapshot.loadedSessions.some((row) => row.sessionId === session)
+      )
+        next.delete(session);
+    }
+    const ids = new Set(
+      turns
+        .filter((turn) => expandedTurns?.has(turn.id))
+        .map((turn) => turn.id),
+    );
+    if (ids.has(id)) ids.delete(id);
+    else ids.add(id);
+    if (ids.size)
+      next.set(snapshot.sessionId, {
+        instance: snapshot.sessionInstanceId,
+        turns: ids,
+      });
+    else next.delete(snapshot.sessionId);
+    setDisclosures(next);
+  };
   const turnActive =
     snapshot.phase === "running" ||
     snapshot.phase === "awaiting_user" ||
     snapshot.phase === "cancelling";
-  const activeGroupIndex = turnActive ? lastTurnGroupIndex(groups) : -1;
-  const completedAnswerIds = useMemo(
-    () => settledAssistantMessageIds(snapshot.activities, turnActive),
-    [snapshot.activities, turnActive],
-  );
   return (
     <>
       <main
@@ -528,20 +662,18 @@ export function ChatTranscript() {
               <p>{labels.emptyDescription}</p>
             </div>
           ) : null}
-          {groups.map((group, index) =>
-            group.kind === "notice" ? (
-              <NoticeGroup group={group} labels={labels} key={group.id} />
-            ) : (
-              <TurnGroup
-                key={group.id}
-                group={group}
-                labels={labels}
-                toolActivityRenderer={toolActivityRenderer}
-                active={index === activeGroupIndex}
-                completedAnswerIds={completedAnswerIds}
-              />
-            ),
-          )}
+          {turns.map((turn, index) => (
+            <TurnGroup
+              key={sessionKey + turn.id}
+              turn={turn}
+              followedByTurn={index < turns.length - 1}
+              labels={labels}
+              expanded={expandedTurns?.has(turn.id) ?? false}
+              onToggle={toggleTurn}
+              toolActivityRenderer={toolActivityRenderer}
+              active={turnActive && index === turns.length - 1}
+            />
+          ))}
         </div>
       </main>
       {!pinned ? (
@@ -628,127 +760,130 @@ export function ChatInteractions() {
   );
 }
 
-interface TurnActivityGroup {
-  readonly kind: "turn";
-  readonly id: string;
-  readonly user?: Extract<ChatActivity, { type: "message" }>;
-  readonly activities: readonly ChatActivity[];
+interface TranscriptTurn {
+  id: string;
+  user?: ChatMessage;
+  answer?: ChatMessage;
+  last?: ChatActivity;
+  steps: number;
+  groups: { notice: boolean; activities: ChatActivity[] }[];
 }
 
-interface NoticeActivityGroup {
-  readonly kind: "notice";
-  readonly id: string;
-  readonly activities: readonly ChatNoticeActivity[];
-}
-
-type ActivityGroup = TurnActivityGroup | NoticeActivityGroup;
-
-function lastTurnGroupIndex(groups: readonly ActivityGroup[]): number {
-  for (let index = groups.length - 1; index >= 0; index -= 1) {
-    if (groups[index]?.kind === "turn") return index;
-  }
-  return -1;
-}
-
-function groupActivities(activities: readonly ChatActivity[]): ActivityGroup[] {
-  const groups: ActivityGroup[] = [];
-  let turn:
-    | {
-        id: string;
-        user?: Extract<ChatActivity, { type: "message" }>;
-        activities: ChatActivity[];
-      }
-    | undefined;
-  const flushTurn = () => {
-    if (!turn) return;
-    groups.push({ kind: "turn", ...turn });
-    turn = undefined;
-  };
+// Notices keep their own flow rows without breaking the surrounding turn.
+function groupTurns(activities: readonly ChatActivity[]): TranscriptTurn[] {
+  const turns: TranscriptTurn[] = [];
+  let turn: TranscriptTurn | undefined;
   for (const activity of activities) {
-    if (activity.type === "notice") {
-      flushTurn();
-      const previous = groups.at(-1);
-      if (previous?.kind === "notice") {
-        groups[groups.length - 1] = {
-          ...previous,
-          activities: [...previous.activities, activity],
-        };
-      } else {
-        groups.push({
-          kind: "notice",
-          id: activity.id,
-          activities: [activity],
-        });
+    const user = activity.type === "message" && activity.role === "user";
+    if (user || !turn) {
+      turn = { id: activity.id, steps: 0, groups: [] };
+      turns.push(turn);
+      if (user) {
+        turn.user = activity;
+        turn.groups.push({ notice: false, activities: [] });
+        continue;
       }
-      continue;
     }
-    if (activity.type === "message" && activity.role === "user") {
-      flushTurn();
-      turn = { id: activity.id, user: activity, activities: [] };
-    } else {
-      turn ??= { id: activity.id, activities: [] };
-      turn.activities.push(activity);
+    const notice = activity.type === "notice";
+    let group = turn.groups.at(-1);
+    if (!group || group.notice !== notice) {
+      group = { notice, activities: [] };
+      turn.groups.push(group);
+    }
+    group.activities.push(activity);
+    if (!notice) {
+      turn.steps++;
+      turn.last = activity;
+      if (activity.type === "message" && activity.role === "assistant")
+        turn.answer = activity;
     }
   }
-  flushTurn();
-  return groups;
-}
-
-function NoticeGroup({
-  group,
-  labels,
-}: {
-  group: NoticeActivityGroup;
-  labels: ChatLabels;
-}) {
-  return (
-    <div className="paui-notice-group">
-      {group.activities.map((activity) => (
-        <ActivityRow
-          activity={activity}
-          labels={labels}
-          running={false}
-          showMessageActions={false}
-          key={activity.id}
-        />
-      ))}
-    </div>
-  );
+  return turns;
 }
 
 function TurnGroup({
-  group,
+  turn,
+  followedByTurn,
+  active,
   labels,
   toolActivityRenderer,
-  active,
-  completedAnswerIds,
+  expanded,
+  onToggle,
 }: {
-  group: TurnActivityGroup;
+  turn: TranscriptTurn;
+  followedByTurn: boolean;
+  active: boolean;
   labels: ChatLabels;
   toolActivityRenderer?: ToolActivityRenderer | undefined;
-  active: boolean;
-  completedAnswerIds: ReadonlySet<string>;
+  expanded: boolean;
+  onToggle: (id: string) => void;
 }) {
+  const { user, answer } = turn;
+  const fold =
+    !active &&
+    user &&
+    answer &&
+    turn.steps > 1 &&
+    (answer.replayCompleted ??
+      (answer.timestamp !== undefined ||
+        (followedByTurn &&
+          user.timestamp === undefined &&
+          turn.last === answer)));
+  const seconds =
+    fold && user.timestamp !== undefined && answer.timestamp !== undefined
+      ? Math.max(0, Math.floor((answer.timestamp - user.timestamp) / 1000))
+      : undefined;
+  const row = (activity: ChatActivity) => (
+    <ActivityRow
+      key={activity.id}
+      activity={activity}
+      labels={labels}
+      toolActivityRenderer={toolActivityRenderer}
+      running={active && activity === turn.last}
+      showMessageActions={!active && activity === answer}
+    />
+  );
   return (
-    <article className="paui-turn">
-      {group.user ? (
-        <MessageView message={group.user} labels={labels} showActions />
-      ) : null}
-      {group.activities.length ? (
-        <div className="paui-activities">
-          {group.activities.map((activity, index) => (
-            <ActivityRow
-              activity={activity}
-              labels={labels}
-              toolActivityRenderer={toolActivityRenderer}
-              running={active && index === group.activities.length - 1}
-              showMessageActions={completedAnswerIds.has(activity.id)}
-              key={activity.id}
-            />
-          ))}
-        </div>
-      ) : null}
-    </article>
+    <>
+      {turn.groups.map((group, index) => {
+        if (group.notice)
+          return (
+            <div className="paui-notice-group" key={index}>
+              {group.activities.map(row)}
+            </div>
+          );
+        const visible =
+          fold && !expanded
+            ? group.activities.includes(answer)
+              ? row(answer)
+              : null
+            : group.activities.map(row);
+        if (index > 0 && !visible) return null;
+        return (
+          <article className="paui-turn" key={index}>
+            {index === 0 && user && (
+              <MessageView message={user} labels={labels} showActions />
+            )}
+            {(group.activities.length > 0 || fold) && (
+              <div className="paui-activities">
+                {index === 0 && fold && (
+                  <button
+                    type="button"
+                    className="paui-turn-summary"
+                    aria-expanded={expanded}
+                    onClick={() => onToggle(turn.id)}
+                  >
+                    {labels.turnCompleted(seconds)}{" "}
+                    <span aria-hidden="true">{expanded ? "⌃" : "⌄"}</span>
+                  </button>
+                )}
+                {visible}
+              </div>
+            )}
+          </article>
+        );
+      })}
+    </>
   );
 }
 
@@ -1155,7 +1290,6 @@ function MessageView({
       data-pretty-aui-slot="message"
       data-role={message.role}
       data-pending={message.pending || undefined}
-      data-time-hover-root={showActions || undefined}
       aria-live={message.role === "assistant" && running ? "polite" : undefined}
       aria-atomic={
         message.role === "assistant" && running ? "false" : undefined
@@ -1181,34 +1315,6 @@ function MessageView({
       ) : null}
     </div>
   );
-}
-
-function settledAssistantMessageIds(
-  activities: readonly ChatActivity[],
-  active: boolean,
-): ReadonlySet<string> {
-  const settled = new Set<string>();
-  let hasTurnActivity = false;
-  let lastAssistantId: string | undefined;
-  const settleTurn = () => {
-    if (lastAssistantId) settled.add(lastAssistantId);
-    hasTurnActivity = false;
-    lastAssistantId = undefined;
-  };
-  for (const activity of activities) {
-    if (activity.type === "notice") continue;
-    if (activity.type === "message" && activity.role === "user") {
-      if (hasTurnActivity) settleTurn();
-      hasTurnActivity = true;
-      continue;
-    }
-    hasTurnActivity = true;
-    if (activity.type === "message" && activity.role === "assistant") {
-      lastAssistantId = activity.id;
-    }
-  }
-  if (!active && hasTurnActivity) settleTurn();
-  return settled;
 }
 
 function ThoughtDisclosure({
@@ -1591,7 +1697,6 @@ export function ChatComposer() {
   const [commandsDismissed, setCommandsDismissed] = useState(false);
   const composingRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const composerCardRef = useRef<HTMLDivElement>(null);
   const commandsRef = useRef<HTMLDivElement>(null);
   const sessionKey = sessionCacheKey(snapshot);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -1627,6 +1732,68 @@ export function ChatComposer() {
         return;
       controller.addDraftImages(images);
     });
+  const hostActions = useMemo(
+    () => controller.getComposerActions(),
+    [controller, snapshot.composerActionsRevision],
+  );
+  const chooseAction = (action: ComposerAction) =>
+    runAction(async () => {
+      if (await controller.runComposerAction(action))
+        textareaRef.current?.focus();
+    });
+  const mode = snapshot.configOptions.find(
+    (o) => o.category === "mode" || o.id === "mode",
+  );
+  const model = snapshot.configOptions.find(
+    (o) => o.type === "select" && (o.category === "model" || o.id === "model"),
+  );
+  const effort = snapshot.configOptions.find(
+    (o) =>
+      o.type === "select" &&
+      (o.category === "thought_level" || o.id === "effort"),
+  );
+  const addActions = (): ComposerAction[] => [
+    {
+      id: "images",
+      label: labels.addImages,
+      disabled: !snapshot.promptCapabilities.image,
+      ...(!snapshot.promptCapabilities.image
+        ? { description: labels.imagesUnsupported }
+        : {}),
+      run: () => {
+        fileRef.current?.click();
+        return undefined;
+      },
+    },
+    ...(snapshot.contextSelection.canAdd
+      ? [
+          {
+            id: "context",
+            label: labels.addContext,
+            disabled: snapshot.contextSelection.busy,
+            run: async () => {
+              await controller.addContext();
+              return undefined;
+            },
+          },
+        ]
+      : []),
+    ...hostActions.filter((action) => !action.placement),
+    {
+      id: "commands",
+      label: labels.commands,
+      children: snapshot.commands.map((cmd) => ({
+        id: `command:${cmd.name}`,
+        label: `/${cmd.name}`,
+        description: cmd.description,
+        run: () => {
+          controller.selectCommand(cmd.name);
+          textareaRef.current?.focus();
+          return undefined;
+        },
+      })),
+    },
+  ];
   const placement =
     snapshot.activities.some((activity) => activity.type !== "notice") ||
     snapshot.interactions.length ||
@@ -1715,34 +1882,10 @@ export function ChatComposer() {
     }
   };
   const commandsId = `${ids.instance}-commands`;
-  useLayoutEffect(() => {
-    const listbox = commandsRef.current;
-    const composer = composerCardRef.current;
-    const root = listbox?.closest<HTMLElement>(".pretty-aui");
-    if (!listbox || !composer || !root) return;
-    const updateHeight = () => {
-      const available =
-        composer.getBoundingClientRect().top -
-        root.getBoundingClientRect().top -
-        8;
-      listbox.style.maxHeight = `${Math.max(48, Math.min(320, Math.floor(available)))}px`;
-    };
-    updateHeight();
-    const observer = globalThis.ResizeObserver
-      ? new ResizeObserver(updateHeight)
-      : undefined;
-    observer?.observe(root);
-    observer?.observe(composer);
-    globalThis.addEventListener?.("resize", updateHeight);
-    return () => {
-      observer?.disconnect();
-      globalThis.removeEventListener?.("resize", updateHeight);
-    };
-  }, [
-    matchingCommands.length,
-    placement,
-    snapshot.contextSelection.items.length,
-  ]);
+  useLayoutEffect(
+    () => fitComposerPanel(commandsRef.current),
+    [matchingCommands.length, placement],
+  );
   useLayoutEffect(() => {
     const listbox = commandsRef.current;
     const option = listbox?.querySelector<HTMLElement>(
@@ -1789,202 +1932,251 @@ export function ChatComposer() {
           ))}
         </div>
       ) : null}
-      <div
-        ref={composerCardRef}
-        className="paui-composer"
-        data-pretty-aui-slot="composer-input"
-        onDragOver={(event) => {
-          if (event.dataTransfer.types.includes("Files"))
-            event.preventDefault();
-        }}
-        onDrop={(event) => {
-          if (!event.dataTransfer.files.length) return;
-          event.preventDefault();
-          event.stopPropagation();
-          if (!disabled) addImages(Array.from(event.dataTransfer.files));
-        }}
-      >
-        {mounted && (
-          <input
-            ref={fileRef}
-            type="file"
-            accept="image/png,image/jpeg,image/webp,image/gif"
-            multiple
-            hidden
-            onChange={(event) => {
-              const files = Array.from(event.currentTarget.files ?? []);
-              event.currentTarget.value = "";
-              if (files.length) addImages(files);
-            }}
-          />
-        )}
-        {snapshot.draft.images.length > 0 && (
-          <div
-            className="paui-composer-images"
-            role="group"
-            aria-label={labels.addImages}
-          >
-            <ComposerImages
-              images={snapshot.draft.images}
-              sessionInstanceId={snapshot.sessionInstanceId}
-              disabled={disabled}
-              remove={(id) => controller.removeDraftImage(id)}
-              labels={labels}
-            />
-            <small>
-              {labels.imageBudget(
-                imageBytes(snapshot.draft.images),
-                MAX_DRAFT_IMAGE_BYTES - imageBytes(snapshot.draft.images),
-              )}
-            </small>
-          </div>
-        )}
-        {snapshot.draft.recoverable.map((item, index) => {
-          const preview = (
-            item.text || item.images.map((image) => image.name).join(", ")
-          )
-            .replace(/\s+/g, " ")
-            .slice(0, 80);
-          return (
-            <button
-              key={item.id}
-              type="button"
-              disabled={disabled}
-              aria-label={`${labels.recoverDraft} ${index + 1}: ${preview}`}
-              onClick={() =>
-                runAction(async () => controller.recoverDraft(item.id))
-              }
-            >
-              {labels.recoverDraft}{" "}
-              <small>
-                {index + 1}. {preview}
-              </small>
-            </button>
-          );
-        })}
-        {snapshot.contextSelection.items.length ? (
-          <div
-            className="paui-composer__context"
-            data-pretty-aui-slot="composer-context"
-            role="group"
-            aria-label={labels.contextSelection}
-          >
-            {snapshot.contextSelection.items.map((item) => (
-              <span
-                className="paui-context-chip"
-                data-pretty-aui-slot="composer-context-item"
-                key={item.id}
-                title={item.label}
-              >
-                <span className="paui-context-chip__label">{item.label}</span>
-                {snapshot.contextSelection.canRemove ? (
+      <div className="paui-composer-unit">
+        {hostActions.some((action) => action.placement === "shortcut") && (
+          <div className="paui-shortcuts">
+            {hostActions
+              .filter((action) => action.placement === "shortcut")
+              .map((action) =>
+                action.children ? (
+                  <ComposerMenu
+                    key={sessionKey + action.id}
+                    label={action.label}
+                    variant="shortcut"
+                    actions={action.children}
+                    disabled={disabled || !!action.disabled}
+                    onOpen={() => setCommandsDismissed(true)}
+                    onChoose={chooseAction}
+                  />
+                ) : (
                   <button
+                    className="paui-shortcut"
                     type="button"
-                    aria-label={labels.removeContext(item.label)}
-                    title={labels.removeContext(item.label)}
-                    disabled={
-                      disabled || running || snapshot.contextSelection.busy
-                    }
-                    onMouseDown={(event) => event.preventDefault()}
-                    onClick={() =>
-                      runAction(() => controller.removeContext(item.id))
-                    }
+                    key={action.id}
+                    disabled={disabled || action.disabled}
+                    onClick={() => chooseAction(action)}
                   >
-                    <span aria-hidden="true">×</span>
+                    {action.label}
                   </button>
-                ) : null}
-              </span>
-            ))}
+                ),
+              )}
           </div>
-        ) : null}
-        <textarea
-          ref={textareaRef}
-          rows={1}
-          value={value}
-          disabled={unavailable}
-          readOnly={snapshot.draft.locked}
-          aria-busy={snapshot.draft.locked || undefined}
-          onPaste={(event) => {
-            if (event.clipboardData.getData("text/plain")) return;
-            const files = Array.from(event.clipboardData.files);
-            if (files.length) {
-              event.preventDefault();
-              if (!disabled) addImages(files);
-            }
-          }}
-          placeholder={labels.composerPlaceholder}
-          aria-label={labels.composerPlaceholder}
-          role="combobox"
-          aria-autocomplete="list"
-          aria-haspopup="listbox"
-          aria-controls={matchingCommands.length ? commandsId : undefined}
-          aria-expanded={Boolean(matchingCommands.length)}
-          aria-activedescendant={
-            matchingCommands.length
-              ? `${commandsId}-${selectedCommandIndex}`
-              : undefined
-          }
-          onInput={(event) => {
-            if (snapshot.draft.locked) return;
-            const nextValue = event.currentTarget.value;
-            controller.setDraft(nextValue);
-            setCommandIndex(0);
-            setCommandsDismissed(false);
-          }}
-          onCompositionStart={() => {
-            composingRef.current = true;
-          }}
-          onCompositionEnd={() => {
-            composingRef.current = false;
-          }}
-          onKeyDown={onKeyDown}
-        />
+        )}
         <div
-          className="paui-composer__actions"
-          data-pretty-aui-slot="composer-actions"
+          className="paui-composer"
+          data-pretty-aui-slot="composer-input"
+          onDragOver={(event) => {
+            if (event.dataTransfer.types.includes("Files"))
+              event.preventDefault();
+          }}
+          onDrop={(event) => {
+            if (!event.dataTransfer.files.length) return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (!disabled) addImages(Array.from(event.dataTransfer.files));
+          }}
         >
-          <ComposerMenu
-            controller={controller}
-            snapshot={snapshot}
-            labels={labels}
-            disabled={disabled}
-            onImages={() => fileRef.current?.click()}
-            runAction={runAction}
-            focusComposer={() => textareaRef.current?.focus()}
+          {mounted && (
+            <input
+              ref={fileRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              multiple
+              hidden
+              onChange={(event) => {
+                const files = Array.from(event.currentTarget.files ?? []);
+                event.currentTarget.value = "";
+                if (files.length) addImages(files);
+              }}
+            />
+          )}
+          {snapshot.draft.images.length > 0 && (
+            <div
+              className="paui-composer-images"
+              role="group"
+              aria-label={labels.addImages}
+            >
+              <ComposerImages
+                images={snapshot.draft.images}
+                sessionInstanceId={snapshot.sessionInstanceId}
+                disabled={disabled}
+                remove={(id) => controller.removeDraftImage(id)}
+                labels={labels}
+              />
+              <small>
+                {labels.imageBudget(
+                  imageBytes(snapshot.draft.images),
+                  MAX_DRAFT_IMAGE_BYTES - imageBytes(snapshot.draft.images),
+                )}
+              </small>
+            </div>
+          )}
+          {snapshot.draft.recoverable.map((item, index) => {
+            const preview = (
+              item.text || item.images.map((image) => image.name).join(", ")
+            )
+              .replace(/\s+/g, " ")
+              .slice(0, 80);
+            return (
+              <button
+                key={item.id}
+                type="button"
+                disabled={disabled}
+                aria-label={`${labels.recoverDraft} ${index + 1}: ${preview}`}
+                onClick={() =>
+                  runAction(async () => controller.recoverDraft(item.id))
+                }
+              >
+                {labels.recoverDraft}{" "}
+                <small>
+                  {index + 1}. {preview}
+                </small>
+              </button>
+            );
+          })}
+          {snapshot.contextSelection.items.length ? (
+            <div
+              className="paui-composer__context"
+              data-pretty-aui-slot="composer-context"
+              role="group"
+              aria-label={labels.contextSelection}
+            >
+              {snapshot.contextSelection.items.map((item) => (
+                <span
+                  className="paui-context-chip"
+                  data-pretty-aui-slot="composer-context-item"
+                  key={item.id}
+                  title={item.label}
+                >
+                  <span className="paui-context-chip__label">{item.label}</span>
+                  {snapshot.contextSelection.canRemove ? (
+                    <button
+                      type="button"
+                      aria-label={labels.removeContext(item.label)}
+                      title={labels.removeContext(item.label)}
+                      disabled={
+                        disabled || running || snapshot.contextSelection.busy
+                      }
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() =>
+                        runAction(() => controller.removeContext(item.id))
+                      }
+                    >
+                      <span aria-hidden="true">×</span>
+                    </button>
+                  ) : null}
+                </span>
+              ))}
+            </div>
+          ) : null}
+          <textarea
+            ref={textareaRef}
+            rows={1}
+            value={value}
+            disabled={unavailable}
+            readOnly={snapshot.draft.locked}
+            aria-busy={snapshot.draft.locked || undefined}
+            onPaste={(event) => {
+              if (event.clipboardData.getData("text/plain")) return;
+              const files = Array.from(event.clipboardData.files);
+              if (files.length) {
+                event.preventDefault();
+                if (!disabled) addImages(files);
+              }
+            }}
+            placeholder={labels.composerPlaceholder}
+            aria-label={labels.composerPlaceholder}
+            role="combobox"
+            aria-autocomplete="list"
+            aria-haspopup="listbox"
+            aria-controls={matchingCommands.length ? commandsId : undefined}
+            aria-expanded={Boolean(matchingCommands.length)}
+            aria-activedescendant={
+              matchingCommands.length
+                ? `${commandsId}-${selectedCommandIndex}`
+                : undefined
+            }
+            onInput={(event) => {
+              if (snapshot.draft.locked) return;
+              const nextValue = event.currentTarget.value;
+              controller.setDraft(nextValue);
+              setCommandIndex(0);
+              setCommandsDismissed(false);
+            }}
+            onCompositionStart={() => {
+              composingRef.current = true;
+            }}
+            onCompositionEnd={() => {
+              composingRef.current = false;
+            }}
+            onKeyDown={onKeyDown}
           />
-          {snapshot.configOptions.length ? (
+          <div
+            className="paui-composer__actions"
+            data-pretty-aui-slot="composer-actions"
+          >
+            <ComposerMenu
+              key={sessionKey}
+              label={labels.composerAdd}
+              variant="add"
+              actions={addActions}
+              disabled={disabled}
+              onOpen={() => setCommandsDismissed(true)}
+              onChoose={chooseAction}
+            />
+            {mode && <ConfigBar controller={controller} options={[mode]} />}
             <ConfigBar
               controller={controller}
-              options={snapshot.configOptions}
+              options={snapshot.configOptions.filter(
+                (o) => o !== mode && o !== model && o !== effort,
+              )}
             />
-          ) : (
-            <span />
-          )}
-          {running ? (
-            <button
-              className="paui-send paui-stop"
-              type="button"
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={() => runAction(() => controller.cancel())}
-              disabled={snapshot.phase === "cancelling"}
-            >
-              <StopIcon />
-              <span className="paui-sr-only">{labels.stop}</span>
-            </button>
-          ) : (
-            <button
-              className="paui-send"
-              type="button"
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={submit}
-              disabled={
-                disabled || (!value.trim() && !snapshot.draft.images.length)
-              }
-            >
-              <SendIcon />
-              <span className="paui-sr-only">{labels.send}</span>
-            </button>
-          )}
+            <span className="paui-composer-spacer" />
+            {model ? (
+              <ModelMenu
+                key={sessionKey + model.id}
+                model={model}
+                effort={effort}
+                labels={labels}
+                onSelect={(id, value) => controller.setConfigOption(id, value)}
+                runAction={runAction}
+              />
+            ) : (
+              effort && (
+                <ConfigSelect
+                  key={sessionKey + effort.id}
+                  controller={controller}
+                  label={effort.name}
+                  option={effort}
+                />
+              )
+            )}
+            {running ? (
+              <button
+                className="paui-send paui-stop"
+                type="button"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => runAction(() => controller.cancel())}
+                disabled={snapshot.phase === "cancelling"}
+              >
+                <StopIcon />
+                <span className="paui-sr-only">{labels.stop}</span>
+              </button>
+            ) : (
+              <button
+                className="paui-send"
+                type="button"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={submit}
+                disabled={
+                  disabled || (!value.trim() && !snapshot.draft.images.length)
+                }
+              >
+                <SendIcon />
+                <span className="paui-sr-only">{labels.send}</span>
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </footer>
@@ -2505,11 +2697,22 @@ function SessionDrawer({
   controller,
   snapshot,
   labels,
+  decorations,
+  organizationError,
+  updateDecoration,
   onClose,
 }: {
   controller: ChatController;
   snapshot: ChatSnapshot;
   labels: ChatLabels;
+  decorations: ReadonlyMap<string, SessionDecoration>;
+  organizationError?: string | undefined;
+  updateDecoration?:
+    | ((
+        session: SessionInfo,
+        changes: Pick<SessionDecoration, "alias" | "pinned" | "archived">,
+      ) => Promise<void>)
+    | undefined;
   onClose: () => void;
 }) {
   const { ids } = useChatContext("ChatHeader");
@@ -2525,7 +2728,56 @@ function SessionDrawer({
     readonly left: number;
     readonly top: number;
   }>();
-  const sessions = mergeDrawerSessions(snapshot);
+  const openMenu = (trigger: HTMLButtonElement, sessionId: string) => {
+    menuTriggerRef.current = trigger;
+    setMenuSessionId(sessionId);
+  };
+  const [archived, setArchived] = useState(false);
+  const [renaming, setRenaming] = useState<string>();
+  const [name, setName] = useState("");
+  const returnToSession = useRef<string | undefined>(undefined);
+  const returnAction = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (!returnToSession.current || loading || renaming) return;
+    returnToSession.current = undefined;
+    const drawer = dialogRef.current;
+    if (!drawer?.contains(activeElementFor(drawer)))
+      (returnAction.current ?? closeRef.current)?.focus();
+  }, [loading, renaming]);
+  const sessions = useMemo(
+    () => mergeDrawerSessions(snapshot, decorations, archived),
+    [snapshot.sessions, snapshot.loadedSessions, decorations, archived],
+  );
+  const sections = useMemo(() => {
+    const groups = new Map<string, typeof sessions>();
+    for (const row of sessions) {
+      const key = row.pinned ? "pinned" : "cwd:" + (row.cwd ?? "");
+      const group = groups.get(key);
+      if (group) group.push(row);
+      else groups.set(key, [row]);
+    }
+    return [...groups];
+  }, [sessions]);
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [preview, setPreview] = useState<{
+    id: string;
+    y: number;
+    below: boolean;
+  }>();
+  const previewSession =
+    preview && sessions.find((row) => row.sessionId === preview.id);
+  const showPreview = (element: HTMLElement, id: string) => {
+    const box = element.getBoundingClientRect();
+    const drawer = dialogRef.current!.getBoundingClientRect();
+    const below = box.top - drawer.top < drawer.height / 2;
+    setPreview({
+      id,
+      below,
+      y: below ? box.top - drawer.top : drawer.bottom - box.bottom,
+    });
+  };
   const menuSession = sessions.find(
     (session) => session.sessionId === menuSessionId,
   );
@@ -2624,6 +2876,11 @@ function SessionDrawer({
           closeMenu(true);
           return;
         }
+        if (renaming) {
+          returnToSession.current = renaming;
+          setRenaming(undefined);
+          return;
+        }
         onClose();
         return;
       }
@@ -2635,8 +2892,10 @@ function SessionDrawer({
             ),
           ].filter((element) => !element.hasAttribute("disabled"))
         : [];
-      const first = focusable[0];
-      const last = focusable.at(-1);
+      const visible = (element: HTMLElement) =>
+        getComputedStyle(element).display !== "none";
+      const first = focusable.find(visible);
+      const last = focusable.reverse().find(visible);
       if (!first || !last) return;
       const activeElement = activeElementFor(dialogRef.current);
       if (event.shiftKey && activeElement === first) {
@@ -2655,7 +2914,7 @@ function SessionDrawer({
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [closeMenu, menuSessionId, onClose]);
+  }, [closeMenu, menuSessionId, onClose, renaming]);
   const select = async (sessionId: string) => {
     setLoading(true);
     setError(undefined);
@@ -2679,17 +2938,42 @@ function SessionDrawer({
       setLoading(false);
     }
   };
+  const apply = async (
+    session: DrawerSession,
+    changes: Pick<SessionDecoration, "alias" | "pinned" | "archived">,
+  ) => {
+    returnToSession.current = session.sessionId;
+    closeMenu();
+    setPreview(undefined);
+    setLoading(true);
+    setError(undefined);
+    try {
+      await updateDecoration?.(session, changes);
+      setRenaming(undefined);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setLoading(false);
+    }
+  };
   const deleteSession = async (session: DrawerSession) => {
     const title = session.title ?? labels.sessionUntitled;
     if (!window.confirm(labels.confirmDeleteSession(title))) {
       closeMenu(true);
       return;
     }
+    returnToSession.current = session.sessionId;
     closeMenu();
     setLoading(true);
     setError(undefined);
     try {
       await controller.deleteSession(session.sessionId);
+      if (decorations.has(session.sessionId))
+        await updateDecoration?.(session, {
+          pinned: false,
+          archived: false,
+          alias: "",
+        });
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
@@ -2712,7 +2996,22 @@ function SessionDrawer({
         aria-labelledby={ids.sessionsTitle}
       >
         <header>
-          <strong id={ids.sessionsTitle}>{labels.sessions}</strong>
+          <strong id={ids.sessionsTitle}>
+            {archived ? labels.archivedSessions : labels.sessions}
+          </strong>
+          {updateDecoration && (
+            <button
+              className="paui-session-switch"
+              type="button"
+              onClick={() => {
+                setArchived(!archived);
+                setRenaming(undefined);
+                closeMenu();
+              }}
+            >
+              {archived ? labels.sessions : labels.archivedSessions}
+            </button>
+          )}
           <button
             ref={closeRef}
             className="paui-icon-button"
@@ -2723,95 +3022,260 @@ function SessionDrawer({
             <span className="paui-sr-only">{labels.close}</span>
           </button>
         </header>
-        <div className="paui-session-list">
+        <div
+          className="paui-session-list"
+          onScroll={() => setPreview(undefined)}
+        >
           {loading && !snapshot.sessions ? (
             <span className="paui-muted">…</span>
           ) : null}
           {!loading && !sessions.length ? (
             <span className="paui-muted">{labels.noSessions}</span>
           ) : null}
-          {sessions.map((session) => {
-            const active = session.sessionId === snapshot.sessionId;
-            const title = session.title ?? labels.sessionUntitled;
-            const hasActions = snapshot.capabilities.deleteSession && !active;
-            const menuOpen = session.sessionId === menuSessionId;
+          {sections.map(([key, members], groupIndex) => {
+            const cwd = members[0]?.cwd;
+            const groupName =
+              key === "pinned"
+                ? labels.pinned
+                : cwd?.split(/[\\/]/).filter(Boolean).at(-1) ||
+                  cwd ||
+                  labels.defaultWorkspace;
             return (
-              <div
-                className="paui-session"
-                data-active={active || undefined}
-                data-has-actions={hasActions || undefined}
-                data-loaded={session.loaded !== undefined || undefined}
-                data-menu-open={menuOpen || undefined}
-                key={session.sessionId}
-              >
+              <div key={key} role="group" aria-label={groupName}>
                 <button
-                  className="paui-session__select"
                   type="button"
-                  aria-current={active ? "page" : undefined}
-                  disabled={loading || active}
-                  onClick={() => void select(session.sessionId)}
+                  className="paui-session-group"
+                  title={key === "pinned" ? groupName : cwd}
+                  aria-expanded={!collapsed.has(key)}
+                  onClick={() => {
+                    setCollapsed((current) => {
+                      const next = new Set(current);
+                      if (next.has(key)) next.delete(key);
+                      else next.add(key);
+                      return next;
+                    });
+                    closeMenu();
+                    setPreview(undefined);
+                  }}
                 >
-                  {session.loaded?.phase === "running" ? (
-                    <span
-                      className="paui-session__spinner"
-                      aria-hidden="true"
-                    />
-                  ) : null}
-                  <strong className="paui-session__title">{title}</strong>
+                  {key === "pinned" ? <PinIcon /> : <FolderIcon />}
+                  <span>{groupName}</span>
                 </button>
-                <span className="paui-session__trailing">
-                  <span className="paui-session__meta">
-                    <span>
-                      {session.loaded
+                {!collapsed.has(key) &&
+                  members.map((session, index) => {
+                    const active = session.sessionId === snapshot.sessionId;
+                    const title =
+                      session.alias ||
+                      (session.title ?? labels.sessionUntitled);
+                    const status = session.loaded?.interactionCount
+                      ? labels.pendingInteractions(
+                          session.loaded.interactionCount,
+                        )
+                      : session.loaded && session.loaded.phase !== "idle"
                         ? labels.sessionPhase(session.loaded.phase)
                         : formatSessionAge(
                             session.updatedAt,
                             drawerNow,
                             labels.sessionAge,
-                          )}
-                    </span>
-                    {session.loaded?.interactionCount ? (
-                      <>
-                        <span
-                          className="paui-session__meta-separator"
-                          aria-hidden="true"
-                        >
-                          ·
-                        </span>
-                        <span>
-                          {labels.pendingInteractions(
-                            session.loaded.interactionCount,
-                          )}
-                        </span>
-                      </>
-                    ) : null}
-                  </span>
-                  {hasActions ? (
-                    <button
-                      className="paui-session__action"
-                      type="button"
-                      aria-controls={
-                        menuOpen ? `${ids.instance}-session-menu` : undefined
-                      }
-                      aria-expanded={menuOpen}
-                      aria-haspopup="menu"
-                      aria-label={labels.sessionActions(title)}
-                      disabled={loading}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        if (menuOpen) {
-                          closeMenu(true);
-                          return;
+                          ) || labels.sessionTimeUnknown;
+                    const hasActions =
+                      !!updateDecoration ||
+                      (snapshot.capabilities.deleteSession && !active);
+                    const menuOpen = session.sessionId === menuSessionId;
+                    const statusId = `${ids.instance}-status-${groupIndex}-${index}`;
+                    return (
+                      <div
+                        className="paui-session"
+                        onContextMenu={(e) => {
+                          if (
+                            e.target instanceof Element &&
+                            e.target.closest("form, .paui-session__actions")
+                          )
+                            return;
+                          const trigger =
+                            e.currentTarget.querySelector<HTMLButtonElement>(
+                              "[aria-haspopup=menu]:enabled",
+                            );
+                          if (!trigger) return;
+                          e.preventDefault();
+                          openMenu(trigger, session.sessionId);
+                        }}
+                        onPointerEnter={(e) => {
+                          if (e.pointerType === "mouse")
+                            showPreview(e.currentTarget, session.sessionId);
+                        }}
+                        onPointerLeave={() => setPreview(undefined)}
+                        onFocusCapture={(e) =>
+                          showPreview(e.currentTarget, session.sessionId)
                         }
-                        menuTriggerRef.current = event.currentTarget;
-                        setMenuPosition(undefined);
-                        setMenuSessionId(session.sessionId);
-                      }}
-                    >
-                      <EllipsisIcon />
-                    </button>
-                  ) : null}
-                </span>
+                        onBlurCapture={(e) => {
+                          if (!e.currentTarget.contains(e.relatedTarget))
+                            setPreview(undefined);
+                        }}
+                        data-active={active || undefined}
+                        data-has-actions={hasActions || undefined}
+                        data-loaded={session.loaded !== undefined || undefined}
+                        data-menu-open={menuOpen || undefined}
+                        key={session.sessionId}
+                      >
+                        {renaming === session.sessionId ? (
+                          <form
+                            className="paui-session__rename"
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              void apply(session, { alias: name.trim() });
+                            }}
+                          >
+                            <input
+                              autoFocus
+                              aria-label={labels.renameSession}
+                              maxLength={256}
+                              value={name}
+                              onChange={(e) => setName(e.target.value)}
+                            />
+                            <button type="submit" disabled={loading}>
+                              {labels.accept}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                returnToSession.current = session.sessionId;
+                                setRenaming(undefined);
+                              }}
+                            >
+                              {labels.cancel}
+                            </button>
+                          </form>
+                        ) : (
+                          <button
+                            className="paui-session__select"
+                            type="button"
+                            aria-current={active ? "page" : undefined}
+                            aria-describedby={
+                              session.fullTime
+                                ? `${statusId} ${statusId}-time`
+                                : statusId
+                            }
+                            disabled={loading || active}
+                            onClick={() => void select(session.sessionId)}
+                          >
+                            {session.loaded?.phase === "running" ? (
+                              <span
+                                className="paui-session__spinner"
+                                aria-hidden="true"
+                              />
+                            ) : null}
+                            {session.pinned && (
+                              <span
+                                role="img"
+                                aria-label={labels.pinned}
+                                title={labels.pinned}
+                              >
+                                <PinIcon />
+                              </span>
+                            )}
+                            <strong className="paui-session__title">
+                              <span>{title}</span>
+                            </strong>
+                          </button>
+                        )}
+                        <span className="paui-session__trailing">
+                          <span className="paui-session__meta" id={statusId}>
+                            {status}
+                          </span>
+                          {session.fullTime && (
+                            <span hidden id={`${statusId}-time`}>
+                              {session.fullTime}
+                            </span>
+                          )}
+                          {hasActions && !renaming ? (
+                            <span className="paui-session__actions">
+                              <button
+                                className="paui-session__action"
+                                type="button"
+                                ref={
+                                  returnToSession.current === session.sessionId
+                                    ? returnAction
+                                    : undefined
+                                }
+                                aria-controls={
+                                  menuOpen
+                                    ? `${ids.instance}-session-menu`
+                                    : undefined
+                                }
+                                aria-expanded={menuOpen}
+                                aria-haspopup="menu"
+                                aria-label={labels.sessionActions(title)}
+                                disabled={loading}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  if (menuOpen) {
+                                    closeMenu(true);
+                                    return;
+                                  }
+                                  openMenu(
+                                    event.currentTarget,
+                                    session.sessionId,
+                                  );
+                                }}
+                              >
+                                <EllipsisIcon />
+                              </button>
+                              {updateDecoration && (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="paui-session__action paui-session__quick"
+                                    aria-label={
+                                      session.archived
+                                        ? labels.restoreSession
+                                        : labels.archiveSession
+                                    }
+                                    title={
+                                      session.archived
+                                        ? labels.restoreSession
+                                        : labels.archiveSession
+                                    }
+                                    disabled={loading}
+                                    onClick={() =>
+                                      void apply(session, {
+                                        archived: !session.archived,
+                                      })
+                                    }
+                                  >
+                                    <ArchiveIcon />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="paui-session__action paui-session__quick"
+                                    aria-label={
+                                      session.pinned
+                                        ? labels.unpinSession
+                                        : labels.pinSession
+                                    }
+                                    aria-pressed={!!session.pinned}
+                                    title={
+                                      session.pinned
+                                        ? labels.unpinSession
+                                        : labels.pinSession
+                                    }
+                                    disabled={loading}
+                                    onClick={() =>
+                                      void apply(session, {
+                                        pinned: !session.pinned,
+                                      })
+                                    }
+                                  >
+                                    <PinIcon />
+                                  </button>
+                                </>
+                              )}
+                            </span>
+                          ) : null}
+                        </span>
+                      </div>
+                    );
+                  })}
               </div>
             );
           })}
@@ -2827,38 +3291,104 @@ function SessionDrawer({
               {labels.loadMore}
             </button>
           ) : null}
-          {error ? (
+          {error || organizationError ? (
             <span className="paui-error-text" role="alert">
-              {error}
+              {error ?? organizationError}
             </span>
           ) : null}
         </div>
-        {menuSession &&
-        snapshot.capabilities.deleteSession &&
-        menuSession.sessionId !== snapshot.sessionId ? (
+        {previewSession && preview && !menuSession && !renaming && (
+          <div
+            className="paui-session-preview"
+            role="tooltip"
+            style={preview.below ? { top: preview.y } : { bottom: preview.y }}
+          >
+            <strong>
+              {previewSession.alias ||
+                previewSession.title ||
+                labels.sessionUntitled}
+            </strong>
+            {previewSession.cwd && <small>{previewSession.cwd}</small>}
+            {previewSession.fullTime && (
+              <small>{previewSession.fullTime}</small>
+            )}
+            {previewSession.loaded && (
+              <small className="paui-session-preview__state">
+                {previewSession.loaded.interactionCount
+                  ? labels.pendingInteractions(
+                      previewSession.loaded.interactionCount,
+                    )
+                  : labels.sessionPhase(previewSession.loaded.phase)}
+              </small>
+            )}
+          </div>
+        )}
+        {menuSession ? (
           <div
             ref={menuRef}
             id={`${ids.instance}-session-menu`}
             className="paui-session-menu"
+            onKeyDown={moveMenuFocus}
             role="menu"
             aria-label={labels.sessionActions(
-              menuSession.title ?? labels.sessionUntitled,
+              menuSession.alias ||
+                (menuSession.title ?? labels.sessionUntitled),
             )}
             style={menuPosition ?? { visibility: "hidden" }}
           >
-            <button
-              ref={menuItemRef}
-              type="button"
-              role="menuitem"
-              aria-disabled={menuDeleteDisabled}
-              onClick={() => {
-                if (menuDeleteDisabled) return;
-                void deleteSession(menuSession);
-              }}
-            >
-              <TrashIcon />
-              <span>{labels.deleteSession}</span>
-            </button>
+            {updateDecoration && (
+              <>
+                <button
+                  ref={menuItemRef}
+                  type="button"
+                  role="menuitem"
+                  onClick={() =>
+                    void apply(menuSession, { pinned: !menuSession.pinned })
+                  }
+                >
+                  {menuSession.pinned ? labels.unpinSession : labels.pinSession}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setRenaming(menuSession.sessionId);
+                    setName(menuSession.alias || (menuSession.title ?? ""));
+                    closeMenu();
+                  }}
+                >
+                  {labels.renameSession}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() =>
+                    void apply(menuSession, { archived: !menuSession.archived })
+                  }
+                >
+                  {menuSession.archived
+                    ? labels.restoreSession
+                    : labels.archiveSession}
+                </button>
+              </>
+            )}
+            {snapshot.capabilities.deleteSession &&
+              menuSession.sessionId !== snapshot.sessionId && (
+                <button
+                  ref={updateDecoration ? undefined : menuItemRef}
+                  type="button"
+                  role="menuitem"
+                  data-danger="true"
+                  aria-disabled={menuDeleteDisabled}
+                  onClick={() => {
+                    if (menuDeleteDisabled) return;
+                    void deleteSession(menuSession);
+                  }}
+                >
+                  <TrashIcon />
+                  <span>{labels.deleteSession}</span>
+                </button>
+              )}
           </div>
         ) : null}
       </aside>
@@ -2866,30 +3396,54 @@ function SessionDrawer({
   );
 }
 
-interface DrawerSession extends SessionInfo {
+interface DrawerSession extends SessionDecoration {
   readonly loaded?: ChatSnapshot["loadedSessions"][number];
 }
 
-function mergeDrawerSessions(snapshot: ChatSnapshot): readonly DrawerSession[] {
-  const catalog = new Map(
-    (snapshot.sessions?.sessions ?? []).map((session) => [
-      session.sessionId,
-      session,
-    ]),
-  );
-  const loadedIds = new Set(
-    snapshot.loadedSessions.map((session) => session.sessionId),
-  );
-  return [
-    ...snapshot.loadedSessions.map((session) => ({
-      ...catalog.get(session.sessionId),
-      ...session,
-      loaded: session,
-    })),
-    ...(snapshot.sessions?.sessions ?? []).filter(
-      (session) => !loadedIds.has(session.sessionId),
-    ),
-  ];
+function mergeDrawerSessions(
+  snapshot: ChatSnapshot,
+  decorations: ReadonlyMap<string, SessionDecoration>,
+  archived: boolean,
+) {
+  const rows = new Map<string, DrawerSession>();
+  for (const row of snapshot.sessions?.sessions ?? [])
+    rows.set(row.sessionId, row);
+  for (const loaded of snapshot.loadedSessions) {
+    const catalog = rows.get(loaded.sessionId);
+    const updatedAt =
+      (Date.parse(catalog?.updatedAt ?? "") || 0) >
+      (Date.parse(loaded.updatedAt ?? "") || 0)
+        ? catalog?.updatedAt
+        : (loaded.updatedAt ?? catalog?.updatedAt);
+    rows.set(loaded.sessionId, { ...catalog, ...loaded, updatedAt, loaded });
+  }
+  for (const [id, metadata] of decorations) {
+    const row = rows.get(id);
+    if (row || metadata.pinned || metadata.archived)
+      rows.set(id, {
+        ...metadata,
+        ...row,
+        title: row?.title ?? metadata.title,
+        updatedAt: row?.updatedAt ?? metadata.updatedAt,
+      });
+  }
+  return [...rows.values()]
+    .filter((row) => !!row.archived === archived)
+    .map((row) => {
+      const timestamp = Date.parse(row.updatedAt ?? "");
+      return {
+        ...row,
+        activityTime: timestamp || 0,
+        fullTime: Number.isFinite(timestamp)
+          ? SESSION_DATE_FORMAT.format(timestamp)
+          : undefined,
+      };
+    })
+    .sort(
+      (a, b) =>
+        Number(!!b.pinned) - Number(!!a.pinned) ||
+        b.activityTime - a.activityTime,
+    );
 }
 
 function activeElementFor(element: Element | null): Element | null {
@@ -3056,7 +3610,8 @@ export function formatSessionAge(
   if (diff < minute) return format(0, "now");
   if (diff < hour) return format(Math.floor(diff / minute), "minute");
   if (diff < day) return format(Math.floor(diff / hour), "hour");
-  if (diff < 30 * day) return format(Math.floor(diff / day), "day");
+  if (diff < 7 * day) return format(Math.floor(diff / day), "day");
+  if (diff < 30 * day) return format(Math.floor(diff / (7 * day)), "week");
   if (diff < 365 * day) return format(Math.floor(diff / (30 * day)), "month");
   return format(Math.floor(diff / (365 * day)), "year");
 }
@@ -3101,6 +3656,22 @@ const EllipsisIcon = () => (
     <circle cx="5" cy="10" r="1" fill="currentColor" stroke="none" />
     <circle cx="10" cy="10" r="1" fill="currentColor" stroke="none" />
     <circle cx="15" cy="10" r="1" fill="currentColor" stroke="none" />
+  </Icon>
+);
+const PinIcon = () => (
+  <Icon>
+    <path d="m12 3 5 5-2 1-1.5 4-2 2-2.5-3-5 5 4-6-2.5-2.5 2-2 4-1.5z" />
+  </Icon>
+);
+const ArchiveIcon = () => (
+  <Icon>
+    <rect x="3" y="4" width="14" height="3" rx="1" />
+    <path d="M4.5 7v9h11V7M8 10h4" />
+  </Icon>
+);
+const FolderIcon = () => (
+  <Icon>
+    <path d="M2.5 6V4.5h6l2 2H17v2.2M2.5 7.5h15l-2 8h-12z" />
   </Icon>
 );
 const TrashIcon = () => (

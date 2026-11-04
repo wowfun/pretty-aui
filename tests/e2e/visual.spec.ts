@@ -3,6 +3,7 @@ import { expect, test, type Page } from "@playwright/test";
 test.use({ timezoneId: "Asia/Shanghai" });
 
 test.beforeEach(async ({ page }) => {
+  await page.clock.setFixedTime(new Date("2026-08-29T17:30:00+08:00"));
   await page.emulateMedia({ colorScheme: "light", reducedMotion: "reduce" });
 });
 
@@ -112,9 +113,11 @@ test("concurrent session states match the reviewed baseline", async ({
   await expect(page.getByText("Running", { exact: true })).toBeVisible();
   await expect(page.locator(".paui-session__spinner")).toHaveCount(1);
   await expect(
-    page.locator(".paui-session__meta").filter({ hasText: "Awaiting User" }),
+    page
+      .locator(".paui-session__meta")
+      .filter({ hasText: "1 pending interaction" }),
   ).toBeVisible();
-  await expect(page.getByText("Idle", { exact: true })).toBeVisible();
+  await expect(page.getByText("Idle", { exact: true })).toHaveCount(0);
   await expect(chat(page)).toHaveScreenshot("concurrent-sessions-light.png", {
     animations: "disabled",
   });
@@ -236,18 +239,18 @@ function chat(page: Page) {
 }
 
 async function openPopulated(page: Page, scheme: "light" | "dark") {
-  await page.clock.install({ time: new Date("2026-08-29T17:30:00+08:00") });
   await page.goto(`/?scheme=${scheme}`);
   const composer = page.getByLabel("Ask anything…");
   await expect(composer).toBeEnabled();
   await composer.fill("Review the current page and summarize what you found.");
   await composer.press("Enter");
   await expect(page.getByText("Ready", { exact: true })).toBeVisible();
-  await page.locator(".paui-tool summary").click();
+  await expect(
+    page.getByRole("button", { name: /Completed in/ }),
+  ).toHaveAttribute("aria-expanded", "false");
 }
 
 async function openAgent(page: Page) {
-  await page.clock.install({ time: new Date("2026-08-26T00:00:00Z") });
   await page.goto("/?scheme=light&subagentDelay=5000");
   const composer = page.getByLabel("Ask anything…");
   await expect(composer).toBeEnabled();
@@ -263,6 +266,7 @@ async function openContext(page: Page) {
   await expect(composer).toBeEnabled();
   await composer.fill("Review the injected evidence.");
   await composer.press("Enter");
+  await page.getByRole("button", { name: /Completed in/ }).click();
   const contexts = page.locator('[data-kind="context"]');
   await expect(contexts).toHaveCount(2);
   await expect(contexts.first()).toBeVisible();

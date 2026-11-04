@@ -1,6 +1,6 @@
 import type { CSSProperties, ReactNode } from "react";
 import type { ChatController, ChatOptions, ChatToolCall } from "../core/types.js";
-import type { ChatColorScheme, ChatLabels, ChatSurface } from "../presentation.js";
+import type { SessionOrganization, ChatColorScheme, ChatLabels, ChatSurface } from "../presentation.js";
 export { defaultLabels } from "../presentation.js";
 export type { ChatColorScheme, ChatLabels, ChatSurface, } from "../presentation.js";
 /** Renders the body of one normalized tool activity. Return `undefined` to use the built-in body. */
@@ -8,6 +8,7 @@ export type ToolActivityRenderer = (tool: ChatToolCall) => ReactNode | undefined
 interface ChatPresentationProps {
     readonly className?: string | undefined;
     readonly style?: CSSProperties | undefined;
+    readonly sessionOrganization?: SessionOrganization | undefined;
     /** Layout semantics owned by the host, independent of container width. */
     readonly surface?: ChatSurface | undefined;
     /** Defaults to `"system"`. */

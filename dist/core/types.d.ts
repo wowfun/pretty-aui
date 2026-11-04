@@ -114,6 +114,7 @@ export interface ComposerDraft {
     readonly recoverable: readonly ComposerSubmission[];
 }
 export interface ComposerAction {
+    readonly placement?: "shortcut";
     readonly id: string;
     readonly label: string;
     readonly disabled?: boolean;
@@ -266,9 +267,11 @@ export interface ChatMessage {
     /**
      * Reliable local event time in Unix epoch milliseconds. Present for a
      * locally submitted user message or a live assistant answer when its turn
-     * completes; omitted when ACP history does not provide an original time.
+     * ends with `end_turn`; omitted when ACP history does not provide an original time.
      */
     readonly timestamp?: number | undefined;
+    /** Explicit replayed terminal state, when supplied by the Agent. */
+    readonly replayCompleted?: boolean;
     readonly pending?: boolean;
 }
 /** Bounded child-session semantics recognized from an agent task tool. */
@@ -341,6 +344,7 @@ export interface ChatConfigOption {
         readonly value: string;
         readonly name: string;
         readonly description?: string | undefined;
+        readonly group?: string | undefined;
     }[];
 }
 export interface ChatCommand {
@@ -417,6 +421,8 @@ export interface ChatErrorState {
     readonly completionUnknown?: boolean;
 }
 export interface ChatSnapshot {
+    /** Bumped by refreshComposerActions() when the UI should re-read host actions. */
+    readonly composerActionsRevision?: number;
     readonly draft: ComposerDraft;
     readonly promptCapabilities: PromptCapabilities;
     readonly phase: ChatPhase;
@@ -527,6 +533,7 @@ export interface ChatController {
     selectCommand(name: string): void;
     sendDraft(): ChatTurnHandle;
     recoverDraft(id: string): void;
+    refreshComposerActions(): void;
     getComposerActions(): readonly ComposerAction[];
     runComposerAction(action: ComposerAction): Promise<boolean>;
     /**

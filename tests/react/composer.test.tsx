@@ -4,6 +4,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { Chat } from "../../src/react/Chat.js";
 import { ComposerImages } from "../../src/react/ComposerImages.js";
@@ -121,10 +122,10 @@ it("explains unsupported images in the menu before selecting a file", () => {
     name: defaultLabels.addImages,
   });
   expect(action).toBeDisabled();
-  expect(action).toHaveAttribute(
-    "aria-description",
-    defaultLabels.imagesUnsupported,
-  );
+  expect(action).toHaveAccessibleDescription(defaultLabels.imagesUnsupported);
+  expect(
+    within(action).getByText(defaultLabels.imagesUnsupported),
+  ).toBeVisible();
   view.unmount();
 });
 

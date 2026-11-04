@@ -40,7 +40,7 @@ export declare class TimelineStore {
     beginTurn(): void;
     addNotice(activity: ChatNoticeActivity): void;
     addUserMessage(content: readonly ContentBlock[], pending: boolean, timestamp?: number): string;
-    markFinalAnswer(timestamp: number): void;
+    markFinalAnswer(timestamp?: number, replayCompleted?: boolean): void;
     finishTurn(finalAnswerTimestamp?: number): void;
     finalizeReplay(): ReducerEffect;
     markUserAccepted(contextItems?: readonly {

@@ -69,6 +69,10 @@ replacement is single-flight for the whole controller. Concurrent session-list
 reads for the same cursor share one request; a different cursor remains busy so
 pagination cannot commit out of order. Session title notifications are
 authoritative for their loaded record, including an explicit cleared title.
+The host owns display aliases, pins and archives. The drawer overlays those
+preferences on the Agent's session list. Reopening a loaded session retains
+its last known message activity time. The Agent owns its history and original title.
+
 For Agents that expose titles only through `session/list`, catalog results seed
 and update records that have not received a title notification. Selecting an
 untitled record and completing a non-cancelled turn schedule a coalesced,
@@ -178,7 +182,7 @@ The default protocol budgets are 2 MiB per decoded inbound or outbound wire
 message, 16 loaded
 sessions, 1,000 retained Agent activities plus 64 transient host notices per
 session, 256 items per normalized
-collection, 256 content blocks per message, 1 MiB per text or terminal value, 8
+collection (including all choices of a single grouped config option), 256 content blocks per message, 1 MiB per text or terminal value, 8
 MiB per base64 media value, 16 KiB per host notice or stored model preference
 measured in UTF-8 bytes,
 and 16 simultaneous interactions across the controller. Loading reservations
@@ -258,8 +262,8 @@ baselines are reviewed contract artifacts and are changed intentionally.
 
 ## Composer ownership and delivery
 
-The unified composer menu combines host text actions, Agent commands, images
-and an optional ContextProvider add action. Host actions return text and never
+The composer exposes host text shortcuts above the input. Its add menu groups
+images, Agent commands and optional context actions. Host actions return text and never
 write DOM state. Async completion checks the original session instance and
 selection before appending to the latest draft. Switching or destroying the
 owner invalidates pending insertions. Exact advertised leading commands may be

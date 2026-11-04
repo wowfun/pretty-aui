@@ -123,19 +123,32 @@ export function normalizeConfigOptions(value: unknown): ChatConfigOption[] {
       typeof currentValue === "boolean"
         ? currentValue
         : (asString(currentValue) ?? "");
-    const choices = asRecordArray(option.options).flatMap((choice) => {
-      const choiceValue = asString(choice.value);
-      if (!choiceValue) return [];
-      return [
-        {
-          value: choiceValue,
-          name: asString(choice.name) ?? choiceValue,
-          ...(asString(choice.description)
-            ? { description: asString(choice.description) }
-            : {}),
-        },
-      ];
-    });
+    const choices: NonNullable<ChatConfigOption["options"]>[number][] = [];
+    const addChoice = (choice: Record<string, unknown>, group?: string) => {
+      const value = asString(choice.value);
+      if (!value) return;
+      const description = asString(choice.description);
+      choices.push({
+        value,
+        name: asString(choice.name) ?? value,
+        ...(group ? { group } : {}),
+        ...(description ? { description } : {}),
+      });
+    };
+    let remaining = MAX_COLLECTION_ITEMS;
+    for (const item of asRecordArray(option.options)) {
+      if (!remaining) break;
+      if (Array.isArray(item.options)) {
+        const group = asString(item.name) ?? asString(item.group);
+        const count = Math.min(item.options.length, remaining);
+        for (const choice of asRecordArray(item.options, count))
+          addChoice(choice, group);
+        remaining -= count;
+      } else {
+        addChoice(item);
+        remaining--;
+      }
+    }
     return [
       {
         id,
@@ -363,9 +376,10 @@ export class TimelineStore {
     return id;
   }
 
-  markFinalAnswer(timestamp: number): void {
+  markFinalAnswer(timestamp?: number, replayCompleted?: boolean): void {
     const reliableTimestamp = normalizeLocalEventTimestamp(timestamp);
-    if (reliableTimestamp === undefined) return;
+    if (reliableTimestamp === undefined && replayCompleted === undefined)
+      return;
     for (let index = this.#activities.length - 1; index >= 0; index -= 1) {
       const activity = this.#activities[index];
       if (activity?.type !== "message") continue;
@@ -373,10 +387,15 @@ export class TimelineStore {
       if (activity.role !== "assistant") continue;
       this.#replace(activity.id, () => ({
         ...activity,
-        timestamp: Math.max(
-          reliableTimestamp,
-          this.#turnUserTimestamp ?? reliableTimestamp,
-        ),
+        ...(reliableTimestamp !== undefined
+          ? {
+              timestamp: Math.max(
+                reliableTimestamp,
+                this.#turnUserTimestamp ?? reliableTimestamp,
+              ),
+            }
+          : {}),
+        ...(replayCompleted !== undefined ? { replayCompleted } : {}),
       }));
       return;
     }

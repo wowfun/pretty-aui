@@ -159,6 +159,13 @@ class DefaultChatController {
         this.#drafts.recover(this.#requireSession().instanceId, id);
         this.#publish();
     }
+    refreshComposerActions() {
+        this.#snapshot = {
+            ...this.#snapshot,
+            composerActionsRevision: (this.#snapshot.composerActionsRevision ?? 0) + 1,
+        };
+        this.#notify();
+    }
     getComposerActions() {
         return this.#options.composerActions?.() ?? [];
     }
@@ -268,7 +275,9 @@ class DefaultChatController {
         };
         session.activeTurn = turn;
         session.timeline.beginTurn();
-        session.timeline.addUserMessage(blocks, true, Date.now());
+        const now = Date.now();
+        session.updatedAt = new Date(now).toISOString();
+        session.timeline.addUserMessage(blocks, true, now);
         session.phase = "running";
         session.stopReason = undefined;
         session.error = undefined;
@@ -592,6 +601,8 @@ class DefaultChatController {
         const timeline = staging?.timeline ?? session.timeline;
         const effect = timeline.reduce(update, this.#driver?.version ?? 1);
         if (staging) {
+            if (effect.state === "idle" && effect.stopReason)
+                timeline.markFinalAnswer(undefined, effect.stopReason === "end_turn");
             this.#applyStagingEffect(staging, effect);
             return;
         }
@@ -804,6 +815,8 @@ class DefaultChatController {
                         this.#applyStagingEffect(staging, timeline.finalizeReplay());
                     }
                     const managed = this.#createSession(restored, timeline, staging, oldSession.instanceId);
+                    if (oldSession.updatedAt)
+                        managed.updatedAt = oldSession.updatedAt;
                     managed.lastSelected = oldSession.lastSelected;
                     managed.usage = oldSession.usage;
                     if (oldSession.sessionId === previousSessionId) {
@@ -1519,11 +1532,13 @@ class DefaultChatController {
             : connectionPhase;
         const error = connectionPhase === "error" ? this.#connectionError : selected?.error;
         this.#snapshot = cleanSnapshot({
+            composerActionsRevision: this.#snapshot.composerActionsRevision,
             protocolVersion: this.#snapshot.protocolVersion,
             agentName: this.#snapshot.agentName,
             loadedSessions: [...this.#sessions.values()].map((session) => ({
                 sessionId: session.sessionId,
                 ...(session.sessionTitle ? { title: session.sessionTitle } : {}),
+                ...(session.updatedAt ? { updatedAt: session.updatedAt } : {}),
                 phase: session.phase,
                 interactionCount: session.interactions.length,
                 ...(session.error ? { error: session.error } : {}),
@@ -1588,7 +1603,9 @@ class DefaultChatController {
         }
         if (session.activeTurn === turn)
             session.activeTurn = undefined;
-        session.timeline.finishTurn(stopReason === "cancelled" ? undefined : Date.now());
+        const now = Date.now();
+        session.updatedAt = new Date(now).toISOString();
+        session.timeline.finishTurn(stopReason === "end_turn" ? now : undefined);
         session.phase = this.#driver?.promptReady(session.sessionId)
             ? "idle"
             : "cancelling";

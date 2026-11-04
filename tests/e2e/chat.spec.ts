@@ -1,4 +1,12 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
+
+function expandCompletedTurn(page: Page, prompt: string) {
+  return page
+    .getByRole("article")
+    .filter({ has: page.getByText(prompt, { exact: true }) })
+    .getByRole("button", { name: /Completed in/ })
+    .click();
+}
 
 test("uses one Composer context playground with the fixture source fixed", async ({
   page,
@@ -73,6 +81,7 @@ test("uses one Composer context playground with the fixture source fixed", async
 
   await composer.fill("Review the selected evidence.");
   await composer.press("Enter");
+  await expandCompletedTurn(page, "Review the selected evidence.");
   await expect(page.locator('[data-kind="context"]')).toHaveCount(2);
 });
 
@@ -81,7 +90,7 @@ test("keeps composer configuration choices available in a borderless control", a
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/?scheme=light");
-  const model = page.getByRole("combobox", { name: "Model" });
+  const model = page.getByRole("button", { name: "Model" });
   const composer = page.locator(".paui-composer");
 
   await expect(model).toHaveText("Balanced");
@@ -94,9 +103,10 @@ test("keeps composer configuration choices available in a borderless control", a
   await expect(model).toHaveCSS("text-decoration-line", "none");
 
   await model.click();
-  const listbox = page.getByRole("listbox", { name: "Model" });
+  await page.getByRole("menuitem", { name: /Model/ }).click();
+  const listbox = page.getByRole("menu", { name: "Model" });
   await expect(listbox).toBeVisible();
-  await expect(listbox.getByRole("option")).toHaveCount(2);
+  await expect(listbox.getByRole("menuitemradio")).toHaveCount(2);
   await expect(listbox).toHaveCSS("border-top-width", "0px");
   const [rootBox, listboxBox] = await Promise.all([
     page.locator('[data-pretty-aui-slot="root"]').boundingBox(),
@@ -111,11 +121,10 @@ test("keeps composer configuration choices available in a borderless control", a
       (element) => getComputedStyle(element, "::-webkit-scrollbar").width,
     ),
   ).toBe("8px");
-  await expect(listbox.getByRole("option", { name: "Balanced" })).toHaveCSS(
-    "color",
-    "rgb(15, 17, 21)",
-  );
-  await listbox.getByRole("option", { name: "Fast" }).click();
+  await expect(
+    listbox.getByRole("menuitemradio", { name: "Balanced" }),
+  ).toHaveCSS("color", "rgb(15, 17, 21)");
+  await listbox.getByRole("menuitemradio", { name: "Fast" }).click();
   await expect(model).toHaveText("Fast");
 });
 
@@ -142,6 +151,7 @@ test("streams ACP activity and keeps the package-owned content safe", async ({
     ),
   ).toBe(true);
   expect(await root.evaluate((element) => element.scrollTop)).toBe(0);
+  await expandCompletedTurn(page, "xss visual check");
   const thought = page.locator(".paui-thought");
   await expect(thought).not.toHaveAttribute("open", "");
   await expect(thought.locator(".paui-flow-preview")).toHaveText(
@@ -227,6 +237,7 @@ test("renders structured tool cards without root overflow", async ({
   await composer.press("Enter");
   await expect(page.getByText("Ready", { exact: true })).toBeVisible();
 
+  await expandCompletedTurn(page, "show structured tool cards");
   const tools = page.locator(".paui-tool");
   await expect(tools).toHaveCount(3);
   for (const tool of await tools.all()) await tool.locator("summary").click();
@@ -284,7 +295,7 @@ test("scrolls wide Markdown tables inside the transcript without root overflow",
   ).toHaveCSS("text-align", "right");
 });
 
-test("reveals message time only for hover or keyboard focus without narrow overflow", async ({
+test("shows reliable message times without hover without narrow overflow", async ({
   page,
 }) => {
   await page.clock.install({ time: new Date("2026-08-29T17:30:00+08:00") });
@@ -304,18 +315,8 @@ test("reveals message time only for hover or keyboard focus without narrow overf
   );
   const userTime = user.locator("time");
   const assistantTime = assistant.locator("time");
-  await expect(userTime).toHaveCSS("opacity", "0");
-  await expect(assistantTime).toHaveCSS("opacity", "0");
-
-  await user.hover();
   await expect(userTime).toHaveCSS("opacity", "1");
-  await expect(assistantTime).toHaveCSS("opacity", "0");
-
-  await assistant.hover();
-  await assistant.getByRole("button", { name: "Copy" }).focus();
-  await expect(userTime).toHaveCSS("opacity", "0");
   await expect(assistantTime).toHaveCSS("opacity", "1");
-
   const overflow = await page
     .locator('[data-pretty-aui-slot="root"]')
     .evaluate((element) => element.scrollWidth - element.clientWidth);
@@ -379,14 +380,21 @@ test("keeps a short session list compact and anchored to the top", async ({
       row.getBoundingClientRect(),
     );
     return {
-      firstTop: rowBoxes[0]!.top - listBox.top,
-      lastBottom: rowBoxes.at(-1)!.bottom - listBox.top,
+      groupTop:
+        element.querySelector(".paui-session-group")!.getBoundingClientRect()
+          .top - listBox.top,
+      firstTop:
+        rowBoxes[0]!.top -
+        element.querySelector(".paui-session-group")!.getBoundingClientRect()
+          .bottom,
+      rowsHeight: rowBoxes.at(-1)!.bottom - rowBoxes[0]!.top,
       maxRowHeight: Math.max(...rowBoxes.map((row) => row.height)),
     };
   });
-  expect(geometry.firstTop).toBeLessThanOrEqual(9);
+  expect(geometry.groupTop).toBeLessThanOrEqual(9);
+  expect(geometry.firstTop).toBeLessThanOrEqual(2);
   expect(geometry.maxRowHeight).toBeLessThanOrEqual(34);
-  expect(geometry.lastBottom).toBeLessThanOrEqual(190);
+  expect(geometry.rowsHeight).toBeLessThanOrEqual(5 * 34);
 
   const row = list.locator('.paui-session:not([data-active="true"])').first();
   const meta = row.locator(".paui-session__meta");
@@ -431,6 +439,34 @@ test("keeps a short session list compact and anchored to the top", async ({
   page.once("dialog", (dialog) => void dialog.accept());
   await deleteItem.click();
   await expect(rows).toHaveCount(4);
+});
+
+test.describe("touch session drawer", () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
+  test("shows pending requests beside the row actions", async ({ page }) => {
+    await page.goto("/?scheme=light");
+    const composer = page.getByLabel("Ask anything…");
+    await composer.fill("permission");
+    await composer.press("Enter");
+    await expect(page.getByRole("alertdialog")).toBeVisible();
+    await page.getByRole("button", { name: "New chat" }).tap();
+    await page.getByRole("button", { name: "Sessions" }).tap();
+    const status = page.getByText("1 pending interaction", { exact: true });
+    const actions = page
+      .locator(".paui-session")
+      .filter({ has: status })
+      .getByRole("button", { name: /Actions for/ });
+    await expect(status).toHaveCSS("opacity", "1");
+    await expect(actions).toHaveCSS("opacity", "1");
+    expect(
+      await status.evaluate((el) => el.scrollWidth <= el.clientWidth),
+    ).toBe(true);
+    const metaBox = await status.boundingBox();
+    const actionBox = await actions.boundingBox();
+    expect(metaBox!.x + metaBox!.width).toBeLessThanOrEqual(actionBox!.x);
+    await actions.tap();
+    await expect(page.getByRole("menu")).toBeVisible();
+  });
 });
 
 test("scrolls a long session list over a transparent backdrop", async ({
@@ -759,6 +795,7 @@ test("shows a truthful Agent state, opens its child transcript, and returns thro
     "14px",
   );
 
+  await expandCompletedTurn(page, "Use a subagent to inspect the client");
   const openChild = page.getByRole("button", { name: "Open child session" });
   await expect(openChild).toBeEnabled();
   await expect(agent).not.toHaveAttribute("data-running", "true");
@@ -818,6 +855,7 @@ test("uses compact child lineage in a narrow container", async ({ page }) => {
   await expect(composer).toBeEnabled();
   await composer.fill("Use a subagent to inspect the client");
   await composer.press("Enter");
+  await expandCompletedTurn(page, "Use a subagent to inspect the client");
   await page.getByRole("button", { name: "Open child session" }).click();
 
   const header = page.locator('[data-pretty-aui-slot="header"]');

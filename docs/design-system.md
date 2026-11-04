@@ -131,18 +131,24 @@ narrow header.
 
 ### Session drawer
 
-The modal session drawer remains a flat switcher rather than a second workspace
-navigation system. Each session is a compact one-line row with a truncated
+The modal session drawer groups rows under collapsible workspace folders.
+Pinned sessions have their own group at the top. Each compact row has a truncated
 title and trailing state or relative time. Running state uses a leading spinner;
 the selected row and pointer hover share the same neutral surface fill.
-Catalog session ages use bounded minute, hour, day, month, or year values and
-flow through `ChatLabels`; invalid Agent timestamps remain visible literally.
-
-For a non-current session with a supported action, pointer hover or keyboard
-focus replaces the trailing metadata with an ellipsis without changing row
-geometry. The action stays visible on devices without hover. An open menu pins
-the row fill and uses the raised menu surface; destructive deletion remains
-explicitly named and confirmed. Closing a loaded session is not a row action.
+Viewing history preserves ordering and age. Each group keeps activity order. Archived sessions have a separate view. Relative ages use minute,
+hour, day, week, month or year units from `ChatLabels`. Invalid Agent timestamps
+remain visible literally. Rows without an activity time show that it is unknown.
+A pending row names the number of requests. Hover or keyboard focus shows a
+detail card with the full title, workspace path, local activity time and known
+session state. On pointer hover, an overflowing title reveals its trailing text;
+reduced motion keeps the title still. Right-click opens the row menu.
+Supported actions replace trailing metadata in the order
+ellipsis, archive or restore, then pin or unpin. On touch, the ellipsis stays
+visible beside the metadata and gives access to the same actions. Navigation
+and rename controls use the drawer's themed surfaces and text. An open menu
+keeps the row highlighted. Saving or cancelling a rename returns focus to the
+row's actions. When an action removes the focused row, focus returns to the
+drawer controls. Agent deletion is explicitly named and confirmed.
 
 ### Transcript and messages
 
@@ -152,16 +158,23 @@ use the available reading width without a bubble.
 
 Message actions follow the message they affect. User messages expose their
 action row. A completed turn exposes actions only for its last Assistant
-message. Timestamps remain visually hidden until pointer hover or keyboard
-focus enters the message region. Copy feedback replaces the copy label and icon
+message. Reliable timestamps remain visible under the user and final answer.
+Completed turns with intermediate steps have an expandable summary, with elapsed
+time when both endpoints are known. For live turns, only `end_turn` marks the
+last Assistant answer complete. Limit, refusal, cancellation and failure leave
+partial output expanded without a completion time. During replay, an explicit
+stop reason takes precedence. Without one, a later user turn following a final answer can
+indicate completion, even if the original stop reason was a limit or refusal.
+An unconfirmed final replayed turn stays expanded. A manually opened turn
+keeps its disclosure state while the transcript is mounted and the same session
+instance and turn ID are retained. Replay without stable turn IDs starts with
+the default disclosure state.
+Copy feedback replaces the copy label and icon
 without moving the row.
 
-`ChatMessage.timestamp` is a reliable local event time, not an inferred Agent
-history time. It is present for locally submitted user messages and for the
-last live Assistant answer when its turn completes; replayed history and
-cancelled answers omit it unless the Agent protocol later supplies an owning
-time contract. The visible clock uses the runtime locale for calendar text:
-time only on the current local day, month/day plus time within the current
+`ChatMessage.timestamp` records the local event time for a submitted user
+message or the last live Assistant answer on `end_turn`. The clock uses the
+runtime locale. It shows time only on the current local day, month/day plus time within the current
 year, and year/month/day plus time otherwise. Mounted clocks re-evaluate at the
 next local midnight.
 
@@ -218,11 +231,26 @@ those exists, it docks at the bottom without becoming a viewport-level fixed
 element.
 
 The input grows to a bounded height and then scrolls. ContextProvider chips sit
-above the draft in a wrapping, bounded region. The single `+` menu leads the
-action row and contains image, command, host, and optional context-add actions;
-chips retain their individual remove controls. Configuration shares that row,
-and send or stop occupies the trailing circular action. Menu groups and focus
-behavior follow [Composer actions](composition.md#composer-actions).
+above the draft in a wrapping, bounded region. Host shortcuts sit above the editor.
+The add menu groups images, commands and optional context actions. Mode follows
+it in both visual and keyboard order. Chips retain their remove controls.
+The model control beside Send shows the current model, a muted effort value when
+available, and a chevron. Its compact first pane has separate Model and Effort
+rows with their current values and trailing chevrons. Each opens its own choices.
+With no current model it opens the model list directly when Model is the
+only available choice of setting. An available Effort remains reachable even
+when the Agent's model catalog is empty. Catalogs above four
+models offer type-to-filter search. The trigger, summary and model rows show
+the model name without a repeated provider prefix. Provider names appear as
+headings in the model list. Agent-supplied group names take precedence over
+the provider segment of a qualified model ID. Selection uses the full Agent value.
+Arrow keys navigate, Enter or Tab accepts, and Escape or Shift+Tab goes back a
+level. Choosing a value closes the menu and returns focus to the trigger.
+On touch layouts the search field waits for an explicit tap before taking focus.
+Menu rows use the same soft focus shadow and slim scrollbar as model choices.
+Optional descriptions appear beside their labels in muted text and truncate to
+one line. The label names the action, and the full text is available on hover
+and as its accessible description.
 Configuration selects use plain text and a disclosure arrow without an
 enclosing border. Keyboard focus uses a neutral surface tint without changing
 the text color, adding decoration, or restoring a control frame. Their raised
@@ -267,8 +295,9 @@ panel, or sidebar without changing package code.
 ## Accessibility and content safety
 
 Keyboard focus normally uses a `2px` accent outline with separation from the
-control. The borderless composer configuration trigger is the deliberate
-exception and uses its documented neutral surface tint. Buttons, form fields,
+control. Composer configuration controls use their neutral focus treatments.
+Model search and session rename emphasize their existing border on focus.
+In forced colors, these fields keep an explicit outline. Buttons, form fields,
 disclosures, links, transcript scrolling, and literal context scrolling keep
 visible focus. A pointer-only reveal must also appear through `:focus-within`
 or an equivalent keyboard state.

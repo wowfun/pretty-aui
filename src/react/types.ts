@@ -5,6 +5,7 @@ import type {
   ChatToolCall,
 } from "../core/types.js";
 import type {
+  SessionOrganization,
   ChatColorScheme,
   ChatLabels,
   ChatSurface,
@@ -24,6 +25,7 @@ export type ToolActivityRenderer = (
 interface ChatPresentationProps {
   readonly className?: string | undefined;
   readonly style?: CSSProperties | undefined;
+  readonly sessionOrganization?: SessionOrganization | undefined;
   /** Layout semantics owned by the host, independent of container width. */
   readonly surface?: ChatSurface | undefined;
   /** Defaults to `"system"`. */

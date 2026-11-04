@@ -34,6 +34,32 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
 
+  install-package:
+    needs: validate
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: ["22.22.2", "26.3.1"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: pretty-aui-package
+          path: .local/candidate
+      - name: Install and use the candidate with each package manager
+        shell: bash
+        run: |
+          bash scripts/test-installed-package.sh npm .local/candidate
+          bash scripts/test-installed-package.sh pnpm .local/candidate
+
   react-18:
     runs-on: ubuntu-latest
     steps:
@@ -68,6 +94,7 @@ jobs:
       - run: pnpm test:coverage
 
   browser:
+    needs: validate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -84,6 +111,11 @@ jobs:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
       - run: pnpm exec playwright install --with-deps chromium
+      - uses: actions/download-artifact@v4
+        with:
+          name: pretty-aui-package
+          path: .local/candidate
+      - run: bash scripts/test-installed-package.sh npm .local/candidate
       - run: pnpm test:e2e
 
   browser-best-effort:

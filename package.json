@@ -8,6 +8,7 @@
     "**/*.css"
   ],
   "files": [
+    "bin/pretty-aui.mjs",
     "dist",
     "docs",
     "src",
@@ -57,7 +58,8 @@
     "test:e2e": "node scripts/test-e2e.mjs --project=chromium",
     "test:e2e:compat": "node scripts/test-e2e.mjs --project=firefox --project=webkit",
     "test:opencode": "pnpm build && node scripts/live-opencode.mjs",
-    "prepack": "pnpm build"
+    "prepack": "pnpm build",
+    "example:jekyll": "pnpm build && node bin/pretty-aui.mjs vendor examples/jekyll/assets/vendor"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "1.4.0",
@@ -104,5 +106,8 @@
   "engines": {
     "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
   },
-  "packageManager": "pnpm@10.34.0"
+  "packageManager": "pnpm@10.34.0",
+  "bin": {
+    "pretty-aui": "bin/pretty-aui.mjs"
+  }
 }

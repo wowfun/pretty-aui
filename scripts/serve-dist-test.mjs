@@ -6,7 +6,10 @@ import { fileURLToPath } from "node:url";
 
 const host = "127.0.0.1";
 const port = Number(process.env.PRETTY_AUI_DIST_TEST_PORT ?? 4174);
-const root = resolve(fileURLToPath(new URL("../dist/", import.meta.url)));
+const root = resolve(
+  process.env.PRETTY_AUI_DIST_ROOT ??
+    fileURLToPath(new URL("../dist/", import.meta.url)),
+);
 const fixture = fileURLToPath(
   new URL("../tests/fixtures/dist-standalone.html", import.meta.url),
 );

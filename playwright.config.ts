@@ -13,7 +13,9 @@ export default defineConfig({
       wait: { stdout: /Local:\s+http:\/\/127\.0\.0\.1:4173\// },
     },
     {
-      command: "pnpm build && node scripts/serve-dist-test.mjs",
+      command: process.env.PRETTY_AUI_DIST_ROOT
+        ? "node scripts/serve-dist-test.mjs"
+        : "pnpm build && node scripts/serve-dist-test.mjs",
       wait: {
         stdout: /pretty-aui dist fixture: http:\/\/127\.0\.0\.1:4174\//,
       },

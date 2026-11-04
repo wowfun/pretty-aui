@@ -46,14 +46,20 @@ standalone entry does not resolve either peer.
 
 ## Static sites
 
-Copy the complete standalone directory because the entry may import relative
-chunks. The directory's `LICENSE` and `THIRD_PARTY_LICENSES.txt` files cover
-pretty-aui and the dependencies embedded in the browser bundle; retain both in
-every redistributed copy:
+Install the package as a development dependency and export its standalone
+bundle to your static assets directory. Keep the bundled licenses with it.
 
 ```sh
-cp -R node_modules/pretty-aui/dist/standalone assets/pretty-aui
+npm install -D pretty-aui
+npm exec -- pretty-aui vendor assets/pretty-aui
+
+# pnpm
+pnpm add -D pretty-aui
+pnpm exec pretty-aui vendor assets/pretty-aui
 ```
+
+Append `--check` to verify a checked-in copy. See the
+[vendor command contract](docs/distribution.md#vendoring-standalone).
 
 ```html
 <div id="assistant"></div>

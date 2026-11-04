@@ -25,6 +25,14 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pretty-aui-package
+          path: |
+            .local/package/*.tgz
+            .local/package/receipt.json
+          include-hidden-files: true
+          if-no-files-found: error
 
   react-18:
     runs-on: ubuntu-latest

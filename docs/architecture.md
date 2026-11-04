@@ -249,13 +249,12 @@ executable script shebangs.
 
 ## Source and generated output
 
-TypeScript under `src/` is authoritative. `dist/` is generated from it and is
-never edited directly. The readable modular output and browser-ready
-standalone output are tracked and shipped with source maps for consumer
-diagnostics; `check:build` guards them against source drift through the invoking
-package-manager's Node entry point on every platform. Distribution validation
-checks the emitted relative module graph and maps; internal chunk names are
-build output, not public API. Exported types own
+TypeScript under `src/` is authoritative. The build generates an ignored
+`dist/` with modular ESM, declarations, source maps and a self-contained
+standalone browser distribution. Package validation builds from scratch and
+checks the contents of the npm tarball. CI publishes that checked artifact for
+consumer testing and manual release. Internal chunk names are build output.
+Exported types own
 field-level contracts, and tests own behavioral evidence. Example applications
 are executable fixtures, not a second source of package behavior. Screenshot
 baselines are reviewed contract artifacts and are changed intentionally.

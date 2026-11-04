@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { access, readFile, readdir } from "node:fs/promises";
 import { bundledLicenseText } from "./bundled-packages.mjs";
 
-const dist = new URL("../dist/", import.meta.url);
+import { pathToFileURL } from "node:url";
+
+const dist = new URL("dist/", pathToFileURL(process.argv[2] + "/"));
 const expectedModules = [
   "index.js",
   "index.js.map",
@@ -68,13 +70,11 @@ const [
   readFile(new URL("index.js", dist), "utf8"),
   readFile(new URL("core/chat-controller.js", dist), "utf8"),
   readFile(new URL("react/Chat.js", dist), "utf8"),
-  readFile(new URL("../src/styles.css", import.meta.url), "utf8"),
+  readFile(new URL("../src/styles.css", dist), "utf8"),
   readFile(new URL("styles.css", dist), "utf8"),
   readFile(new URL("standalone.d.ts", dist), "utf8"),
   readFile(new URL("styles.css.d.ts", dist), "utf8"),
-  readFile(new URL("../package.json", import.meta.url), "utf8").then(
-    JSON.parse,
-  ),
+  readFile(new URL("../package.json", dist), "utf8").then(JSON.parse),
   import(new URL("index.js", dist).href),
   import(new URL("core/index.js", dist).href),
   import(new URL("react/index.js", dist).href),

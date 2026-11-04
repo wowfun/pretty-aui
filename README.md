@@ -5,11 +5,19 @@ It ships a framework-neutral controller, one React presentation, and a
 standalone Shadow DOM mount of that same presentation. The package is
 pre-release and may make breaking changes before 1.0.
 
+![An ACP chat showing an agent task and its response in pretty-aui](https://raw.githubusercontent.com/wowfun/pretty-aui/v0.1.0/tests/e2e/visual.spec.ts-snapshots/agent-inline-light-chromium-linux.png)
+
 ## Install
 
+For a React application:
+
 ```sh
+npm install pretty-aui react react-dom
+# or
 pnpm add pretty-aui react react-dom
 ```
+
+For a static site or Python web app, [export the standalone browser files](#static-sites).
 
 The published package supports Node.js `^22.22.2`, `^24.15.0`, or `>=26.0.0`,
 matching the server-safe sanitizer used by the React entry. The copied

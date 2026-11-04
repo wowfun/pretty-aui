@@ -1,7 +1,25 @@
 {
   "name": "pretty-aui",
   "version": "0.1.0",
-  "description": "A minimal, out-of-the-box ACP chat UI for React and static sites.",
+  "description": "Composable Agent Client Protocol (ACP) chat UI for React and static sites, with a standalone Shadow DOM bundle.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wowfun/pretty-aui.git"
+  },
+  "homepage": "https://github.com/wowfun/pretty-aui#readme",
+  "bugs": {
+    "url": "https://github.com/wowfun/pretty-aui/issues"
+  },
+  "keywords": [
+    "agent-client-protocol",
+    "acp",
+    "chat-ui",
+    "react",
+    "shadow-dom",
+    "static-site",
+    "typescript",
+    "opencode"
+  ],
   "type": "module",
   "license": "MIT",
   "sideEffects": [

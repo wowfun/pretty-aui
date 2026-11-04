@@ -25,3 +25,21 @@ again after an interruption or after releasing a locked file.
 `--check` reports missing, changed and extra paths without writing. An exact
 match or successful export exits with code 0. Drift and filesystem errors
 exit with code 1. Invalid arguments exit with code 2.
+
+## Publishing
+
+Use the CI artifact named `pretty-aui-package` from the release commit on
+`main`. The receipt records the package filename, Git commit and SHA-512 SRI.
+Download the artifact after the install matrix and Chromium tests pass. Verify
+its hash locally, then install that file in the downstream checkout and run
+the vendor and application checks. Keep this file for publication.
+
+Run `npm publish --dry-run <tarball>` and check the bin and repository
+metadata. Tag the tested commit with `v<version>` and check the README image
+at that tag. Publish the verified file using
+`npm publish <tarball> --access public --tag latest --registry=https://registry.npmjs.org`.
+Compare the registry's `dist.integrity` to the receipt, check the dist-tag,
+and install from the public registry in fresh npm and pnpm consumer caches.
+Attach the receipt and installation details to the GitHub Release. If a
+published package needs correction, validate and publish a new patch version
+and deprecate the affected version.

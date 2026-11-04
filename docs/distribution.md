@@ -30,7 +30,9 @@ exit with code 1. Invalid arguments exit with code 2.
 
 Use the CI artifact named `pretty-aui-package` from the release commit on
 `main`. The receipt records the package filename, Git commit and SHA-512 SRI.
-Download the artifact after the install matrix and Chromium tests pass. Verify
+CI installs that tarball with npm and pnpm on Ubuntu and Windows, using the
+Node.js version in `.node-version`. Download the artifact after those installs
+and the Chromium tests pass. Verify
 its hash locally, then install that file in the downstream checkout and run
 the vendor and application checks. Keep this file for publication.
 

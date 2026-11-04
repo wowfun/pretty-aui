@@ -4,6 +4,7 @@ import { dirname, extname, resolve } from "node:path";
 const root = process.cwd();
 const documents = [
   resolve(root, "README.md"),
+  resolve(root, "README.zh-CN.md"),
   ...(await markdownFiles(resolve(root, "docs"))),
 ];
 const failures = [];

@@ -45,6 +45,7 @@ export interface FakeAgentHarness {
 export interface FakeAgentHarnessOptions {
   readonly afterThoughtDelayMs?: number | undefined;
   readonly afterSubagentDelayMs?: number | undefined;
+  readonly onV1ClientVersion?: (version: string | undefined) => void;
   readonly beforeInitialize?: (() => Promise<void>) | undefined;
   readonly initializeProtocolVersion?: AcpProtocolVersion | undefined;
   readonly omitSessionCapability?: boolean | undefined;
@@ -125,7 +126,8 @@ export function createV1Harness(
   let standaloneElicitation: (() => Promise<unknown>) | undefined;
   const app = v1
     .agent({ name: "pretty-aui-test-v1" })
-    .onRequest(v1.methods.agent.initialize, async () => {
+    .onRequest(v1.methods.agent.initialize, async ({ params }) => {
+      options.onV1ClientVersion?.(params.clientInfo?.version);
       await options.beforeInitialize?.();
       return {
         protocolVersion: options.initializeProtocolVersion ?? 1,

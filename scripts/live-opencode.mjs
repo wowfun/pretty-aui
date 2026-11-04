@@ -17,7 +17,7 @@ try {
   controller = createChat({
     protocol: 1,
     session: { cwd },
-    clientInfo: { name: "pretty-aui-live-check", version: "0.1.0" },
+    clientInfo: { name: "pretty-aui-live-check" },
     onEvent(event) {
       events.push(event);
     },

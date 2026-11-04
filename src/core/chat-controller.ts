@@ -1,3 +1,4 @@
+import manifest from "../../package.json" with { type: "json" };
 import { PrettyAuiError, toChatError } from "./errors.js";
 import {
   ComposerStore,
@@ -1013,7 +1014,7 @@ class DefaultChatController implements ChatController, ProtocolSink {
         sink: this,
         clientInfo: {
           name: this.#options.clientInfo?.name ?? "pretty-aui",
-          version: this.#options.clientInfo?.version ?? "0.1.0",
+          version: this.#options.clientInfo?.version ?? manifest.version,
           ...(this.#options.clientInfo?.title
             ? { title: this.#options.clientInfo.title }
             : {}),

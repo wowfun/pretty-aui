@@ -52,6 +52,7 @@ export interface StreamableHttpConnectorOptions {
 
 export interface ClientInfo {
   readonly name?: string;
+  /** Defaults to the installed pretty-aui package version. */
   readonly version?: string;
   readonly title?: string;
 }

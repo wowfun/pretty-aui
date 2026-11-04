@@ -1,20 +1,22 @@
 # pretty-aui
 
+English | [简体中文](README.zh-CN.md)
+
 A minimal, composable Agent Client Protocol chat UI for React and static sites.
 It ships a framework-neutral controller, one React presentation, and a
 standalone Shadow DOM mount of that same presentation. The package is
 pre-release and may make breaking changes before 1.0.
 
-![An ACP chat showing an agent task and its response in pretty-aui](https://raw.githubusercontent.com/wowfun/pretty-aui/v0.1.0/tests/e2e/visual.spec.ts-snapshots/agent-inline-light-chromium-linux.png)
+![An ACP chat showing an agent task and its response in pretty-aui](https://raw.githubusercontent.com/wowfun/pretty-aui/v0.1.0-rc.1/tests/e2e/visual.spec.ts-snapshots/agent-inline-light-chromium-linux.png)
 
 ## Install
 
-For a React application:
+Install the current release candidate in a React application:
 
 ```sh
-npm install pretty-aui react react-dom
+npm install pretty-aui@rc react react-dom
 # or
-pnpm add pretty-aui react react-dom
+pnpm add pretty-aui@rc react react-dom
 ```
 
 For a static site or Python web app, [export the standalone browser files](#static-sites).
@@ -58,11 +60,11 @@ Install the package as a development dependency and export its standalone
 bundle to your static assets directory. Keep the bundled licenses with it.
 
 ```sh
-npm install -D pretty-aui
+npm install -D pretty-aui@rc
 npm exec -- pretty-aui vendor assets/pretty-aui
 
 # pnpm
-pnpm add -D pretty-aui
+pnpm add -D pretty-aui@rc
 pnpm exec pretty-aui vendor assets/pretty-aui
 ```
 

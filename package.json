@@ -1,6 +1,6 @@
 {
   "name": "pretty-aui",
-  "version": "0.1.0",
+  "version": "0.1.0-rc.1",
   "description": "Composable Agent Client Protocol (ACP) chat UI for React and static sites, with a standalone Shadow DOM bundle.",
   "repository": {
     "type": "git",
@@ -31,6 +31,7 @@
     "docs",
     "src",
     "README.md",
+    "README.zh-CN.md",
     "LICENSE"
   ],
   "main": "./dist/index.js",
@@ -127,5 +128,9 @@
   "packageManager": "pnpm@10.34.0",
   "bin": {
     "pretty-aui": "bin/pretty-aui.mjs"
+  },
+  "publishConfig": {
+    "access": "public",
+    "tag": "rc"
   }
 }

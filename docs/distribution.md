@@ -1,6 +1,6 @@
 # Distribution
 
-Install the published package with npm or pnpm. React hosts import
+Install the release candidate with `npm install pretty-aui@rc` or `pnpm add pretty-aui@rc`. React hosts import
 `pretty-aui/react` and `pretty-aui/styles.css` and provide React and React DOM.
 The framework-neutral root and core entries and the browser standalone bundle
 work without those peers.
@@ -37,7 +37,9 @@ the vendor and application checks. Keep this file for publication.
 Run `npm publish --dry-run <tarball>` and check the bin and repository
 metadata. Tag the tested commit with `v<version>` and check the README image
 at that tag. Publish the verified file using
-`npm publish <tarball> --access public --tag latest --registry=https://registry.npmjs.org`.
+`npm publish <tarball> --access public --tag rc --registry=https://registry.npmjs.org`.
+For release candidates, mark the GitHub Release as a prerelease. Reserve the
+`latest` dist-tag for stable releases.
 Compare the registry's `dist.integrity` to the receipt, check the dist-tag,
 and install from the public registry in fresh npm and pnpm consumer caches.
 Attach the receipt and installation details to the GitHub Release. If a

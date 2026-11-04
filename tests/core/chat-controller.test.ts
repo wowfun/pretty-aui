@@ -1,3 +1,4 @@
+import manifest from "../../package.json" with { type: "json" };
 import { createChat } from "../../src/core/index.js";
 import type {
   ChatEvent,
@@ -18,6 +19,26 @@ const CURRENT_ENVELOPE_TOKEN = "22222222222222222222222222222222";
 const INCOMPLETE_ENVELOPE_TOKEN = "33333333333333333333333333333333";
 
 describe("ChatController protocol interface", () => {
+  it.each([undefined, "host-version"])(
+    "advertises the installed version unless the host supplies %s",
+    async (version) => {
+      const capture = vi.fn();
+      const harness = createV1Harness({ onV1ClientVersion: capture });
+      const controller = createChat({
+        connector: harness.connector,
+        session: { cwd: "/workspace" },
+        ...(version ? { clientInfo: { name: "host", version } } : {}),
+      });
+      try {
+        await controller.ready;
+        expect(capture).toHaveBeenCalledWith(version ?? manifest.version);
+      } finally {
+        await controller.destroy();
+        await harness.close();
+      }
+    },
+  );
+
   it("publishes host action revisions without changing the selected session or draft", async () => {
     const harness = createV1Harness();
     let actions = [{ id: "initial", label: "Initial action" }];

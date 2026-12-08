@@ -1,0 +1,6 @@
+# `packages/cli` Subtree Rules
+
+- Keep `packages/cli` (`pretty-aui`) at **zero runtime third-party dependencies**. All TypeScript AST-to-JSDoc transformations and `esbuild` vendor bundling execute at `pnpm build` time; runtime CLI commands (`init`, `add`, `diff`, `vendor`) use Node built-ins exclusively.
+- `packages/cli/registry/src/` is the single canonical source for UI DOM construction, `@layer aui.tokens, aui.base, aui.components` CSS, and default `Labels`. Write copy-owned recipes in clear, idiomatic, self-explanatory TypeScript without cryptic abbreviations. Never duplicate recipe logic across `.ts` and `.js`; verify AST-generated `.js` recipes with `tsc --allowJs --checkJs --strict --noEmit` and cross-mode browser parity tests.
+- Never emit `setAttribute("style", ...)` or inline `style="..."` HTML attributes in any recipe; use CSSOM `element.style.setProperty(...)` and `@layer` classes exclusively.
+- Keep file updates lock-free and hash-free: validate target directories once, skip byte-identical writes, replace changed files via atomic sibling `.tmp` -> `rename`, never write lockfiles or hidden ownership dotfiles into host directories, and never overwrite modified host files or foreign vendor directories without `--overwrite`.

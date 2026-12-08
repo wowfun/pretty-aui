@@ -3,13 +3,18 @@ import { dirname, extname, resolve } from "node:path";
 
 const root = process.cwd();
 const documents = [
+  resolve(root, "AGENTS.md"),
   resolve(root, "README.md"),
   resolve(root, "README.zh-CN.md"),
+  resolve(root, "THIRD_PARTY_NOTICES.md"),
+  resolve(root, "scripts/AGENTS.md"),
   ...(await markdownFiles(resolve(root, "docs"))),
+  ...(await packageMarkdownFiles(resolve(root, "packages"))),
 ];
 const failures = [];
 
 for (const document of documents) {
+  if (!(await exists(document))) continue;
   const source = await readFile(document, "utf8");
   const searchable = source.replace(/```[\s\S]*?```/g, "");
   const inlineLinks = [
@@ -46,12 +51,27 @@ if (failures.length) {
 }
 
 async function markdownFiles(directory) {
+  if (!(await exists(directory))) return [];
   const entries = await readdir(directory, { withFileTypes: true });
   const files = [];
   for (const entry of entries) {
     const path = resolve(directory, entry.name);
     if (entry.isDirectory()) files.push(...(await markdownFiles(path)));
     else if (entry.isFile() && entry.name.endsWith(".md")) files.push(path);
+  }
+  return files.sort();
+}
+
+async function packageMarkdownFiles(packagesDir) {
+  if (!(await exists(packagesDir))) return [];
+  const entries = await readdir(packagesDir, { withFileTypes: true });
+  const files = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    for (const filename of ["README.md", "AGENTS.md"]) {
+      const candidate = resolve(packagesDir, entry.name, filename);
+      if (await exists(candidate)) files.push(candidate);
+    }
   }
   return files.sort();
 }

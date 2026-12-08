@@ -1,0 +1,67 @@
+{
+  "name": "@pretty-aui/session",
+  "version": "0.2.0-rc.1",
+  "description": "Zero-DOM conversation store, sliding retention buffers, Harness cursor reconciliation, protocol-neutral tool models, O(N) streaming Markdown tokenizer, and composer/interaction models.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wowfun/pretty-aui.git",
+    "directory": "packages/session"
+  },
+  "homepage": "https://github.com/wowfun/pretty-aui#readme",
+  "bugs": {
+    "url": "https://github.com/wowfun/pretty-aui/issues"
+  },
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./store": {
+      "types": "./dist/store.d.ts",
+      "import": "./dist/store.js"
+    },
+    "./buffer": {
+      "types": "./dist/buffer.d.ts",
+      "import": "./dist/buffer.js"
+    },
+    "./polling": {
+      "types": "./dist/polling.d.ts",
+      "import": "./dist/polling.js"
+    },
+    "./tools": {
+      "types": "./dist/tools.d.ts",
+      "import": "./dist/tools.js"
+    },
+    "./markdown": {
+      "types": "./dist/markdown.d.ts",
+      "import": "./dist/markdown.js"
+    },
+    "./composer": {
+      "types": "./dist/composer.d.ts",
+      "import": "./dist/composer.js"
+    },
+    "./interaction": {
+      "types": "./dist/interaction.d.ts",
+      "import": "./dist/interaction.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "dependencies": {
+    "@pretty-aui/core": "workspace:*"
+  },
+  "publishConfig": {
+    "access": "public",
+    "tag": "rc"
+  }
+}

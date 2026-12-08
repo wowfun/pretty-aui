@@ -1,59 +1,128 @@
 #!/usr/bin/env bash
-# Runs in an independent consumer; the same script exercises npm and pnpm shims.
+# Runs in an independent consumer outside the workspace; exercises npm and pnpm shims across all 5 co-versioned tarballs.
 set -euo pipefail
 manager="${1:?expected npm or pnpm}"
 candidate_dir="$(cd "${2:?expected artifact directory}" && pwd)"
-spec="$(node --input-type=module - "$candidate_dir" <<'NODE'
+
+consumer="$(mktemp -d)"
+cleanup_consumer() {
+  rm -rf "$consumer"
+}
+trap cleanup_consumer EXIT
+cd "$consumer"
+
+mapfile_specs="$(node --input-type=module - "$candidate_dir" "$manager" <<'NODE'
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+
 const directory = process.argv[2];
-const receipt = JSON.parse(readFileSync(join(directory, 'receipt.json')));
-const file = join(directory, receipt.filename);
-assert.equal('sha512-' + createHash('sha512').update(readFileSync(file)).digest('base64'), receipt.integrity);
-if (process.env.GITHUB_SHA) assert.equal(receipt.commit, process.env.GITHUB_SHA);
-console.log(file);
+const mgr = process.argv[3];
+const tarballs = readdirSync(directory)
+  .filter((name) => name.endsWith('.tgz'))
+  .sort();
+assert.equal(tarballs.length, 5, `Expected 5 packed tarballs in ${directory}`);
+
+const packages = tarballs.map((filename) => {
+  const file = join(directory, filename);
+  const manifest = JSON.parse(
+    execFileSync('tar', ['-xOzf', file, 'package/package.json'], {
+      encoding: 'utf8',
+    }),
+  );
+  return { name: manifest.name, file };
+});
+
+if (mgr === 'pnpm') {
+  const yamlLines = ['overrides:'];
+  for (const pkg of packages) {
+    yamlLines.push(`  ${JSON.stringify(pkg.name)}: ${JSON.stringify('file:' + pkg.file)}`);
+  }
+  writeFileSync('pnpm-workspace.yaml', `${yamlLines.join('\n')}\n`);
+}
+writeFileSync(
+  'package.json',
+  JSON.stringify(
+    {
+      name: 'pretty-aui-consumer',
+      private: true,
+      type: 'module',
+    },
+    null,
+    2,
+  ),
+);
+
+for (const pkg of packages) {
+  console.log(pkg.file);
+}
 NODE
 )"
-consumer="$(mktemp -d)"
-cd "$consumer"
-echo '{"name":"pretty-aui-consumer","private":true,"type":"module"}' > package.json
+
+specs=()
+while IFS= read -r line; do
+  [[ -n "$line" ]] && specs+=("$line")
+done <<< "$mapfile_specs"
+
 case "$manager" in
-  npm) npm install --no-audit --no-fund "$spec" ;;
-  pnpm) pnpm add "$spec" ;;
+  npm) npm install --no-audit --no-fund "${specs[@]}" ;;
+  pnpm) pnpm add "${specs[@]}" ;;
   *) exit 2 ;;
 esac
+
 node --input-type=module <<'NODE'
 import assert from 'node:assert/strict';
-import { createChat } from 'pretty-aui';
-import * as core from 'pretty-aui/core';
-import { mountChat } from 'pretty-aui/standalone';
-assert.equal(core.createChat, createChat);
-assert.equal(typeof mountChat, 'function');
-assert.throws(() => import.meta.resolve('react'), {code:'ERR_MODULE_NOT_FOUND'});
+import * as core from '@pretty-aui/core';
+import * as wikilink from '@pretty-aui/wikilink';
+import * as session from '@pretty-aui/session';
+import * as acp from '@pretty-aui/acp';
+import * as acpHttp from '@pretty-aui/acp/http';
+
+assert.equal(typeof core.computePlacement, 'function');
+assert.equal(typeof wikilink.scanWikilinks, 'function');
+assert.equal(typeof session.createConversationStore, 'function');
+assert.equal(typeof acp.createAcpController, 'function');
+assert.equal(typeof acpHttp.createStreamableHttpConnector, 'function');
+assert.equal(globalThis.__zod_globalConfig?.jitless, true);
+assert.throws(() => import.meta.resolve('react'), { code: 'ERR_MODULE_NOT_FOUND' });
 NODE
-# Package scripts invoke the installed bin through the native npm/pnpm shell,
-# including the .cmd shim on Windows.
+
+# Exercise installed CLI bin shims (including .cmd on Windows) for vendor, init, add, and diff --check
 node --input-type=module <<'NODE'
 import fs from 'node:fs';
-const pkg = JSON.parse(fs.readFileSync('package.json'));
-pkg.scripts = { vendor: 'pretty-aui vendor public/standalone', check: 'pretty-aui vendor public/standalone --check' };
-fs.writeFileSync('package.json', JSON.stringify(pkg));
+const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+pkg.scripts = {
+  vendor: 'pretty-aui vendor public/vendor',
+  vendorCheck: 'pretty-aui vendor public/vendor --check',
+  initUi: 'pretty-aui init --lang js --import-mode vendor --vendor-dir public/vendor --ui-dir public/ui --css-dir public/styles',
+  addUi: 'pretty-aui add dialog hover-preview session-panel',
+  diffCheck: 'pretty-aui diff --check'
+};
+fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2));
 NODE
+
 "$manager" run vendor
-"$manager" run check
-case "$manager" in
-  npm) npm install --no-audit --no-fund react@19 react-dom@19 ;;
-  pnpm) pnpm add react@19 react-dom@19 ;;
-esac
+"$manager" run vendorCheck
+"$manager" run initUi
+"$manager" run addUi
+"$manager" run diffCheck
+
 node --input-type=module <<'NODE'
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { Chat } from 'pretty-aui/react';
-assert.equal(typeof Chat, 'function');
-assert.match(readFileSync(new URL(import.meta.resolve('pretty-aui/styles.css')), 'utf8'), /\.pretty-aui/);
+import fs from 'node:fs';
+assert(fs.existsSync('public/vendor/pretty-aui.js'));
+assert(fs.existsSync('public/vendor/LICENSE'));
+assert(fs.existsSync('public/vendor/THIRD_PARTY_LICENSES.txt'));
+assert(fs.existsSync('public/ui/dialog.js'));
+assert(fs.existsSync('public/ui/hover-preview.js'));
+assert(fs.existsSync('public/ui/session-panel.js'));
+assert(fs.existsSync('public/styles/tokens.css'));
 NODE
-if [[ -n "${GITHUB_ENV:-}" ]]; then
-  node -e "require('node:fs').appendFileSync(process.env.GITHUB_ENV, 'PRETTY_AUI_DIST_ROOT=' + require('node:path').resolve('public') + '\\n')"
+
+if [[ "${PRETTY_AUI_RETAIN_VENDOR_FIXTURE:-}" == "1" && -n "${GITHUB_ENV:-}" ]]; then
+  retained_vendor="$candidate_dir/retained-vendor"
+  rm -rf "$retained_vendor"
+  cp -R public/vendor "$retained_vendor"
+  node -e "require('node:fs').appendFileSync(process.env.GITHUB_ENV, 'PRETTY_AUI_DIST_ROOT=' + require('node:path').resolve(process.argv[1]) + '\\n')" "$retained_vendor"
 fi

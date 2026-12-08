@@ -28,9 +28,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: pretty-aui-package
-          path: |
-            .local/package/*.tgz
-            .local/package/receipt.json
+          path: .local/package/*.tgz
           include-hidden-files: true
           if-no-files-found: error
 
@@ -53,30 +51,11 @@ jobs:
         with:
           name: pretty-aui-package
           path: .local/candidate
-      - name: Install and use the candidate with each package manager
+      - name: Install and use the 5-package candidate with each package manager
         shell: bash
         run: |
           bash scripts/test-installed-package.sh npm .local/candidate
           bash scripts/test-installed-package.sh pnpm .local/candidate
-
-  react-18:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        with:
-          version: ${{ env.PNPM_VERSION }}
-      - uses: actions/setup-node@v4
-        with:
-          node-version-file: .node-version
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: |
-          react18_lock_dir="$(mktemp -d "$RUNNER_TEMP/pretty-aui-react18.XXXXXX")"
-          cp pnpm-lock.yaml "$react18_lock_dir/pnpm-lock.yaml"
-          pnpm --lockfile-dir="$react18_lock_dir" add --save-dev --save-exact react@18.3.1 react-dom@18.3.1 @types/react@18.3.31 @types/react-dom@18.3.7
-      - run: pnpm check:types
-      - run: pnpm test
 
   coverage:
     runs-on: ubuntu-latest
@@ -114,7 +93,7 @@ jobs:
         with:
           name: pretty-aui-package
           path: .local/candidate
-      - run: bash scripts/test-installed-package.sh npm .local/candidate
+      - run: PRETTY_AUI_RETAIN_VENDOR_FIXTURE=1 bash scripts/test-installed-package.sh npm .local/candidate
       - run: pnpm test:e2e
 
   browser-best-effort:

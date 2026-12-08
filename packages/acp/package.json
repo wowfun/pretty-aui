@@ -1,0 +1,51 @@
+{
+  "name": "@pretty-aui/acp",
+  "version": "0.2.0-rc.1",
+  "description": "Official Agent Client Protocol (ACP) WebSocket and HTTP drivers for @pretty-aui/session, safe under strict no-eval CSP.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wowfun/pretty-aui.git",
+    "directory": "packages/acp"
+  },
+  "homepage": "https://github.com/wowfun/pretty-aui#readme",
+  "bugs": {
+    "url": "https://github.com/wowfun/pretty-aui/issues"
+  },
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": [
+    "./dist/zod-csp-init.js"
+  ],
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./transport": {
+      "types": "./dist/transport.d.ts",
+      "import": "./dist/transport.js"
+    },
+    "./http": {
+      "types": "./dist/http.d.ts",
+      "import": "./dist/http.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "1.4.0",
+    "@pretty-aui/session": "workspace:*",
+    "zod": "^4.4.3"
+  },
+  "publishConfig": {
+    "access": "public",
+    "tag": "rc"
+  }
+}

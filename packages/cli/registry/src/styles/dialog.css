@@ -1,0 +1,49 @@
+@layer aui.components {
+  dialog.aui-dialog {
+    padding: 0;
+    border: 1px solid var(--aui-border);
+    border-radius: var(--aui-radius-lg);
+    background: var(--aui-bg-elevated);
+    color: var(--aui-fg);
+    box-shadow: var(--aui-shadow-lg);
+    max-width: min(680px, calc(100vw - 24px));
+    max-height: min(85vh, calc(100dvh - 24px));
+    margin: auto;
+  }
+
+  dialog.aui-dialog[open] {
+    display: flex;
+    flex-direction: column;
+  }
+
+  dialog.aui-dialog:modal {
+    overscroll-behavior: contain;
+  }
+
+  dialog.aui-dialog::backdrop {
+    background: var(--aui-backdrop);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+
+  .aui-dialog__header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--aui-space-3);
+    padding: var(--aui-space-3) var(--aui-space-4);
+    border-block-end: 1px solid var(--aui-border);
+  }
+
+  .aui-dialog__title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+  }
+
+  .aui-dialog__body {
+    padding: var(--aui-space-4);
+    overflow: auto;
+    flex: 1 1 auto;
+  }
+}

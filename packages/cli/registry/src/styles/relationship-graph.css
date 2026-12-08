@@ -1,0 +1,58 @@
+@layer aui.components {
+  .aui-graph {
+    position: relative;
+    width: 100%;
+    min-height: 210px;
+    background: var(--aui-bg-subtle);
+    border: 1px solid var(--aui-border);
+    border-radius: var(--aui-radius-md);
+    overflow: hidden;
+  }
+
+  .aui-graph[data-graph-mode="expanded"],
+  .aui-graph[data-graph-mode="global"] {
+    min-height: 440px;
+  }
+
+  .aui-graph__canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: pan-y;
+  }
+
+  .aui-graph[data-graph-mode="expanded"] .aui-graph__canvas,
+  .aui-graph[data-graph-mode="global"] .aui-graph__canvas {
+    touch-action: none;
+  }
+
+  .aui-graph__overlay {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }
+
+  .aui-graph__node-link {
+    position: absolute;
+    width: 20px;
+    height: 20px;
+    margin-inline-start: -10px;
+    margin-block-start: -10px;
+    border-radius: 999px;
+    pointer-events: none;
+    color: transparent;
+    background: transparent;
+  }
+
+  .aui-graph__node-link:focus-visible {
+    outline: 2px solid var(--aui-focus-ring);
+    outline-offset: 2px;
+  }
+
+  .aui-graph__status {
+    margin: 0;
+    padding: var(--aui-space-2) var(--aui-space-3);
+    font-size: 12px;
+    color: var(--aui-fg-muted);
+  }
+}

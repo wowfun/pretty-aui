@@ -1,0 +1,59 @@
+{
+  "name": "@pretty-aui/wikilink",
+  "version": "0.2.0-rc.1",
+  "description": "Zero-DOM knowledge navigation engines: OFM syntax scanner, hover-preview state & allowlist sanitizer, typed-array force graph solver, and outline/relation controllers.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wowfun/pretty-aui.git",
+    "directory": "packages/wikilink"
+  },
+  "homepage": "https://github.com/wowfun/pretty-aui#readme",
+  "bugs": {
+    "url": "https://github.com/wowfun/pretty-aui/issues"
+  },
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./syntax": {
+      "types": "./dist/syntax.d.ts",
+      "import": "./dist/syntax.js"
+    },
+    "./preview": {
+      "types": "./dist/preview.d.ts",
+      "import": "./dist/preview.js"
+    },
+    "./graph": {
+      "types": "./dist/graph.d.ts",
+      "import": "./dist/graph.js"
+    },
+    "./outline": {
+      "types": "./dist/outline.d.ts",
+      "import": "./dist/outline.js"
+    },
+    "./backlinks": {
+      "types": "./dist/backlinks.d.ts",
+      "import": "./dist/backlinks.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "dependencies": {
+    "@pretty-aui/core": "workspace:*"
+  },
+  "publishConfig": {
+    "access": "public",
+    "tag": "rc"
+  }
+}

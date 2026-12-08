@@ -1,11 +1,36 @@
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
-import react from "@vitejs/plugin-react";
+
+const root = dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig({
-  plugins: [react()],
+  resolve: {
+    alias: [
+      {
+        find: /^@pretty-aui\/(core|wikilink|session|acp)$/,
+        replacement: resolve(root, "packages/$1/src/index.ts"),
+      },
+      {
+        find: /^@pretty-aui\/(core|wikilink|session|acp)\/(.+)$/,
+        replacement: resolve(root, "packages/$1/src/$2.ts"),
+      },
+      {
+        find: /^pretty-aui$/,
+        replacement: resolve(root, "packages/cli/src/index.ts"),
+      },
+    ],
+  },
   test: {
-    include: ["tests/**/*.test.{ts,tsx}"],
-    exclude: [".references/**"],
+    include: [
+      "tests/core/**/*.test.ts",
+      "tests/wikilink/**/*.test.ts",
+      "tests/session/**/*.test.ts",
+      "tests/acp/**/*.test.ts",
+      "tests/cli/**/*.test.ts",
+      "tests/scripts/**/*.test.ts",
+    ],
+    exclude: [".references/**", ".local/**", "node_modules/**"],
     globals: true,
     environment: "jsdom",
     setupFiles: ["tests/setup.ts"],
@@ -13,13 +38,13 @@ export default defineConfig({
     coverage: {
       provider: "v8",
       reporter: ["text", "html"],
-      include: ["src/**/*.{ts,tsx}"],
-      exclude: ["src/**/*.d.ts"],
+      include: ["packages/*/src/**/*.ts"],
+      exclude: ["packages/*/src/**/*.d.ts"],
       thresholds: {
-        statements: 60,
-        branches: 45,
-        functions: 60,
-        lines: 65,
+        statements: 70,
+        branches: 60,
+        functions: 70,
+        lines: 70,
       },
     },
   },

@@ -9,6 +9,9 @@ test-results/
 examples/jekyll/_site/
 examples/jekyll/.jekyll-cache/
 examples/jekyll/assets/vendor/
+examples/workbench/dist/
+packages/*/dist/
+*.tsbuildinfo
 .bundle/
 vendor/bundle/
 *.log

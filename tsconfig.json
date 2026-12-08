@@ -1,26 +1,26 @@
 {
+  "extends": "./tsconfig.base.json",
   "compilerOptions": {
-    "target": "ES2022",
-    "lib": ["ES2022", "DOM", "DOM.Iterable"],
-    "module": "ESNext",
-    "moduleResolution": "Bundler",
-    "jsx": "react-jsx",
-    "strict": true,
-    "noUncheckedIndexedAccess": true,
-    "exactOptionalPropertyTypes": true,
-    "isolatedModules": true,
-    "verbatimModuleSyntax": true,
-    "allowImportingTsExtensions": false,
-    "skipLibCheck": true,
-    "resolveJsonModule": true,
+    "noEmit": true,
+    "declaration": false,
+    "declarationMap": false,
+    "sourceMap": false,
     "types": ["node", "vitest/globals"]
   },
   "include": [
-    "src",
-    "tests",
-    "examples/react",
-    "vite.config.ts",
+    "packages/cli/registry/src/**/*.ts",
+    "tests/core/**/*.ts",
+    "tests/wikilink/**/*.ts",
+    "tests/session/**/*.ts",
+    "tests/acp/**/*.ts",
+    "tests/cli/**/*.ts",
+    "tests/scripts/**/*.ts",
+    "tests/helpers/**/*.ts",
+    "tests/e2e/**/*.ts",
+    "tests/setup.ts",
+    "examples/workbench/**/*.ts",
     "vitest.config.ts",
     "playwright.config.ts"
-  ]
+  ],
+  "exclude": [".references", ".local", "node_modules", "packages/*/dist"]
 }

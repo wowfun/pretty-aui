@@ -1,11 +1,11 @@
 .agents/
+.local/
 .references/
+coverage/
 dist/
-examples/jekyll/.jekyll-cache/
-examples/jekyll/_site/
-examples/jekyll/assets/vendor/
-examples/jekyll/Gemfile.lock
 node_modules/
+packages/*/dist/
+*.tsbuildinfo
 playwright-report/
 pnpm-lock.yaml
 test-results/

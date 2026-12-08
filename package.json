@@ -1,7 +1,8 @@
 {
-  "name": "pretty-aui",
-  "version": "0.1.0-rc.1",
-  "description": "Composable Agent Client Protocol (ACP) chat UI for React and static sites, with a standalone Shadow DOM bundle.",
+  "name": "pretty-aui-workspace",
+  "version": "0.2.0-rc.1",
+  "private": true,
+  "description": "Zero-framework native-DOM behavioral workspace and source-copy UI registry.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/wowfun/pretty-aui.git"
@@ -10,127 +11,48 @@
   "bugs": {
     "url": "https://github.com/wowfun/pretty-aui/issues"
   },
-  "keywords": [
-    "agent-client-protocol",
-    "acp",
-    "chat-ui",
-    "react",
-    "shadow-dom",
-    "static-site",
-    "typescript",
-    "opencode"
-  ],
   "type": "module",
   "license": "MIT",
-  "sideEffects": [
-    "**/*.css"
-  ],
-  "files": [
-    "bin/pretty-aui.mjs",
-    "dist",
-    "docs",
-    "src",
-    "README.md",
-    "README.zh-CN.md",
-    "LICENSE"
-  ],
-  "main": "./dist/index.js",
-  "module": "./dist/index.js",
-  "types": "./dist/index.d.ts",
-  "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
-    },
-    "./core": {
-      "types": "./dist/core/index.d.ts",
-      "import": "./dist/core/index.js"
-    },
-    "./react": {
-      "types": "./dist/react/index.d.ts",
-      "import": "./dist/react/index.js"
-    },
-    "./standalone": {
-      "types": "./dist/standalone.d.ts",
-      "import": "./dist/standalone/pretty-aui.js"
-    },
-    "./styles.css": {
-      "types": "./dist/styles.css.d.ts",
-      "default": "./dist/styles.css"
-    },
-    "./package.json": "./package.json"
-  },
   "scripts": {
-    "dev": "vite --config examples/react/vite.config.ts",
+    "dev": "node examples/workbench/server.mjs",
     "dev:opencode": "node scripts/dev-opencode.mjs",
-    "build": "node scripts/clean.mjs && tsc -p tsconfig.esm.json && tsc -p tsconfig.build.json && vite build && node scripts/copy-assets.mjs",
+    "build": "node scripts/clean.mjs && tsc --build packages/core packages/wikilink packages/session packages/acp packages/cli && node scripts/build-cli-artifacts.mjs",
     "format": "prettier --write .",
-    "check": "pnpm check:format && pnpm check:types && pnpm test && pnpm check:docs && pnpm check:package",
+    "check": "pnpm check:format && pnpm build && pnpm check:types && pnpm test && pnpm check:docs && node scripts/pack-packages.mjs && node scripts/check-package.mjs",
     "check:dist": "node scripts/check-package.mjs",
     "check:docs": "node scripts/check-docs.mjs",
     "check:format": "prettier --check .",
-    "check:package": "pnpm build && node -e \"require('node:fs').mkdirSync('.local/package', { recursive: true })\" && npm pack --ignore-scripts --pack-destination .local/package --silent && node scripts/check-package.mjs",
-    "check:types": "tsc -p tsconfig.json --noEmit",
+    "check:package": "pnpm build && node scripts/pack-packages.mjs && node scripts/check-package.mjs",
+    "check:types": "tsc --build packages/core packages/wikilink packages/session packages/acp packages/cli && tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
-    "test:coverage": "vitest run --coverage",
+    "test:coverage": "pnpm build && vitest run --coverage",
     "test:watch": "vitest",
     "test:e2e": "node scripts/test-e2e.mjs --project=chromium",
     "test:e2e:compat": "node scripts/test-e2e.mjs --project=firefox --project=webkit",
-    "test:opencode": "pnpm build && node scripts/live-opencode.mjs",
-    "prepack": "pnpm build",
-    "example:jekyll": "pnpm build && node bin/pretty-aui.mjs vendor examples/jekyll/assets/vendor"
-  },
-  "dependencies": {
-    "@agentclientprotocol/sdk": "1.4.0",
-    "dompurify": "^3.4.14",
-    "isomorphic-dompurify": "3.23.0",
-    "marked": "^18.0.10",
-    "zod": "^4.4.3"
-  },
-  "peerDependencies": {
-    "react": "^18.3.0 || ^19.0.0",
-    "react-dom": "^18.3.0 || ^19.0.0"
-  },
-  "peerDependenciesMeta": {
-    "react": {
-      "optional": true
-    },
-    "react-dom": {
-      "optional": true
-    }
+    "test:opencode": "pnpm build && node scripts/live-opencode.mjs"
   },
   "devDependencies": {
     "@arethetypeswrong/cli": "^0.18.2",
     "@playwright/test": "^1.62.1",
-    "@testing-library/dom": "^10.4.1",
+    "@pretty-aui/acp": "workspace:*",
+    "@pretty-aui/core": "workspace:*",
+    "@pretty-aui/session": "workspace:*",
+    "@pretty-aui/wikilink": "workspace:*",
     "@testing-library/jest-dom": "6.9.1",
-    "@testing-library/react": "^16.3.2",
     "@types/node": "^26.3.0",
-    "@types/react": "^18.3.0",
-    "@types/react-dom": "^18.3.0",
     "@types/ws": "^8.18.1",
-    "@vitejs/plugin-react": "^6.0.1",
     "@vitest/coverage-v8": "4.1.11",
-    "jsdom": "^27.4.0",
-    "preact": "^10.29.8",
+    "esbuild": "^0.28.2",
+    "jsdom": "27.4.0",
     "prettier": "^3.9.0",
+    "pretty-aui": "workspace:*",
     "publint": "^0.3.24",
-    "react": "^19.2.8",
-    "react-dom": "^19.2.8",
     "typescript": "7.0.2",
-    "vite": "^8.2.2",
-    "vitest": "^4.1.11",
+    "vitest": "4.1.11",
     "ws": "^8.19.0"
   },
   "engines": {
     "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
   },
-  "packageManager": "pnpm@10.34.0",
-  "bin": {
-    "pretty-aui": "bin/pretty-aui.mjs"
-  },
-  "publishConfig": {
-    "access": "public",
-    "tag": "rc"
-  }
+  "packageManager": "pnpm@10.34.0"
 }

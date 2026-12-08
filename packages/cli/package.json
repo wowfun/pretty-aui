@@ -1,0 +1,41 @@
+{
+  "name": "pretty-aui",
+  "version": "0.2.0-rc.1",
+  "description": "CLI, canonical Vanilla DOM + @layer CSS UI registry, and bundler-free browser ESM vendor exporter for @pretty-aui/*.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wowfun/pretty-aui.git",
+    "directory": "packages/cli"
+  },
+  "homepage": "https://github.com/wowfun/pretty-aui#readme",
+  "bugs": {
+    "url": "https://github.com/wowfun/pretty-aui/issues"
+  },
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "bin": {
+    "pretty-aui": "./bin/pretty-aui.mjs"
+  },
+  "files": [
+    "bin",
+    "dist",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public",
+    "tag": "rc"
+  }
+}

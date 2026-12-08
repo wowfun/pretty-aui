@@ -1,0 +1,150 @@
+import { readFile } from "node:fs/promises";
+import {
+  discoverInstalledManagedFiles,
+  loadConfig,
+  loadRegistryManifest,
+  planManagedFiles,
+  type PlannedManagedFile,
+} from "./config.js";
+
+export type FileDiffState = "clean" | "modified" | "missing";
+
+export interface ClassifiedManagedFile {
+  readonly planned: PlannedManagedFile;
+  readonly state: FileDiffState;
+  readonly diskText: string | null;
+  readonly unifiedDiff: string | null;
+}
+
+export async function classifyPlannedFile(
+  planned: PlannedManagedFile,
+  options: { includeDiff?: boolean } = {},
+): Promise<ClassifiedManagedFile> {
+  const wantDiff = options.includeDiff ?? true;
+  let diskText: string | null = null;
+  try {
+    diskText = await readFile(planned.absPath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw err;
+    }
+  }
+
+  if (diskText === null) {
+    return {
+      planned,
+      state: "missing",
+      diskText: null,
+      unifiedDiff: null,
+    };
+  }
+
+  if (diskText === planned.expectedText) {
+    return {
+      planned,
+      state: "clean",
+      diskText,
+      unifiedDiff: null,
+    };
+  }
+
+  return {
+    planned,
+    state: "modified",
+    diskText,
+    unifiedDiff: wantDiff
+      ? formatUnifiedDiff(
+          `registry/${planned.relPath}`,
+          `local/${planned.relPath}`,
+          planned.expectedText,
+          diskText,
+        )
+      : null,
+  };
+}
+
+export function formatUnifiedDiff(
+  oldLabel: string,
+  newLabel: string,
+  oldText: string,
+  newText: string,
+): string {
+  if (oldText === newText) return "";
+  const oldLines = oldText.split("\n");
+  const newLines = newText.split("\n");
+  const output: string[] = [`--- ${oldLabel}`, `+++ ${newLabel}`];
+
+  let start = 0;
+  while (
+    start < oldLines.length &&
+    start < newLines.length &&
+    oldLines[start] === newLines[start]
+  ) {
+    start += 1;
+  }
+  let oldEnd = oldLines.length - 1;
+  let newEnd = newLines.length - 1;
+  while (
+    oldEnd >= start &&
+    newEnd >= start &&
+    oldLines[oldEnd] === newLines[newEnd]
+  ) {
+    oldEnd -= 1;
+    newEnd -= 1;
+  }
+
+  const contextBefore = Math.max(0, start - 2);
+  const contextAfterOld = Math.min(oldLines.length - 1, oldEnd + 2);
+  const contextAfterNew = Math.min(newLines.length - 1, newEnd + 2);
+
+  output.push(
+    `@@ -${contextBefore + 1},${Math.max(0, contextAfterOld - contextBefore + 1)} +${contextBefore + 1},${Math.max(0, contextAfterNew - contextBefore + 1)} @@`,
+  );
+  for (let i = contextBefore; i < start; i += 1) {
+    output.push(` ${oldLines[i]}`);
+  }
+  for (let i = start; i <= oldEnd; i += 1) {
+    output.push(`-${oldLines[i]}`);
+  }
+  for (let i = start; i <= newEnd; i += 1) {
+    output.push(`+${newLines[i]}`);
+  }
+  for (let i = oldEnd + 1; i <= contextAfterOld; i += 1) {
+    output.push(` ${oldLines[i]}`);
+  }
+  return output.join("\n");
+}
+
+export async function runDiffCommand(options: {
+  configPath: string;
+  recipes: readonly string[];
+  check: boolean;
+  stdout: (line: string) => void;
+}): Promise<number> {
+  const manifest = await loadRegistryManifest();
+  const { config, configDir } = await loadConfig(options.configPath);
+
+  const planned =
+    options.recipes.length > 0
+      ? await planManagedFiles(manifest, config, configDir, options.recipes)
+      : await discoverInstalledManagedFiles(manifest, config, configDir);
+
+  if (planned.length === 0) {
+    options.stdout("No managed UI files found.");
+    return 0;
+  }
+
+  let hasDrift = false;
+  for (const item of planned) {
+    const classified = await classifyPlannedFile(item, { includeDiff: true });
+    options.stdout(`${classified.state}\t${item.relPath}`);
+    if (classified.state !== "clean") {
+      hasDrift = true;
+      if (classified.unifiedDiff) {
+        options.stdout(classified.unifiedDiff);
+      }
+    }
+  }
+
+  return options.check && hasDrift ? 1 : 0;
+}

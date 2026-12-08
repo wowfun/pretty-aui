@@ -1,0 +1,16 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": true,
+    "rootDir": "src",
+    "outDir": "dist",
+    "types": ["node"]
+  },
+  "references": [
+    { "path": "../core" },
+    { "path": "../wikilink" },
+    { "path": "../session" },
+    { "path": "../acp" }
+  ],
+  "include": ["src/**/*.ts"]
+}

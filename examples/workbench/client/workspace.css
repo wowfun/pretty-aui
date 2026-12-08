@@ -1,0 +1,56 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: #0f1115;
+  color: #e2e8f0;
+  font-family:
+    system-ui,
+    -apple-system,
+    sans-serif;
+}
+
+.workspace {
+  height: 100vh;
+  overflow-y: scroll;
+  padding: 20px calc(24px + var(--aui-scrollbar-compensation, 0px)) 64px 24px;
+}
+
+.peval-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 14px;
+  margin-bottom: 20px;
+  border-bottom: 1px solid #262b36;
+}
+
+.peval-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.peval-section {
+  margin-bottom: 20px;
+  padding: 16px;
+  border: 1px solid #262b36;
+  border-radius: 10px;
+  background: #161a22;
+}
+
+.peval-tall-spacer {
+  min-height: 920px;
+  padding: 16px;
+  border: 1px dashed #2d3444;
+  border-radius: 10px;
+  color: #94a3b8;
+}

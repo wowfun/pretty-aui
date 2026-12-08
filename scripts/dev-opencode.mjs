@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { resolve } from "node:path";
-import { createServer } from "vite";
+import { startWorkbenchServer } from "../examples/workbench/server.mjs";
 import { parseViteServerArgs } from "./dev-args.mjs";
 
 const projectRoot = resolve(import.meta.dirname, "..");
@@ -12,8 +12,7 @@ const bridgeToken =
   process.env.PRETTY_AUI_ACP_TOKEN ?? randomBytes(32).toString("base64url");
 const bridgeUrl = new URL(`ws://${browserHost(bridgeHost)}:${bridgePort}/acp`);
 const liveCwd = process.env.PRETTY_AUI_LIVE_CWD ?? projectRoot;
-const viteOptions = parseViteServerArgs(process.argv.slice(2));
-const livePath = "/";
+const serverOptions = parseViteServerArgs(process.argv.slice(2));
 const liveConfig = {
   url: bridgeUrl.href,
   protocols: ["pretty-aui-acp", `pretty-aui-token.${bridgeToken}`],
@@ -21,7 +20,7 @@ const liveConfig = {
 };
 
 let bridge;
-let vite;
+let workbench;
 let shuttingDown = false;
 let shutdownPromise;
 
@@ -46,17 +45,16 @@ try {
   bridge.stderr.pipe(process.stderr);
   await waitForBridge(bridge);
 
-  vite = await createServer({
-    configFile: resolve(projectRoot, "examples/react/vite.config.ts"),
-    force: viteOptions.force,
-    plugins: [liveConfigPlugin(liveConfig)],
-    server: { ...viteOptions.server, open: livePath },
+  const rawHost = serverOptions.server.host;
+  workbench = await startWorkbenchServer({
+    host: typeof rawHost === "string" ? rawHost : "127.0.0.1",
+    port: serverOptions.server.port ?? 4173,
+    strictPort: Boolean(serverOptions.server.strictPort),
+    liveConfig,
   });
-  await vite.listen();
-  vite.printUrls();
 
-  const pageUrl = new URL(livePath, localViteUrl(vite)).href;
-  console.log(`pretty-aui OpenCode ready: ${pageUrl}`);
+  console.log(`  ➜  Local:   ${workbench.url}`);
+  console.log(`pretty-aui OpenCode ready: ${workbench.url}`);
 
   bridge.once("exit", (code, signal) => {
     if (!shuttingDown) {
@@ -148,7 +146,7 @@ function shutdown(exitCode) {
   shuttingDown = true;
   process.exitCode = exitCode;
   shutdownPromise = (async () => {
-    await vite?.close().catch(() => undefined);
+    await workbench?.close().catch(() => undefined);
     if (bridge && bridge.exitCode === null && bridge.signalCode === null) {
       const exited = childResult(bridge);
       if (bridge.connected) bridge.disconnect();
@@ -192,12 +190,6 @@ function childResult(child) {
   });
 }
 
-function localViteUrl(server) {
-  const url = server.resolvedUrls?.local[0];
-  if (!url) throw new Error("Vite did not expose a local development URL");
-  return url;
-}
-
 function parsePort(value) {
   const port = Number(value);
   if (!Number.isInteger(port) || port < 1 || port > 65_535) {
@@ -212,20 +204,4 @@ function browserHost(host) {
     throw new Error("PRETTY_AUI_ACP_HOST must be a loopback address");
   }
   return host.includes(":") ? `[${host}]` : host;
-}
-
-function liveConfigPlugin(config) {
-  const serialized = JSON.stringify(config).replaceAll("<", "\\u003c");
-  return {
-    name: "pretty-aui-live-config",
-    transformIndexHtml() {
-      return [
-        {
-          tag: "script",
-          children: `window.__PRETTY_AUI_LIVE__=${serialized};`,
-          injectTo: "head-prepend",
-        },
-      ];
-    },
-  };
 }

@@ -9,13 +9,12 @@ export default defineConfig({
   },
   webServer: [
     {
-      command: "pnpm dev --host 127.0.0.1 --port 4173",
+      command:
+        "node examples/workbench/server.mjs --host 127.0.0.1 --port 4173",
       wait: { stdout: /Local:\s+http:\/\/127\.0\.0\.1:4173\// },
     },
     {
-      command: process.env.PRETTY_AUI_DIST_ROOT
-        ? "node scripts/serve-dist-test.mjs"
-        : "pnpm build && node scripts/serve-dist-test.mjs",
+      command: "node scripts/serve-dist-test.mjs",
       wait: {
         stdout: /pretty-aui dist fixture: http:\/\/127\.0\.0\.1:4174\//,
       },
@@ -24,19 +23,14 @@ export default defineConfig({
   projects: [
     {
       name: "chromium",
-      ...(process.platform === "linux"
-        ? {}
-        : { testIgnore: /visual\.spec\.ts/ }),
       use: { ...devices["Desktop Chrome"] },
     },
     {
       name: "firefox",
-      testIgnore: /visual\.spec\.ts/,
       use: { ...devices["Desktop Firefox"] },
     },
     {
       name: "webkit",
-      testIgnore: /visual\.spec\.ts/,
       use: { ...devices["Desktop Safari"] },
     },
   ],

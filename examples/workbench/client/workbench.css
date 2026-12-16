@@ -11,8 +11,8 @@ body {
     -apple-system,
     sans-serif;
   line-height: 1.5;
-  background: var(--aui-bg, #ffffff);
-  color: var(--aui-fg, #0f172a);
+  background: var(--aui-surface-base, #ffffff);
+  color: var(--aui-ink-primary, #0f172a);
 }
 
 .wb-shell {
@@ -29,7 +29,7 @@ body {
   gap: 12px;
   padding-bottom: 14px;
   margin-bottom: 20px;
-  border-bottom: 1px solid var(--aui-border, #e2e8f0);
+  border-bottom: 1px solid var(--aui-border-l2, #e2e8f0);
 }
 
 .wb-nav {
@@ -59,9 +59,9 @@ body {
 
 .wb-card {
   padding: 14px 16px;
-  border: 1px solid var(--aui-border, #e2e8f0);
+  border: 1px solid var(--aui-border-l2, #e2e8f0);
   border-radius: 10px;
-  background: var(--aui-surface, #f8fafc);
+  background: var(--aui-surface-layer-1, #f8fafc);
 }
 
 .wb-parity-grid {
@@ -82,18 +82,18 @@ body {
 
 .wb-session-host {
   min-height: 460px;
-  border: 1px solid var(--aui-border, #e2e8f0);
+  border: 1px solid var(--aui-border-l2, #e2e8f0);
   border-radius: 10px;
   overflow: hidden;
 }
 
 .website-link {
-  color: var(--aui-accent, #2563eb);
+  color: var(--aui-ink-link, #2563eb);
   text-decoration: underline;
   text-underline-offset: 2px;
 }
 
 [data-outline] a[data-active="true"] {
   font-weight: 600;
-  color: var(--aui-accent, #2563eb);
+  color: var(--aui-ink-link, #2563eb);
 }

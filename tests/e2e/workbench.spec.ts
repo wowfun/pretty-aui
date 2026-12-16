@@ -98,19 +98,31 @@ test("maintains DOM structure and interaction parity between package and vendor 
   await expect(vendCol).toHaveAttribute("data-parity-mounted", "true");
 
   // Compare rendered session panel message + tool card structure across both modes
-  await expect(pkgCol.locator(".aui-msg--user")).toHaveText(
+  await expect(pkgCol.locator(".aui-msg--user > div").first()).toHaveText(
     "Check cross-mode parity",
   );
-  await expect(vendCol.locator(".aui-msg--user")).toHaveText(
+  await expect(vendCol.locator(".aui-msg--user > div").first()).toHaveText(
     "Check cross-mode parity",
   );
+  await expect(
+    pkgCol.locator(".aui-msg--user .aui-msg__footer button"),
+  ).toHaveAccessibleName("Copy");
+  await expect(
+    vendCol.locator(".aui-msg--user .aui-msg__footer button"),
+  ).toHaveAccessibleName("Copy");
   await expect(pkgCol.locator(".aui-tool")).toHaveCount(1);
   await expect(vendCol.locator(".aui-tool")).toHaveCount(1);
 
   // Exercise composer send on both modes
   for (const col of [pkgCol, vendCol]) {
-    await col.locator(".aui-composer__textarea").fill("Hello parity");
-    await col.locator(".aui-composer__textarea").press("Enter");
+    const shell = col.locator(".aui-composer__shell");
+    const shadow = await shell.evaluate((el) => getComputedStyle(el).boxShadow);
+    const editor = col.locator(".aui-composer__textarea");
+    await editor.fill("Hello parity");
+    await expect(editor).toBeFocused();
+    await expect(editor).toHaveCSS("outline-style", "none");
+    await expect(shell).toHaveCSS("box-shadow", shadow);
+    await editor.press("Enter");
     await expect(col.locator(".aui-msg").last()).toContainText(
       "Echo: Hello parity",
     );
@@ -141,6 +153,180 @@ test("renders readable OFM static notes with JS disabled", async ({
     await expect(page.locator("canvas.aui-graph__canvas")).toHaveCount(0);
   } finally {
     await ctx.close();
+  }
+});
+
+test("a graph mounted out of view has exactly one keyboard entry when revealed", async ({
+  page,
+}) => {
+  await page.route("**/subpath/notes.html", async (route) => {
+    const response = await route.fetch();
+    const body = (await response.text()).replace(
+      "<div data-local-graph ",
+      "<div hidden data-local-graph ",
+    );
+    await route.fulfill({ response, body });
+  });
+  await page.goto("/subpath/notes.html");
+  const graph = page.locator("[data-local-graph]");
+  await expect(graph).toHaveAttribute("data-graph-ready", "true");
+  await graph.evaluate((el) => el.removeAttribute("hidden"));
+  await expect(graph.locator('a[tabindex="0"]')).toHaveCount(1);
+  await expect(
+    graph.getByRole("img").and(graph.locator('[aria-current="page"]')),
+  ).toHaveAccessibleName(/.+/);
+});
+
+test("visible graph nodes grow to their settled radii unless motion is reduced", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const paints: { radius: number; alpha: number }[] = [];
+    Object.assign(window, { graphEntrancePaints: paints });
+    const proto = CanvasRenderingContext2D.prototype;
+    const arc = proto.arc;
+    proto.arc = function (x, y, radius, start, end, counterclockwise) {
+      if (
+        this.canvas.matches(".aui-graph__canvas") &&
+        Math.abs(x - this.canvas.clientWidth / 2) < 0.5 &&
+        Math.abs(y - this.canvas.clientHeight / 2) < 0.5
+      ) {
+        paints.push({ radius, alpha: this.globalAlpha });
+      }
+      return arc.call(this, x, y, radius, start, end, counterclockwise);
+    };
+  });
+  const paints = () =>
+    page.evaluate(
+      () =>
+        (
+          window as unknown as {
+            graphEntrancePaints: { radius: number; alpha: number }[];
+          }
+        ).graphEntrancePaints,
+    );
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto("/subpath/notes.html");
+  const stage = page.locator("[data-graph-stage]");
+  await stage.scrollIntoViewIfNeeded();
+  await expect.poll(async () => (await paints()).length).toBeGreaterThan(0);
+  const rest = (await paints())[0]!;
+  expect(rest.alpha).toBe(1);
+  expect(
+    (await paints()).every(
+      (frame) => frame.radius === rest.radius && frame.alpha === 1,
+    ),
+  ).toBe(true);
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.reload();
+  await stage.scrollIntoViewIfNeeded();
+  await expect.poll(async () => (await paints()).at(-1)).toEqual(rest);
+  const frames = await paints();
+  expect(frames[0]!.radius).toBeLessThan(rest.radius * 0.5);
+  expect(frames[0]!.alpha).toBeLessThan(0.5);
+  expect(
+    frames.some(
+      (frame) =>
+        frame.alpha > 0.5 && frame.alpha < 1 && frame.radius < rest.radius,
+    ),
+  ).toBe(true);
+});
+
+test("graph resolves light-dark() design tokens to bright non-black canvas styles in dark mode", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const labelStyles: string[] = [];
+    Object.assign(window, { __graphLabelFillStyles: labelStyles });
+    const proto = CanvasRenderingContext2D.prototype;
+    const fillText = proto.fillText;
+    proto.fillText = function (text, x, y, maxWidth) {
+      if (this.canvas.matches(".aui-graph__canvas")) {
+        labelStyles.push(String(this.fillStyle));
+      }
+      return maxWidth !== undefined
+        ? fillText.call(this, text, x, y, maxWidth)
+        : fillText.call(this, text, x, y);
+    };
+  });
+  await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+  await page.goto("/subpath/notes.html");
+  const graph = page.locator("[data-local-graph]");
+  await expect(graph).toHaveAttribute("data-graph-ready", "true");
+  const styles = await page.evaluate(
+    () =>
+      (window as unknown as { __graphLabelFillStyles: string[] })
+        .__graphLabelFillStyles,
+  );
+  expect(styles.length).toBeGreaterThan(0);
+  // Before fixing D1, light-dark(...) failed canvas parsing and stayed "#000000"
+  for (const style of styles) {
+    expect(style).not.toBe("#000000");
+    expect(style).not.toBe("rgb(0, 0, 0)");
+  }
+});
+
+test("graph focus fades second-degree notes and restores them on blur", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto("/subpath/notes.html");
+  const graph = page.locator("[data-local-graph]");
+  await expect(graph).toHaveAttribute("data-graph-ready", "true");
+  const opacity = (title: string) =>
+    graph.evaluate((view, title) => {
+      const canvas = view.querySelector("canvas")!;
+      const bounds = canvas.getBoundingClientRect();
+      const node = Array.from(
+        view.querySelectorAll<HTMLElement>(".aui-graph__node-link"),
+      )
+        .find((link) => link.title === title)!
+        .getBoundingClientRect();
+      const x =
+        ((node.left + node.width / 2 - bounds.left) * canvas.width) /
+        bounds.width;
+      const y =
+        ((node.top + node.height / 2 - bounds.top) * canvas.height) /
+        bounds.height;
+      // A link between the two outer notes crosses the centre disc.
+      const pixels = canvas
+        .getContext("2d")!
+        .getImageData(x - 2, y - 2, 5, 5).data;
+      let alpha = 255;
+      for (let i = 3; i < pixels.length; i += 4)
+        alpha = Math.min(alpha, pixels[i]!);
+      return alpha;
+    }, title);
+  const rest = await opacity("Index");
+  const neighbor = await opacity("Architecture");
+  const target = graph.getByTitle("Design Tokens", { exact: true });
+  await target.focus();
+  await expect.poll(() => opacity("Index")).toBeLessThan(rest / 2);
+  expect(await opacity("Architecture")).toBe(neighbor);
+  await target.blur();
+  await expect.poll(() => opacity("Index")).toBe(rest);
+});
+
+test("graph zoom follows the pointer and focused link while respecting reduced motion", async ({
+  page,
+}) => {
+  for (const reducedMotion of ["reduce", "no-preference"] as const) {
+    await page.emulateMedia({ reducedMotion });
+    await page.goto("/subpath/notes.html");
+    const graph = page.locator("[data-local-graph]");
+    await expect(graph).toHaveAttribute("data-graph-ready", "true");
+    const stage = graph.locator("[data-graph-stage]");
+    await stage.scrollIntoViewIfNeeded();
+    await stage.dblclick({ position: { x: 5, y: 5 } });
+    await expect(graph).toHaveAttribute("data-graph-scale", "2");
+    await stage.dblclick({ position: { x: 5, y: 5 }, modifiers: ["Shift"] });
+    await expect(graph).toHaveAttribute("data-graph-scale", "1");
+    const link = graph.locator("a[data-roving-item]").first();
+    await link.press("+");
+    await expect(graph).toHaveAttribute("data-graph-scale", "2");
+    await link.press("-");
+    await expect(graph).toHaveAttribute("data-graph-scale", "1");
+    await expect(link).toBeFocused();
   }
 });
 
@@ -262,6 +448,64 @@ test("simulates SEP-1865 MCP card pinned-turn isolation and MCP panel Codex UTF-
   await guards.assertZeroViolations();
 });
 
+test("sizes the composer mode menu to its labels within the viewport", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 375, height: 720 });
+  await page.goto("/workspace.html");
+  await expect(page.locator("body")).toHaveAttribute(
+    "data-workspace-ready",
+    "true",
+  );
+  await page.locator("#open-copilot-drawer").click();
+  const mode = page.getByRole("button", { name: /^模式:/ });
+  await mode.click();
+  const menu = page.getByRole("menu", { name: "模式" });
+  const choice = menu.getByRole("menuitemradio", { name: "严谨" });
+  await expect(choice).toBeVisible();
+  const { x: menuStart, width: compact } = (await menu.boundingBox())!;
+  const rem = await page.evaluate(() =>
+    parseFloat(getComputedStyle(document.documentElement).fontSize),
+  );
+  expect(compact).toBeLessThan(7.5 * rem);
+  const selected = menu.getByRole("menuitemradio", { checked: true });
+  await expect(selected).toHaveAccessibleName("均衡");
+  await expect(menu.locator("svg:visible")).toHaveCount(1);
+  const check = selected.locator("svg");
+  await expect(check).toHaveAttribute("width", "14");
+  expect(
+    await selected.evaluate((el) => getComputedStyle(el, "::before").content),
+  ).toBe("none");
+  const labelEnd = await selected.evaluate((el) => {
+    const range = document.createRange();
+    range.selectNodeContents(el.firstChild!);
+    return range.getBoundingClientRect().right;
+  });
+  const mark = (await check.boundingBox())!;
+  expect(mark.x - labelEnd).toBeCloseTo(8, 0);
+  expect(menuStart + compact - mark.x - mark.width).toBeCloseTo(8, 0);
+  await choice.click();
+  await expect(mode).toHaveAccessibleName("模式: 严谨");
+  await mode.click();
+  await expect(selected).toHaveAccessibleName("严谨");
+  await expect(menu.locator("svg:visible")).toHaveCount(1);
+  await expect(check).toBeVisible();
+  expect((await check.boundingBox())!.x).toBeCloseTo(mark.x, 0);
+  expect((await menu.boundingBox())!.width).toBeCloseTo(compact, 0);
+  await choice.evaluate((el) => {
+    el.firstChild!.textContent = "LongModeLabel".repeat(6);
+  });
+  await expect
+    .poll(() => menu.evaluate((el) => el.getBoundingClientRect().width))
+    .toBeGreaterThan(compact);
+  await expect(menu).toBeInViewport({ ratio: 1 });
+  expect(await menu.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true,
+  );
+  await page.keyboard.press("Escape");
+  await expect(mode).toBeFocused();
+});
+
 test("passes Psycheval 12-directive strict CSP with light Chinese drawer in dark workspace, ws:// ACP, approval, cancel, and blob: image preview", async ({
   page,
 }) => {
@@ -316,7 +560,7 @@ test("passes Psycheval 12-directive strict CSP with light Chinese drawer in dark
   const composerInput = drawer.locator(".aui-composer__textarea");
   await composerInput.focus();
   await page.keyboard.type("请汇总风险等级");
-  await drawer.locator("button", { hasText: "发送" }).click();
+  await drawer.getByRole("button", { name: "发送", exact: true }).click();
 
   await expect(drawer.locator(".aui-msg").last()).toContainText(
     "已接收 1 张图片附件",
@@ -325,7 +569,7 @@ test("passes Psycheval 12-directive strict CSP with light Chinese drawer in dark
 
   // 4. Permission approval turn over WebSocket ACP
   await composerInput.fill("need-approval");
-  await drawer.locator("button", { hasText: "发送" }).click();
+  await drawer.getByRole("button", { name: "发送", exact: true }).click();
   const permCard = drawer.locator(".aui-interaction");
   await expect(permCard).toBeVisible();
   await expect(permCard).toContainText("读取受试者量表记录");
@@ -336,13 +580,99 @@ test("passes Psycheval 12-directive strict CSP with light Chinese drawer in dark
 
   // 5. Slow streaming turn + Stop (session/cancel) fence recovery
   await composerInput.fill("slow-stream");
-  await drawer.locator("button", { hasText: "发送" }).click();
-  const stopBtn = drawer.locator("button", { hasText: "停止生成" });
+  await drawer.getByRole("button", { name: "发送", exact: true }).click();
+  const stopBtn = drawer.getByRole("button", { name: "停止生成", exact: true });
   await expect(stopBtn).toBeVisible();
   await stopBtn.click();
-  await expect(drawer.locator(".aui-session__topbar .aui-badge")).toHaveText(
-    "idle",
-  );
+  const badge = drawer.locator(".aui-session__topbar .aui-badge");
+  await expect(badge).toHaveAttribute("data-status", "idle");
+  await expect(badge).toHaveText("Idle");
 
   await guards.assertZeroViolations();
+});
+
+test("restores 1px borders under forced-colors: active, gates focus rings by input modality, and promotes menus to modal bottom sheets on coarse-pointer mobile", async ({
+  browser,
+}) => {
+  // 1. Forced-colors mode restores visible borders on stroke-in-shadow elevated surfaces
+  const hcCtx = await browser.newContext({ forcedColors: "active" });
+  try {
+    const hcPage = await hcCtx.newPage();
+    const guards = attachCspAndErrorGuards(hcPage);
+    await hcPage.goto("/panel.html");
+    await expect(hcPage.locator("body")).toHaveAttribute(
+      "data-mcp-ready",
+      "panel",
+    );
+    const shellBorderWidth = await hcPage
+      .locator(".aui-composer__shell")
+      .evaluate((el) => getComputedStyle(el).borderTopWidth);
+    expect(shellBorderWidth).toBe("1px");
+
+    // Keyboard Tab activates keyboard modality attribute
+    await hcPage.keyboard.press("Tab");
+    await expect(hcPage.locator("html")).toHaveAttribute(
+      "data-aui-modality",
+      "keyboard",
+    );
+    const editor = hcPage.locator(".aui-composer__textarea").first();
+    await editor.focus();
+    await expect(editor).toHaveCSS("outline-style", "none");
+    await expect(hcPage.locator(".aui-composer__shell")).toHaveCSS(
+      "outline-style",
+      "solid",
+    );
+    await guards.assertZeroViolations();
+  } finally {
+    await hcCtx.close();
+  }
+
+  // 2. Coarse-pointer mobile context promotes menu to modal bottom sheet and restores focus on dismiss
+  const mobileCtx = await browser.newContext({
+    viewport: { width: 375, height: 667 },
+    hasTouch: true,
+    isMobile: true,
+  });
+  try {
+    const mobilePage = await mobileCtx.newPage();
+    const guards = attachCspAndErrorGuards(mobilePage);
+    await mobilePage.goto("/workspace.html");
+    await expect(mobilePage.locator("body")).toHaveAttribute(
+      "data-workspace-ready",
+      "true",
+    );
+
+    const menuBtn = mobilePage.locator("#btn-peval-menu");
+    await menuBtn.tap();
+    const menu = mobilePage.getByRole("menu");
+    await expect(menu).toBeVisible();
+    await expect(menu).toHaveAttribute("data-presentation", "sheet");
+
+    await mobilePage.keyboard.press("Escape");
+    await expect(menu).toBeHidden();
+    const activeId = await mobilePage.evaluate(
+      () => document.activeElement?.id ?? "",
+    );
+    expect(activeId).toBe("btn-peval-menu");
+
+    await mobilePage.goto("/parity.html");
+    const column = mobilePage.locator("#col-vendor");
+    await column.getByRole("button", { name: "Session history" }).tap();
+    const row = column.locator(".aui-organizer__row");
+    const time = row.locator("time");
+    const more = row.getByRole("button", {
+      name: "Actions for Parity Session",
+    });
+    await expect(time).toBeVisible();
+    const timeBox = (await time.boundingBox())!;
+    expect(timeBox.x + timeBox.width).toBeLessThanOrEqual(
+      (await more.boundingBox())!.x,
+    );
+    await more.tap();
+    await expect(mobilePage.getByRole("menuitem").first()).toBeVisible();
+
+    await guards.assertZeroViolations();
+  } finally {
+    await mobileCtx.close();
+  }
 });

@@ -1,5 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { mkdir, readFile, readdir, rm, stat } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  readdir,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { createServer } from "node:http";
 import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -35,27 +42,54 @@ const MCP_CSP =
 const INDEX_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data: blob:";
 
-const NAV_STYLE_LINKS = ["tokens.css", "base.css", "controls.css"]
-  .map((s) => `    <link rel="stylesheet" href="/assets/peval/styles/${s}" />`)
-  .join("\n");
+const NAV_STYLES = ["tokens.css", "base.css", "controls.css"];
 
-const ALL_STYLE_LINKS = [
+const ALL_STYLES = [
   "tokens.css",
   "base.css",
   "controls.css",
-  "dialog.css",
   "overlays.css",
-  "drawer.css",
   "navigation.css",
+  "dialog.css",
+  "drawer.css",
   "hover-preview.css",
   "relationship-graph.css",
-  "session.css",
+  "markdown.css",
+  "tool-blocks.css",
   "composer.css",
-]
-  .map((s) => `    <link rel="stylesheet" href="/assets/peval/styles/${s}" />`)
-  .join("\n");
+  "interactions.css",
+  "session.css",
+  "segmented-control.css",
+  "trajectory.css",
+];
 
-let preparedPromise = null;
+const WORKBENCH_RECIPES = [
+  "color-scheme-bootstrap",
+  "dialog",
+  "drawer",
+  "tabs",
+  "menu",
+  "choice-grid",
+  "outline",
+  "backlinks",
+  "hover-preview",
+  "relationship-graph",
+  "session-card",
+  "session-organizer",
+  "session-panel",
+];
+
+const NAV_STYLE_LINKS = NAV_STYLES.map(
+  (s) => `    <link rel="stylesheet" href="/assets/peval/styles/${s}" />`,
+).join("\n");
+
+const ALL_STYLE_LINKS = ALL_STYLES.map(
+  (s) => `    <link rel="stylesheet" href="/assets/peval/styles/${s}" />`,
+).join("\n");
+
+let inFlightDefaultPrepare = null;
+let serverPreparedPromise = null;
+let cliBuildVerified = false;
 
 async function newestMtimeMs(dir) {
   let newest = 0;
@@ -85,12 +119,13 @@ async function isCliBuildStale(manifestPath) {
     return true;
   }
   const watchedDirs = [
+    resolve(REPO_ROOT, "packages/design/src"),
     resolve(REPO_ROOT, "packages/core/src"),
     resolve(REPO_ROOT, "packages/wikilink/src"),
     resolve(REPO_ROOT, "packages/session/src"),
     resolve(REPO_ROOT, "packages/acp/src"),
     resolve(REPO_ROOT, "packages/cli/src"),
-    resolve(REPO_ROOT, "packages/cli/registry/src"),
+    resolve(REPO_ROOT, "packages/cli/registry/targets/web-dom"),
   ];
   for (const d of watchedDirs) {
     if ((await newestMtimeMs(d)) > manifestMtime) return true;
@@ -106,92 +141,215 @@ async function isCliBuildStale(manifestPath) {
   return false;
 }
 
-export async function prepareWorkbenchArtifacts() {
-  if (preparedPromise) return preparedPromise;
-  preparedPromise = (async () => {
+function collectRequiredWorkbenchFiles(manifest, pevalRoot) {
+  const vendorFiles = (manifest.vendorClosures?.all ?? []).map((rel) =>
+    resolve(pevalRoot, "assets/peval/vendor", rel),
+  );
+  const visitedRecipes = new Set();
+  const uiFiles = [];
+  const styleNames = new Set(ALL_STYLES);
+
+  const visitRecipe = (name) => {
+    if (visitedRecipes.has(name)) return;
+    const entry = Object.hasOwn(manifest.recipes, name)
+      ? manifest.recipes[name]
+      : undefined;
+    if (!entry) return;
+    visitedRecipes.add(name);
+    for (const dep of entry.recipeDeps) visitRecipe(dep);
+    for (const css of entry.styleDeps) styleNames.add(css);
+    uiFiles.push(resolve(pevalRoot, "assets/peval/ui", `${entry.uiFile}.js`));
+  };
+
+  for (const recipe of WORKBENCH_RECIPES) visitRecipe(recipe);
+  const styleFiles = [...styleNames].map((css) =>
+    resolve(pevalRoot, "assets/peval/styles", css),
+  );
+  const configFile = resolve(pevalRoot, "pretty-aui.json");
+  return { vendorFiles, uiFiles, styleFiles, configFile };
+}
+
+async function allNonEmptyFilesExist(paths) {
+  let cursor = 0;
+  let allOk = true;
+  const workerCount = Math.min(16, paths.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (allOk && cursor < paths.length) {
+        const idx = cursor++;
+        try {
+          const st = await stat(paths[idx]);
+          if (!st.isFile() || st.size === 0) {
+            allOk = false;
+          }
+        } catch {
+          allOk = false;
+        }
+      }
+    }),
+  );
+  return allOk;
+}
+
+export async function prepareWorkbenchArtifacts(options = {}) {
+  const customOutRoot = options.outRoot ? resolve(options.outRoot) : null;
+  const outRoot = customOutRoot ?? OUT_ROOT;
+  const pevalRoot = resolve(outRoot, "peval");
+  const pkgOutDir = resolve(outRoot, "pkg");
+  const isDefaultTarget =
+    !customOutRoot &&
+    !options.runCliImpl &&
+    !options.buildParityImpl &&
+    !options.skipCliStaleCheck;
+
+  if (isDefaultTarget && inFlightDefaultPrepare) {
+    return inFlightDefaultPrepare;
+  }
+
+  const run = async () => {
     const manifestPath = resolve(
       REPO_ROOT,
-      "packages/cli/dist/registry/manifest.json",
+      "packages/cli/dist/registry/targets/web-dom/manifest.json",
     );
-    if (await isCliBuildStale(manifestPath)) {
-      execFileSync("pnpm", ["build"], { cwd: REPO_ROOT, stdio: "inherit" });
+    if (!options.skipCliStaleCheck && !cliBuildVerified) {
+      if (await isCliBuildStale(manifestPath)) {
+        execFileSync("pnpm", ["build"], { cwd: REPO_ROOT, stdio: "inherit" });
+      }
+      cliBuildVerified = true;
     }
 
-    const { runCli } = await import(
-      resolve(REPO_ROOT, "packages/cli/dist/index.js")
-    );
-    await rm(PEVAL_ROOT, { recursive: true, force: true });
-    await mkdir(PEVAL_ROOT, { recursive: true });
-    await mkdir(PKG_OUT_DIR, { recursive: true });
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    const required = collectRequiredWorkbenchFiles(manifest, pevalRoot);
+
+    const parityEntryPath = resolve(CLIENT_DIR, "parity-pkg-entry.ts");
+    const parityOutPath = resolve(pkgOutDir, "parity-pkg.js");
+    const serverSelfPath = fileURLToPath(import.meta.url);
+
+    const [manifestSt, parityEntrySt, serverSt] = await Promise.all([
+      stat(manifestPath),
+      stat(parityEntryPath),
+      stat(serverSelfPath),
+    ]);
+
+    let parityFresh = false;
+    try {
+      const parityOutSt = await stat(parityOutPath);
+      parityFresh =
+        parityOutSt.isFile() &&
+        parityOutSt.size > 0 &&
+        parityOutSt.mtimeMs >= manifestSt.mtimeMs &&
+        parityOutSt.mtimeMs >= parityEntrySt.mtimeMs &&
+        parityOutSt.mtimeMs >= serverSt.mtimeMs;
+    } catch {
+      parityFresh = false;
+    }
+
+    const [vendorComplete, recipesAndStylesComplete] = await Promise.all([
+      allNonEmptyFilesExist(required.vendorFiles),
+      allNonEmptyFilesExist([
+        required.configFile,
+        ...required.uiFiles,
+        ...required.styleFiles,
+      ]),
+    ]);
+
+    if (parityFresh && vendorComplete && recipesAndStylesComplete) {
+      return;
+    }
+
+    const runCliFn =
+      options.runCliImpl ??
+      (await import(resolve(REPO_ROOT, "packages/cli/dist/index.js"))).runCli;
+    await mkdir(pevalRoot, { recursive: true });
+    await mkdir(pkgOutDir, { recursive: true });
 
     const noop = () => undefined;
     const throwOnErr = [];
     const errSink = (line) => throwOnErr.push(line);
 
-    const vCode = await runCli(["vendor", "assets/peval/vendor"], {
-      cwd: PEVAL_ROOT,
-      stdout: noop,
-      stderr: errSink,
+    if (!parityFresh || !vendorComplete) {
+      const vCode = await runCliFn(
+        ["vendor", "assets/peval/vendor", "--overwrite"],
+        {
+          cwd: pevalRoot,
+          stdout: noop,
+          stderr: errSink,
+        },
+      );
+      if (vCode !== 0) {
+        throw new Error(`Workbench vendor failed: ${throwOnErr.join("\n")}`);
+      }
+    }
+
+    if (!parityFresh || !recipesAndStylesComplete) {
+      const iCode = await runCliFn(
+        [
+          "init",
+          "--overwrite",
+          "--lang",
+          "js",
+          "--import-mode",
+          "vendor",
+          "--vendor-dir",
+          "assets/peval/vendor",
+          "--ui-dir",
+          "assets/peval/ui",
+          "--css-dir",
+          "assets/peval/styles",
+        ],
+        { cwd: pevalRoot, stdout: noop, stderr: errSink },
+      );
+      if (iCode !== 0) {
+        throw new Error(`Workbench init failed: ${throwOnErr.join("\n")}`);
+      }
+
+      const aCode = await runCliFn(
+        ["add", "--overwrite", ...WORKBENCH_RECIPES],
+        { cwd: pevalRoot, stdout: noop, stderr: errSink },
+      );
+      if (aCode !== 0) {
+        throw new Error(`Workbench add failed: ${throwOnErr.join("\n")}`);
+      }
+    }
+
+    if (!parityFresh) {
+      const buildParity =
+        options.buildParityImpl ??
+        (() =>
+          esbuild.build({
+            absWorkingDir: REPO_ROOT,
+            entryPoints: [parityEntryPath],
+            outfile: parityOutPath,
+            bundle: true,
+            format: "esm",
+            platform: "browser",
+            target: "es2023",
+          }));
+      await buildParity({ parityEntryPath, parityOutPath });
+    }
+  };
+
+  if (!isDefaultTarget) {
+    return run();
+  }
+
+  const task = run().finally(() => {
+    if (inFlightDefaultPrepare === task) {
+      inFlightDefaultPrepare = null;
+    }
+  });
+  inFlightDefaultPrepare = task;
+  return task;
+}
+
+function ensureServerWorkbenchPrepared() {
+  if (!serverPreparedPromise) {
+    serverPreparedPromise = prepareWorkbenchArtifacts().catch((err) => {
+      serverPreparedPromise = null;
+      throw err;
     });
-    if (vCode !== 0) {
-      throw new Error(`Workbench vendor failed: ${throwOnErr.join("\n")}`);
-    }
-
-    const iCode = await runCli(
-      [
-        "init",
-        "--overwrite",
-        "--lang",
-        "js",
-        "--import-mode",
-        "vendor",
-        "--vendor-dir",
-        "assets/peval/vendor",
-        "--ui-dir",
-        "assets/peval/ui",
-        "--css-dir",
-        "assets/peval/styles",
-      ],
-      { cwd: PEVAL_ROOT, stdout: noop, stderr: errSink },
-    );
-    if (iCode !== 0) {
-      throw new Error(`Workbench init failed: ${throwOnErr.join("\n")}`);
-    }
-
-    const aCode = await runCli(
-      [
-        "add",
-        "--overwrite",
-        "color-scheme-bootstrap",
-        "dialog",
-        "drawer",
-        "tabs",
-        "menu",
-        "choice-grid",
-        "outline",
-        "backlinks",
-        "hover-preview",
-        "relationship-graph",
-        "session-card",
-        "session-panel",
-      ],
-      { cwd: PEVAL_ROOT, stdout: noop, stderr: errSink },
-    );
-    if (aCode !== 0) {
-      throw new Error(`Workbench add failed: ${throwOnErr.join("\n")}`);
-    }
-
-    await esbuild.build({
-      absWorkingDir: REPO_ROOT,
-      entryPoints: [resolve(CLIENT_DIR, "parity-pkg-entry.ts")],
-      outfile: resolve(PKG_OUT_DIR, "parity-pkg.js"),
-      bundle: true,
-      format: "esm",
-      platform: "browser",
-      target: "es2023",
-    });
-  })();
-  return preparedPromise;
+  }
+  return serverPreparedPromise;
 }
 
 function renderIndexHtml(liveConfig) {
@@ -576,7 +734,7 @@ function attachMockAcpWebSocket(wss) {
         const sessionId = `peval-sess-${sessionCounter}`;
         const opts = [
           {
-            id: "mode",
+            configId: "mode",
             name: "模式",
             type: "select",
             currentValue: "balanced",
@@ -604,7 +762,9 @@ function attachMockAcpWebSocket(wss) {
       if (method === "session/set_config_option") {
         const sid = String(params.sessionId ?? "");
         const opts = (configBySession.get(sid) ?? []).map((o) =>
-          o.id === params.configId ? { ...o, currentValue: params.value } : o,
+          o.configId === params.configId
+            ? { ...o, currentValue: params.value }
+            : o,
         );
         configBySession.set(sid, opts);
         sendJson({ jsonrpc: "2.0", id, result: { configOptions: opts } });
@@ -808,7 +968,9 @@ export async function startWorkbenchServer(options = {}) {
   const strictPort = Boolean(options.strictPort);
   const liveConfig = options.liveConfig ?? null;
 
-  await prepareWorkbenchArtifacts();
+  if (options.eagerPrepare) {
+    await ensureServerWorkbenchPrepared();
+  }
 
   const wss = new WebSocketServer({ noServer: true });
   attachMockAcpWebSocket(wss);
@@ -918,12 +1080,35 @@ export async function startWorkbenchServer(options = {}) {
       }
 
       if (p.startsWith("/assets/peval/")) {
-        await serveStaticFile(res, PEVAL_ROOT, p.slice(1));
+        await ensureServerWorkbenchPrepared();
+        try {
+          await serveStaticFile(res, PEVAL_ROOT, p.slice(1));
+        } catch (err) {
+          if (err && err.code === "ENOENT") {
+            serverPreparedPromise = null;
+            await ensureServerWorkbenchPrepared();
+            await serveStaticFile(res, PEVAL_ROOT, p.slice(1));
+          } else {
+            throw err;
+          }
+        }
         return;
       }
 
       if (p.startsWith("/assets/pkg/")) {
-        await serveStaticFile(res, PKG_OUT_DIR, p.slice("/assets/pkg/".length));
+        await ensureServerWorkbenchPrepared();
+        const rel = p.slice("/assets/pkg/".length);
+        try {
+          await serveStaticFile(res, PKG_OUT_DIR, rel);
+        } catch (err) {
+          if (err && err.code === "ENOENT") {
+            serverPreparedPromise = null;
+            await ensureServerWorkbenchPrepared();
+            await serveStaticFile(res, PKG_OUT_DIR, rel);
+          } else {
+            throw err;
+          }
+        }
         return;
       }
 

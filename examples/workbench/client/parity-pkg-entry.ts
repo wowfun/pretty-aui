@@ -1,7 +1,8 @@
 import { createConversationStore } from "@pretty-aui/session";
-import { createDialog } from "../../../packages/cli/registry/src/ui/dialog.js";
-import { mountHoverPreviews } from "../../../packages/cli/registry/src/ui/hover-preview.js";
-import { mountSessionPanel } from "../../../packages/cli/registry/src/ui/session-panel.js";
+import { createDialog } from "../../../packages/cli/registry/targets/web-dom/ui/dialog.js";
+import { mountHoverPreviews } from "../../../packages/cli/registry/targets/web-dom/ui/hover-preview.js";
+import { mountSessionOrganizer } from "../../../packages/cli/registry/targets/web-dom/ui/session-organizer.js";
+import { mountSessionPanel } from "../../../packages/cli/registry/targets/web-dom/ui/session-panel.js";
 
 function mountParityColumnPackage(columnEl: HTMLElement) {
   const trigger = columnEl.querySelector("[data-open-dialog]");
@@ -55,9 +56,37 @@ function mountParityColumnPackage(columnEl: HTMLElement) {
 
   const sessionHost = columnEl.querySelector("[data-session-host]");
   if (sessionHost instanceof HTMLElement) {
+    const identitySlot = document.createElement("div");
+    const historySlot = document.createElement("div");
+    mountSessionOrganizer({
+      dialogHost: columnEl,
+      identityHost: identitySlot,
+      triggerHost: historySlot,
+      initialData: {
+        activeId: "parity-sess",
+        activeTitle: "Parity Session",
+        rows: [
+          {
+            id: "parity-sess",
+            title: "Parity Session",
+            phase: "idle",
+            updatedAt: 1_700_000_000_000,
+            active: true,
+          },
+        ],
+      },
+      onSelect() {},
+      onRename(_id, nextTitle) {
+        store.setSessionTitle(sk, nextTitle);
+      },
+    });
     const view = mountSessionPanel({
       container: sessionHost,
       store,
+      slots: {
+        sessionIdentity: identitySlot,
+        beforeNewSession: historySlot,
+      },
       onSend(key) {
         const snap = store.composer.beginSend(key);
         if (!snap.text.trim()) {

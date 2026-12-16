@@ -1,6 +1,7 @@
 import { createConversationStore } from "/assets/peval/vendor/session.js";
 import { createDialog } from "/assets/peval/ui/dialog.js";
 import { mountHoverPreviews } from "/assets/peval/ui/hover-preview.js";
+import { mountSessionOrganizer } from "/assets/peval/ui/session-organizer.js";
 import { mountSessionPanel } from "/assets/peval/ui/session-panel.js";
 
 export function mountParityColumnVendor(columnEl) {
@@ -55,9 +56,37 @@ export function mountParityColumnVendor(columnEl) {
 
   const sessionHost = columnEl.querySelector("[data-session-host]");
   if (sessionHost instanceof HTMLElement) {
+    const identitySlot = document.createElement("div");
+    const historySlot = document.createElement("div");
+    mountSessionOrganizer({
+      dialogHost: columnEl,
+      identityHost: identitySlot,
+      triggerHost: historySlot,
+      initialData: {
+        activeId: "parity-sess",
+        activeTitle: "Parity Session",
+        rows: [
+          {
+            id: "parity-sess",
+            title: "Parity Session",
+            phase: "idle",
+            updatedAt: 1_700_000_000_000,
+            active: true,
+          },
+        ],
+      },
+      onSelect() {},
+      onRename(_id, nextTitle) {
+        store.setSessionTitle(sk, nextTitle);
+      },
+    });
     const view = mountSessionPanel({
       container: sessionHost,
       store,
+      slots: {
+        sessionIdentity: identitySlot,
+        beforeNewSession: historySlot,
+      },
       onSend(key) {
         const snap = store.composer.beginSend(key);
         if (!snap.text.trim()) {

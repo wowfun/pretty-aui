@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
+import { bindNativeDialog as bindNativeDialogDirect } from "@pretty-aui/core/native-dialog";
 import {
   bindDialogBehavior,
+  bindDisclosureBehavior,
   bindMenuBehavior,
   bindNativeDialog,
   bindPopoverBehavior,
@@ -9,13 +11,20 @@ import {
   createChoiceModel,
   createFocusController,
   createNoticeTimer,
+  createPointerCorridor,
   createStreamScroller,
+  focusWithoutRing,
   getActiveLayerCount,
   getTabbableElements,
   lockScrollContainer,
   measureScrollbarCompensation,
+  reconcileChildren,
   registerLayer,
+  resolveEffectiveTheme,
   syncColorScheme,
+  syncPortalTheme,
+  trackAutoHideScrollbars,
+  trackInputModality,
   trackPosition,
 } from "@pretty-aui/core";
 
@@ -39,6 +48,237 @@ function pointerEvent(
 }
 
 describe("@pretty-aui/core layers, modal backdrop gestures & multi-document isolation", () => {
+  it("mirrors host class and data-theme changes from an initially unthemed ancestor", async () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    const trigger = host.appendChild(document.createElement("button"));
+    const portal = document.body.appendChild(document.createElement("aside"));
+    const handle = syncPortalTheme(trigger, portal);
+    try {
+      host.className = "theme-dark";
+      await Promise.resolve();
+      expect(portal.dataset["auiResolvedTheme"]).toBe("dark");
+      host.dataset["theme"] = "light";
+      await Promise.resolve();
+      expect(portal.dataset["auiResolvedTheme"]).toBe("light");
+    } finally {
+      handle.destroy();
+      host.remove();
+      portal.remove();
+    }
+  });
+
+  it("tracks host theme mutations directly on documentElement without self-triggering, mirrors class-based brand roles to nested portals, ignores unrelated custom properties, and restores only owned inline declarations", async () => {
+    const docEl = document.documentElement;
+    const changes: string[] = [];
+    const rootScheme = syncColorScheme({
+      root: docEl,
+      theme: "host",
+      onChange: (next) => changes.push(next),
+    });
+
+    const styleEl = document.head.appendChild(document.createElement("style"));
+    styleEl.textContent = `
+      .brand-ocean {
+        --aui-accent-brand: rgb(1, 2, 3);
+        --aui-surface-module: #f7f9fc;
+        --aui-other: 20px;
+      }
+      .brand-coral {
+        --aui-accent-brand: rgb(220, 40, 60);
+      }
+    `;
+
+    const container = document.body.appendChild(document.createElement("div"));
+    container.className = "brand-ocean";
+    container.style.setProperty("--aui-available-width", "320px");
+    container.style.setProperty("--aui-other", "20px");
+    const trigger1 = container.appendChild(document.createElement("button"));
+
+    const portal1 = document.body.appendChild(document.createElement("aside"));
+    portal1.style.setProperty("--aui-other", "15px");
+    portal1.style.setProperty("--aui-accent-brand", "#112233", "important");
+    portal1.style.setProperty("--aui-focus-ring", "#445566");
+
+    const trigger2 = portal1.appendChild(document.createElement("button"));
+    const portal2 = document.body.appendChild(document.createElement("aside"));
+
+    let sync1: ReturnType<typeof syncPortalTheme> | null = null;
+    let sync2: ReturnType<typeof syncPortalTheme> | null = null;
+
+    try {
+      expect(rootScheme.resolved).toBe("light");
+      expect(resolveEffectiveTheme(docEl)).toBe("light");
+
+      // External host mutations on documentElement itself update syncColorScheme
+      docEl.dataset["theme"] = "dark";
+      await Promise.resolve();
+      expect(rootScheme.resolved).toBe("dark");
+      expect(docEl.dataset["auiResolvedTheme"]).toBe("dark");
+      expect(resolveEffectiveTheme(docEl)).toBe("dark");
+      expect(changes).toEqual(["dark"]);
+
+      delete docEl.dataset["theme"];
+      await Promise.resolve();
+      expect(rootScheme.resolved).toBe("light");
+      expect(docEl.dataset["auiResolvedTheme"]).toBe("light");
+      expect(changes).toEqual(["dark", "light"]);
+
+      docEl.classList.add("dark");
+      await Promise.resolve();
+      expect(rootScheme.resolved).toBe("dark");
+      docEl.classList.remove("dark");
+      await Promise.resolve();
+      expect(rootScheme.resolved).toBe("light");
+
+      // Conflicting attributes on one element follow documented precedence
+      container.dataset["colorScheme"] = "dark";
+      container.dataset["theme"] = "light";
+      expect(resolveEffectiveTheme(trigger1)).toBe("light");
+      container.dataset["auiTheme"] = "dark";
+      expect(resolveEffectiveTheme(trigger1)).toBe("dark");
+
+      // Class-based brand roles mirror to body portal & nested portal, excluding unrelated geometry
+      container.style.setProperty("--aui-focus-ring", "#778899");
+      sync1 = syncPortalTheme(trigger1, portal1);
+      expect(portal1.dataset["auiResolvedTheme"]).toBe("dark");
+      expect(portal1.style.getPropertyValue("--aui-accent-brand")).toBe(
+        "rgb(1, 2, 3)",
+      );
+      expect(portal1.style.getPropertyPriority("--aui-accent-brand")).toBe("");
+      expect(portal1.style.getPropertyValue("--aui-surface-module")).toBe(
+        "#f7f9fc",
+      );
+      expect(portal1.style.getPropertyValue("--aui-focus-ring")).toBe(
+        "#778899",
+      );
+      expect(portal1.style.getPropertyValue("--aui-other")).toBe("15px");
+      expect(portal1.style.getPropertyValue("--aui-available-width")).toBe("");
+
+      sync2 = syncPortalTheme(trigger2, portal2);
+      expect(portal2.dataset["auiResolvedTheme"]).toBe("dark");
+      expect(portal2.style.getPropertyValue("--aui-accent-brand")).toBe(
+        "rgb(1, 2, 3)",
+      );
+
+      // Dynamic class update on ancestor updates open portal live
+      container.className = "brand-coral";
+      await Promise.resolve();
+      expect(portal1.style.getPropertyValue("--aui-accent-brand")).toBe(
+        "rgb(220, 40, 60)",
+      );
+      expect(portal1.style.getPropertyValue("--aui-surface-module")).toBe("");
+
+      // External caller taking ownership of --aui-focus-ring on portal1 is preserved on destroy()
+      portal1.style.setProperty("--aui-focus-ring", "#abcdef");
+
+      sync2.destroy();
+      sync2 = null;
+      expect(portal2.style.getPropertyValue("--aui-accent-brand")).toBe("");
+
+      sync1.destroy();
+      sync1 = null;
+      // Pre-existing --aui-other and !important --aui-accent-brand are restored; external --aui-focus-ring is kept
+      expect(portal1.style.getPropertyValue("--aui-other")).toBe("15px");
+      expect(portal1.style.getPropertyValue("--aui-accent-brand")).toBe(
+        "#112233",
+      );
+      expect(portal1.style.getPropertyPriority("--aui-accent-brand")).toBe(
+        "important",
+      );
+      expect(portal1.style.getPropertyValue("--aui-focus-ring")).toBe(
+        "#abcdef",
+      );
+    } finally {
+      sync2?.destroy();
+      sync1?.destroy();
+      rootScheme.destroy();
+      delete docEl.dataset["auiTheme"];
+      delete docEl.dataset["auiResolvedTheme"];
+      delete docEl.dataset["theme"];
+      docEl.classList.remove("dark");
+      styleEl.remove();
+      container.remove();
+      portal1.remove();
+      portal2.remove();
+    }
+  });
+
+  it("keeps moved content in the native dialog through beforetoggle and restores it synchronously", () => {
+    const dialog = document.createElement("dialog");
+    const content = document.createElement("nav");
+    const opener = document.createElement("button");
+    document.body.append(opener, content, dialog);
+    dialog.showModal = () => {
+      dialog.open = true;
+    };
+    dialog.close = () => {
+      dialog.dispatchEvent(new Event("beforetoggle"));
+      dialog.open = false;
+    };
+    const visibleAtClose = vi.fn(() => dialog.contains(content));
+    dialog.addEventListener("beforetoggle", visibleAtClose);
+    const handle = bindNativeDialog({ dialog, movableContent: content });
+    try {
+      handle.open(opener);
+      handle.close();
+      expect(visibleAtClose).toHaveReturnedWith(true);
+      expect(opener.nextElementSibling).toBe(content);
+      expect(document.activeElement).toBe(opener);
+    } finally {
+      handle.destroy();
+      opener.remove();
+      content.remove();
+      dialog.remove();
+    }
+  });
+  it("renews the timeout for a repeated notice without losing pointer pause", () => {
+    vi.useFakeTimers();
+    const surface = document.createElement("div");
+    const dismiss = vi.fn();
+    const timer = createNoticeTimer({
+      surface,
+      durationMs: 3000,
+      onDismiss: dismiss,
+    });
+    try {
+      vi.advanceTimersByTime(2500);
+      surface.dispatchEvent(new Event("pointerenter"));
+      timer.reset();
+      vi.advanceTimersByTime(5000);
+      expect(dismiss).not.toHaveBeenCalled();
+      surface.dispatchEvent(new Event("pointerleave"));
+      vi.advanceTimersByTime(2999);
+      expect(dismiss).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(dismiss).toHaveBeenCalledOnce();
+    } finally {
+      timer.destroy();
+      vi.useRealTimers();
+    }
+  });
+  it("keeps a scrollbar visible until the last activity without scheduling a timer per event", () => {
+    vi.useFakeTimers();
+    const schedule = vi.spyOn(globalThis, "setTimeout");
+    const container = document.createElement("div");
+    const handle = trackAutoHideScrollbars({ container, idleMs: 100 });
+    try {
+      for (let i = 0; i < 50; i++) handle.reveal();
+      expect(schedule).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(60);
+      container.dispatchEvent(new Event("scroll"));
+      vi.advanceTimersByTime(50);
+      expect(container.dataset.scrolling).toBe("true");
+      vi.advanceTimersByTime(50);
+      expect(container.dataset.scrolling).toBeUndefined();
+      handle.destroy();
+      handle.reveal();
+      expect(container.dataset.scrolling).toBeUndefined();
+    } finally {
+      handle.destroy();
+      schedule.mockRestore();
+      vi.useRealTimers();
+    }
+  });
   it("isolates layer stacks per ownerDocument and detaches listeners when empty", () => {
     const docA = document;
     const docB = document.implementation.createHTMLDocument("iframe-doc");
@@ -749,6 +989,7 @@ describe("@pretty-aui/core focus Tab modes, dialog restoration & positioning", (
           "style",
           "data-aui-theme",
           "data-theme",
+          "data-aui-resolved-theme",
           "data-color-scheme",
         ],
       }),
@@ -808,4 +1049,476 @@ describe("@pretty-aui/core focus Tab modes, dialog restoration & positioning", (
     anchorEl.remove();
     floatEl.remove();
   });
+
+  it("focuses visible enabled [autofocus] via @pretty-aui/core/native-dialog, falls back when initialFocus returns null, and closes on Escape even with an open disclosure", () => {
+    const dlg = document.createElement("dialog");
+    const closeBtn = document.createElement("button");
+    closeBtn.textContent = "Close";
+    const disabledAuto = document.createElement("input");
+    disabledAuto.setAttribute("autofocus", "");
+    disabledAuto.disabled = true;
+    const searchInput = document.createElement("input");
+    searchInput.setAttribute("autofocus", "");
+    const discTrigger = document.createElement("button");
+    const discPanel = document.createElement("div");
+    const opener = document.createElement("button");
+    dlg.append(closeBtn, disabledAuto, searchInput, discTrigger, discPanel);
+    document.body.append(opener, dlg);
+    dlg.showModal = () => {
+      dlg.open = true;
+    };
+    dlg.close = () => {
+      dlg.open = false;
+    };
+    const disc = bindDisclosureBehavior({
+      trigger: discTrigger,
+      panel: discPanel,
+      defaultOpen: true,
+    });
+    const dlgHandle = bindNativeDialogDirect({
+      dialog: dlg,
+      initialFocus: () => null,
+    });
+    try {
+      dlgHandle.open(opener);
+      expect(document.activeElement).toBe(searchInput);
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      expect(dlgHandle.isOpen).toBe(false);
+      expect(document.activeElement).toBe(opener);
+    } finally {
+      disc.destroy();
+      dlgHandle.destroy();
+      opener.remove();
+      dlg.remove();
+    }
+  });
+
+  it("listens on window for documentElement auto-hide scrollbars", () => {
+    vi.useFakeTimers();
+    const rootScroll = trackAutoHideScrollbars({
+      container: document.documentElement,
+      idleMs: 200,
+    });
+    try {
+      window.dispatchEvent(new Event("scroll"));
+      expect(document.documentElement.dataset["scrolling"]).toBe("true");
+      vi.advanceTimersByTime(250);
+      expect(document.documentElement.dataset["scrolling"]).toBeUndefined();
+    } finally {
+      rootScroll.destroy();
+      vi.useRealTimers();
+    }
+  });
+
+  it("applies synchronously on document scroll, ignores scroll inside floating, respects observeMutations: false, and tracks multi-frame movement until settled", () => {
+    const sibling = document.createElement("div");
+    const anchor = document.createElement("button");
+    const floating = document.createElement("div");
+    const innerScroll = document.createElement("div");
+    floating.appendChild(innerScroll);
+    document.body.append(sibling, anchor, floating);
+
+    let anchorY = 40;
+    let anchorReads = 0;
+    anchor.getBoundingClientRect = () => {
+      anchorReads += 1;
+      return {
+        x: 20,
+        y: anchorY,
+        left: 20,
+        top: anchorY,
+        right: 100,
+        bottom: anchorY + 30,
+        width: 80,
+        height: 30,
+        toJSON: () => ({}),
+      } as DOMRect;
+    };
+    floating.getBoundingClientRect = () =>
+      ({
+        x: 0,
+        y: 0,
+        left: 0,
+        top: 0,
+        right: 120,
+        bottom: 60,
+        width: 120,
+        height: 60,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    const rafQueue: FrameRequestCallback[] = [];
+    const origRaf = window.requestAnimationFrame;
+    const origCaf = window.cancelAnimationFrame;
+    window.requestAnimationFrame = (cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    };
+    window.cancelAnimationFrame = () => {};
+
+    const updates: number[] = [];
+    const tracker = trackPosition({
+      anchor,
+      floating,
+      observeMutations: false,
+      onUpdate: (r) => updates.push(r.y),
+    });
+    try {
+      expect(updates).toEqual([76]);
+      const readsAfterMount = anchorReads;
+
+      // Scroll inside floating is ignored (no read, no update)
+      innerScroll.dispatchEvent(new Event("scroll", { bubbles: false }));
+      expect(anchorReads).toBe(readsAfterMount);
+
+      // Document scroll updates synchronously (zero stale frame!)
+      anchorY = 120;
+      document.dispatchEvent(new Event("scroll"));
+      expect(updates.at(-1)).toBe(156);
+
+      // Follow loop keeps tracking multi-frame geometry movement (e.g. CSS transition) until settled
+      anchorY = 180;
+      rafQueue.shift()?.(16);
+      expect(updates.at(-1)).toBe(216);
+      anchorY = 220;
+      rafQueue.shift()?.(32);
+      expect(updates.at(-1)).toBe(256);
+      // Two still frames stop scheduling further rAF callbacks
+      rafQueue.shift()?.(48);
+      rafQueue.shift()?.(64);
+      expect(rafQueue).toHaveLength(0);
+    } finally {
+      tracker.destroy();
+      window.requestAnimationFrame = origRaf;
+      window.cancelAnimationFrame = origCaf;
+      sibling.remove();
+      anchor.remove();
+      floating.remove();
+    }
+  });
+
+  it("tracks input modality, suppresses programmatic focus rings, mirrors nested light-in-dark portal themes, promotes coarse-pointer menus to sheets, and preserves prepend scroll anchors", () => {
+    document.documentElement.dataset["colorScheme"] = "dark";
+    const lightPanel = document.createElement("div");
+    lightPanel.dataset["auiTheme"] = "light";
+    lightPanel.style.setProperty("--aui-accent-brand", "#234b73");
+    const trigger = document.createElement("button");
+    lightPanel.appendChild(trigger);
+    const portal = document.createElement("div");
+    document.body.append(lightPanel, portal);
+
+    expect(resolveEffectiveTheme(document.body)).toBe("dark");
+    expect(resolveEffectiveTheme(trigger)).toBe("light");
+
+    const portalSync = syncPortalTheme(trigger, portal);
+    expect(portal.dataset["auiResolvedTheme"]).toBe("light");
+    expect(portal.style.getPropertyValue("--aui-accent-brand")).toBe("#234b73");
+    portalSync.destroy();
+    expect(portal.hasAttribute("data-aui-resolved-theme")).toBe(false);
+    expect(portal.style.getPropertyValue("--aui-accent-brand")).toBe("");
+
+    // Input modality & focusWithoutRing
+    const mod = trackInputModality(document);
+    focusWithoutRing(trigger);
+    expect(trigger.dataset["auiProgrammaticFocus"]).toBe("true");
+    expect(mod.modality).toBe("pointer");
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Tab", bubbles: true }),
+    );
+    expect(trigger.dataset["auiProgrammaticFocus"]).toBeUndefined();
+    expect(mod.modality).toBe("keyboard");
+    mod.destroy();
+
+    // Coarse-pointer menu promotes to modal bottom sheet
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = ((q: string) => ({
+      matches: q.includes("pointer: coarse"),
+      media: q,
+      onchange: null,
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      dispatchEvent: () => false,
+    })) as typeof window.matchMedia;
+    const menu = document.createElement("div");
+    menu.hidden = true;
+    const item1 = document.createElement("button");
+    item1.setAttribute("role", "menuitem");
+    item1.textContent = "Edit";
+    const item2 = document.createElement("button");
+    item2.setAttribute("role", "menuitem");
+    item2.textContent = "Duplicate";
+    menu.append(item1, item2);
+    document.body.appendChild(menu);
+
+    const outsideButton = document.createElement("button");
+    document.body.appendChild(outsideButton);
+
+    const menuHandle = bindMenuBehavior({ trigger, menu });
+    menuHandle.open();
+    expect(menu.dataset["presentation"]).toBe("sheet");
+    expect(menu.dataset["auiResolvedTheme"]).toBe("light");
+    // Sheet Tab must cycle inside modal trap rather than closing, and outside focusin must snap back inside the sheet!
+    item2.focus();
+    menu.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Tab", bubbles: true }),
+    );
+    expect(menuHandle.isOpen).toBe(true);
+    expect(document.activeElement).toBe(item2);
+    outsideButton.focus();
+    expect(menu.contains(document.activeElement)).toBe(true);
+    menuHandle.close();
+    menuHandle.destroy();
+    outsideButton.remove();
+    window.matchMedia = origMatchMedia;
+
+    // Explicit theme boundary (`data-theme` / `.dark` class) on portal or sibling source is honored and restored on destroy
+    const darkTrigger = document.createElement("button");
+    darkTrigger.dataset["theme"] = "dark";
+    const siblingPortal = document.createElement("div");
+    document.body.append(darkTrigger, siblingPortal);
+    const siblingSync = syncPortalTheme(darkTrigger, siblingPortal);
+    expect(siblingPortal.dataset["auiResolvedTheme"]).toBe("dark");
+    siblingSync.destroy();
+    expect(siblingPortal.hasAttribute("data-aui-resolved-theme")).toBe(false);
+    siblingPortal.remove();
+
+    const explicitLightDrawer = document.createElement("aside");
+    explicitLightDrawer.dataset["theme"] = "light";
+    document.body.appendChild(explicitLightDrawer);
+    const explicitSync = syncPortalTheme(darkTrigger, explicitLightDrawer);
+    expect(explicitLightDrawer.dataset["auiResolvedTheme"]).toBe("light");
+    explicitSync.destroy();
+    expect(explicitLightDrawer.hasAttribute("data-aui-resolved-theme")).toBe(
+      false,
+    );
+    darkTrigger.remove();
+    explicitLightDrawer.remove();
+
+    // StreamScroller edge flags (no TDZ onEdgeChange during construction) & prepend scroll anchor restoration preserving unpinned state
+    const viewport = document.createElement("div");
+    const content = document.createElement("div");
+    const msg1 = document.createElement("div");
+    viewport.appendChild(content);
+    content.appendChild(msg1);
+    document.body.appendChild(viewport);
+    let scrollHeight = 500;
+    Object.defineProperty(viewport, "clientHeight", {
+      configurable: true,
+      get: () => 200,
+    });
+    Object.defineProperty(viewport, "scrollHeight", {
+      configurable: true,
+      get: () => scrollHeight,
+    });
+    viewport.scrollTop = 100;
+    const scroller = createStreamScroller({
+      viewport,
+      content,
+      initialPinned: false,
+      onEdgeChange() {
+        // Must never execute synchronously before scroller binding initializes
+        expect(scroller).toBeDefined();
+      },
+    });
+    viewport.dispatchEvent(new Event("scroll"));
+    expect(scroller.canScrollUp()).toBe(true);
+    expect(scroller.canScrollDown()).toBe(true);
+    expect(scroller.isPinned()).toBe(false);
+
+    // Prepend 180px above when element fallback uses scrollHeight delta; post-restore scroll event MUST keep unpinned state!
+    msg1.remove();
+    const anchorSnap = scroller.capturePrependAnchor();
+    scrollHeight = 680;
+    scroller.restorePrependAnchor(anchorSnap);
+    expect(viewport.scrollTop).toBe(280);
+    viewport.dispatchEvent(new Event("scroll"));
+    expect(scroller.isPinned()).toBe(false);
+
+    // Smooth pinToBottom keeps pinned=true across intermediate smooth-scroll frames and unpins on user wheel + upward scroll
+    viewport.scrollTo = (() => {
+      // Simulated async smooth animation: first frame only moves from 280 -> 340 (still far from 480)
+      viewport.scrollTop = 340;
+      viewport.dispatchEvent(new Event("scroll"));
+    }) as typeof viewport.scrollTo;
+    scroller.pinToBottom("smooth");
+    expect(scroller.isPinned()).toBe(true);
+    viewport.scrollTop = 400;
+    viewport.dispatchEvent(new Event("scroll"));
+    expect(scroller.isPinned()).toBe(true);
+    // User wheel interrupts smooth pin
+    viewport.dispatchEvent(new Event("wheel"));
+    viewport.scrollTop = 300;
+    viewport.dispatchEvent(new Event("scroll"));
+    expect(scroller.isPinned()).toBe(false);
+
+    // Unpinned notifyContentGrew() coalesces layout reads to requestAnimationFrame instead of synchronous reflow
+    let scrollHeightReads = 0;
+    Object.defineProperty(viewport, "scrollHeight", {
+      configurable: true,
+      get: () => {
+        scrollHeightReads += 1;
+        return scrollHeight;
+      },
+    });
+    const origRaf = window.requestAnimationFrame;
+    const queuedFrames: FrameRequestCallback[] = [];
+    window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      queuedFrames.push(cb);
+      return queuedFrames.length;
+    }) as typeof window.requestAnimationFrame;
+    try {
+      scrollHeightReads = 0;
+      scroller.notifyContentGrew();
+      scroller.notifyContentGrew();
+      expect(scrollHeightReads).toBe(0);
+      expect(queuedFrames).toHaveLength(1);
+      queuedFrames[0]!(16);
+      expect(scrollHeightReads).toBeGreaterThan(0);
+    } finally {
+      window.requestAnimationFrame = origRaf;
+    }
+    scroller.destroy();
+
+    // Diagonal pointer corridor
+    let exited = 0;
+    const corridor = createPointerCorridor({
+      anchor: trigger,
+      floating: portal,
+      graceMs: 60,
+      onExit: () => {
+        exited += 1;
+      },
+    });
+    expect(exited).toBe(0);
+    corridor.destroy();
+
+    delete document.documentElement.dataset["colorScheme"];
+    lightPanel.remove();
+    portal.remove();
+    menu.remove();
+    viewport.remove();
+  });
+
+  it("repositions popovers on sibling layout mutations even when ResizeObserver exists, reacts to live dir flips, and stops writing styles after destroy()", async () => {
+    const origRODesc = Object.getOwnPropertyDescriptor(
+      window,
+      "ResizeObserver",
+    );
+    const origRaf = window.requestAnimationFrame;
+    class StubResizeObserver {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    Object.defineProperty(window, "ResizeObserver", {
+      configurable: true,
+      writable: true,
+      value: StubResizeObserver,
+    });
+    window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      cb(16);
+      return 1;
+    }) as typeof window.requestAnimationFrame;
+
+    const host = document.createElement("div");
+    const sibling = document.createElement("div");
+    const anchor = document.createElement("button");
+    const surface = document.createElement("div");
+    surface.hidden = true;
+    host.append(sibling, anchor);
+    document.body.append(host, surface);
+
+    let anchorY = 40;
+    anchor.getBoundingClientRect = () =>
+      ({
+        left: 100,
+        top: anchorY,
+        right: 180,
+        bottom: anchorY + 30,
+        width: 80,
+        height: 30,
+        x: 100,
+        y: anchorY,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    surface.getBoundingClientRect = () =>
+      ({
+        left: 0,
+        top: 0,
+        right: 60,
+        bottom: 40,
+        width: 60,
+        height: 40,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    try {
+      const pop = bindPopoverBehavior({
+        trigger: anchor,
+        surface,
+        side: "inline-end",
+      });
+      pop.open();
+      expect(surface.style.top).toBe("40px");
+      expect(surface.style.left).toBe("186px");
+
+      // Sibling expands without anchor resizing -> MutationObserver must still wake popover when ResizeObserver exists
+      anchorY = 160;
+      sibling.classList.add("expanded");
+      await Promise.resolve();
+      expect(surface.style.top).toBe("160px");
+
+      // Live dir="rtl" attribute flip re-evaluates logical inline-end to the left of anchor
+      host.setAttribute("dir", "rtl");
+      await Promise.resolve();
+      expect(surface.style.left).toBe("34px");
+      pop.destroy();
+
+      // Destroyed PositionTracker.updateNow() must not mutate floating DOM styles
+      const direct = trackPosition({
+        anchor,
+        floating: surface,
+        side: "bottom",
+      });
+      direct.destroy();
+      surface.style.top = "999px";
+      anchorY = 220;
+      direct.updateNow();
+      expect(surface.style.top).toBe("999px");
+    } finally {
+      if (origRODesc) {
+        Object.defineProperty(window, "ResizeObserver", origRODesc);
+      } else {
+        Reflect.deleteProperty(window, "ResizeObserver");
+      }
+      window.requestAnimationFrame = origRaf;
+      host.remove();
+      surface.remove();
+    }
+  });
+});
+
+it("preserves focus when removing and inserting siblings around a retained control", () => {
+  const parent = document.body.appendChild(document.createElement("div"));
+  const remove = document.createElement("button");
+  const keep = document.createElement("button");
+  const added = document.createElement("button");
+  parent.append(remove, keep);
+  keep.focus();
+  reconcileChildren(parent, [keep, added]);
+  expect(document.activeElement).toBe(keep);
+  reconcileChildren(parent, [remove, keep]);
+  expect([...parent.children]).toEqual([remove, keep]);
+  expect(document.activeElement).toBe(keep);
+  parent.remove();
 });

@@ -6,7 +6,7 @@ import {
   setCssVar,
   setInlineStyle,
   type Destroyable,
-} from "./dom.js";
+} from "./dom-base.js";
 
 export type LogicalSide =
   "top" | "bottom" | "left" | "right" | "inline-start" | "inline-end";
@@ -138,6 +138,7 @@ export interface TrackPositionOptions {
   alignOffset?: number;
   collisionPadding?: number;
   avoidCollisions?: boolean;
+  observeMutations?: boolean;
   onUpdate?: (result: PlacementResult) => void;
 }
 
@@ -154,8 +155,12 @@ export function trackPosition(options: TrackPositionOptions): PositionTracker {
   let rafId: number | null = null;
   let still = 0;
   let lastSig = "";
+  let lastRes: PlacementResult | null = null;
 
   const apply = (): { res: PlacementResult; moved: boolean } => {
+    const dir = getEffectiveDirection(
+      typeof options.anchor === "function" ? floating : options.anchor,
+    );
     const aRect =
       typeof options.anchor === "function"
         ? options.anchor()
@@ -180,9 +185,6 @@ export function trackPosition(options: TrackPositionOptions): PositionTracker {
             width: de?.clientWidth || win.innerWidth || 1024,
             height: de?.clientHeight || win.innerHeight || 768,
           };
-    const dir = getEffectiveDirection(
-      typeof options.anchor === "function" ? floating : options.anchor,
-    );
     const res = computePlacement({
       ...options,
       anchor: aRect,
@@ -193,6 +195,10 @@ export function trackPosition(options: TrackPositionOptions): PositionTracker {
       boundary,
       dir,
     });
+    lastRes = res;
+    if (bag.isDestroyed) {
+      return { res, moved: false };
+    }
     const sig = `${aRect.x},${aRect.y}|${res.x},${res.y},${res.side},${res.availableWidth},${res.availableHeight}`;
     const moved = sig !== lastSig;
     if (moved) {
@@ -209,37 +215,70 @@ export function trackPosition(options: TrackPositionOptions): PositionTracker {
     return { res, moved };
   };
 
+  const scheduleTick = (): void => {
+    let ranSync = false;
+    const id = win.requestAnimationFrame(() => {
+      ranSync = true;
+      tick();
+    });
+    if (!ranSync) {
+      rafId = id;
+    }
+  };
+
   const tick = (): void => {
     rafId = null;
     if (bag.isDestroyed) return;
     still = apply().moved ? 0 : still + 1;
-    if (still < 3) rafId = win.requestAnimationFrame(tick);
-  };
-
-  const wake = (): void => {
-    if (bag.isDestroyed) return;
-    still = 0;
-    apply();
-    if (rafId === null && typeof win.requestAnimationFrame === "function") {
-      rafId = win.requestAnimationFrame(tick);
+    if (still < 2 && typeof win.requestAnimationFrame === "function") {
+      scheduleTick();
     }
   };
 
+  const scheduleFollow = (): void => {
+    if (bag.isDestroyed) return;
+    still = 0;
+    if (typeof win.requestAnimationFrame !== "function") {
+      apply();
+      return;
+    }
+    if (rafId === null) {
+      scheduleTick();
+    }
+  };
+
+  const syncWake = (): void => {
+    if (bag.isDestroyed) return;
+    apply();
+    scheduleFollow();
+  };
+
   apply();
-  bag.listen(doc, "scroll", wake, { capture: true, passive: true });
-  bag.listen(win, "resize", wake, { passive: true });
+  bag.listen(
+    doc,
+    "scroll",
+    (ev: Event) => {
+      if (ev.target instanceof Node && floating.contains(ev.target)) return;
+      syncWake();
+    },
+    { capture: true, passive: true },
+  );
+  bag.listen(win, "resize", scheduleFollow, { passive: true });
   if (win.visualViewport) {
-    bag.listen(win.visualViewport, "resize", wake, { passive: true });
-    bag.listen(win.visualViewport, "scroll", wake, { passive: true });
+    bag.listen(win.visualViewport, "resize", scheduleFollow, { passive: true });
+    bag.listen(win.visualViewport, "scroll", syncWake, { passive: true });
   }
-  if (typeof ResizeObserver !== "undefined") {
-    const ro = new ResizeObserver(wake);
+  if (typeof win.ResizeObserver === "function") {
+    const ro = new win.ResizeObserver(scheduleFollow);
     ro.observe(floating);
-    if (typeof options.anchor !== "function") ro.observe(options.anchor);
+    if (typeof options.anchor !== "function") {
+      ro.observe(options.anchor);
+    }
     bag.add(() => ro.disconnect());
   }
   if (
-    typeof MutationObserver !== "undefined" &&
+    options.observeMutations !== false &&
+    typeof win.MutationObserver === "function" &&
     typeof options.anchor !== "function"
   ) {
     const rootNode = options.anchor.getRootNode();
@@ -248,15 +287,16 @@ export function trackPosition(options: TrackPositionOptions): PositionTracker {
         ? rootNode
         : (doc.body ?? doc.documentElement);
     if (observeRoot) {
-      const mo = new MutationObserver((records) => {
+      const mo = new win.MutationObserver((records) => {
+        if (rafId !== null || bag.isDestroyed) return;
         if (records.every((r) => floating.contains(r.target))) return;
-        wake();
+        scheduleFollow();
       });
       mo.observe(observeRoot, {
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ["class", "style", "hidden", "open"],
+        attributeFilter: ["class", "style", "hidden", "open", "dir"],
       });
       bag.add(() => mo.disconnect());
     }
@@ -266,8 +306,145 @@ export function trackPosition(options: TrackPositionOptions): PositionTracker {
   });
 
   return {
-    updateNow: () => apply().res,
-    wake,
+    updateNow: () => (bag.isDestroyed && lastRes ? lastRes : apply().res),
+    wake: scheduleFollow,
+    destroy: () => bag.destroy(),
+  };
+}
+
+export interface PointerCorridorOptions {
+  readonly anchor: HTMLElement;
+  readonly floating: HTMLElement;
+  readonly graceMs?: number;
+  readonly paddingPx?: number;
+  readonly onExit: () => void;
+}
+
+export interface PointerCorridorHandle extends Destroyable {
+  cancel(): void;
+}
+
+function pointInTriangle(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+): boolean {
+  const d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by);
+  const d2 = (px - cx) * (by - cy) - (bx - cx) * (py - cy);
+  const d3 = (px - ax) * (cy - ay) - (cx - ax) * (py - ay);
+  const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
+  const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
+  return !(hasNeg && hasPos);
+}
+
+/**
+ * Diagonal safe-triangle pointer corridor between an anchor/rail and a floating surface.
+ * Attaches a `pointermove` listener ONLY during the active handoff window after leaving `anchor`,
+ * detaching immediately once the pointer enters `floating` or leaves the corridor.
+ */
+export function createPointerCorridor(
+  options: PointerCorridorOptions,
+): PointerCorridorHandle {
+  const { anchor, floating, onExit } = options;
+  const graceMs = Math.max(40, options.graceMs ?? 180);
+  const pad = Math.max(0, options.paddingPx ?? 10);
+  const doc = getOwnerDocument(floating);
+  const bag = createDisposeBag();
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let stopMove: (() => void) | null = null;
+  let handoffRect: DOMRect | null = null;
+  let exitX = 0;
+  let exitY = 0;
+
+  const cancel = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (stopMove) {
+      stopMove();
+      stopMove = null;
+    }
+    handoffRect = null;
+  };
+
+  const armExpiry = () => {
+    if (timer !== null) clearTimeout(timer);
+    timer = setTimeout(() => {
+      cancel();
+      if (!bag.isDestroyed) onExit();
+    }, graceMs);
+  };
+
+  const isInsideCorridor = (x: number, y: number): boolean => {
+    const r = handoffRect ?? floating.getBoundingClientRect();
+    if (r.width <= 0 && r.height <= 0) return false;
+    const left = r.left - pad;
+    const right = r.right + pad;
+    const top = r.top - pad;
+    const bottom = r.bottom + pad;
+    if (x >= left && x <= right && y >= top && y <= bottom) return true;
+    return (
+      pointInTriangle(x, y, exitX, exitY, left, top, left, bottom) ||
+      pointInTriangle(x, y, exitX, exitY, right, top, right, bottom) ||
+      pointInTriangle(x, y, exitX, exitY, left, top, right, top) ||
+      pointInTriangle(x, y, exitX, exitY, left, bottom, right, bottom)
+    );
+  };
+
+  const beginHandoff = (ev: PointerEvent) => {
+    if (ev.pointerType === "touch") return;
+    if (
+      ev.relatedTarget instanceof Node &&
+      (anchor.contains(ev.relatedTarget) || floating.contains(ev.relatedTarget))
+    ) {
+      cancel();
+      return;
+    }
+    exitX = ev.clientX;
+    exitY = ev.clientY;
+    cancel();
+    handoffRect = floating.getBoundingClientRect();
+    armExpiry();
+    const onMove = (moveEv: PointerEvent) => {
+      if (
+        moveEv.target instanceof Node &&
+        (anchor.contains(moveEv.target) || floating.contains(moveEv.target))
+      ) {
+        cancel();
+        return;
+      }
+      if (!isInsideCorridor(moveEv.clientX, moveEv.clientY)) {
+        cancel();
+        if (!bag.isDestroyed) onExit();
+      }
+    };
+    doc.addEventListener("pointermove", onMove, { passive: true });
+    stopMove = () => doc.removeEventListener("pointermove", onMove);
+  };
+
+  bag.listen(anchor, "pointerenter", cancel);
+  bag.listen(floating, "pointerenter", cancel);
+  bag.listen(anchor, "pointerleave", beginHandoff);
+  bag.listen(floating, "pointerleave", (ev: PointerEvent) => {
+    if (ev.pointerType === "touch") return;
+    if (ev.relatedTarget instanceof Node && anchor.contains(ev.relatedTarget)) {
+      cancel();
+      return;
+    }
+    cancel();
+    armExpiry();
+  });
+  bag.add(cancel);
+
+  return {
+    cancel,
     destroy: () => bag.destroy(),
   };
 }

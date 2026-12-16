@@ -1,29 +1,48 @@
 import {
   createDisposeBag,
   getOwnerDocument,
+  getOwnerWindow,
+  isCoarsePointer,
   isComposingKeyEvent,
-  isHtmlElement,
+  setInlineStyle,
   type Destroyable,
   type DisposeBag,
-} from "./dom.js";
+} from "./dom-base.js";
+import { syncPortalTheme } from "./portal-theme.js";
 import {
   createFocusController,
   createRovingFocus,
   type FocusController,
   type FocusTabMode,
 } from "./focus.js";
+import { registerLayer, type LayerHandle } from "./layers.js";
 import {
-  registerLayer,
-  type LayerDismissReason,
-  type LayerHandle,
-} from "./layers.js";
+  bindNativeDialog,
+  createDialogContentSlot,
+  type DialogBehaviorHandle,
+  type NativeDialogBehaviorOptions,
+  type OverlayCloseReason,
+} from "./native-dialog.js";
 import {
+  createPointerCorridor,
   trackPosition,
   type LogicalSide,
   type PlacementAlign,
+  type PointerCorridorHandle,
+  type PointerCorridorOptions,
   type PositionTracker,
 } from "./position.js";
 import { lockScrollContainer } from "./scrollbar.js";
+
+export {
+  bindNativeDialog,
+  createPointerCorridor,
+  type DialogBehaviorHandle,
+  type NativeDialogBehaviorOptions,
+  type OverlayCloseReason,
+  type PointerCorridorHandle,
+  type PointerCorridorOptions,
+};
 
 const modalStacks = /* @__PURE__ */ new WeakMap<Document, FocusController[]>();
 
@@ -47,13 +66,6 @@ function pushModalFocus(doc: Document, focus: FocusController): () => void {
   };
 }
 
-export type OverlayCloseReason =
-  | LayerDismissReason
-  | "close-button"
-  | "trigger-toggle"
-  | "selection"
-  | "tab-exit";
-
 export interface DialogBehaviorOptions {
   dialog: HTMLElement;
   backdrop?: HTMLElement | null;
@@ -69,240 +81,6 @@ export interface DialogBehaviorOptions {
   initialFocus?: HTMLElement | (() => HTMLElement | null) | "none" | null;
   finalFocus?: HTMLElement | (() => HTMLElement | null) | null;
   onOpenChange?: (open: boolean, reason?: OverlayCloseReason) => void;
-}
-
-export interface DialogBehaviorHandle extends Destroyable {
-  readonly isOpen: boolean;
-  open(opener?: HTMLElement | null): void;
-  close(reason?: OverlayCloseReason): void;
-  restoreMovableContent(): void;
-}
-
-export interface NativeDialogBehaviorOptions {
-  dialog: HTMLDialogElement;
-  contentHost?: HTMLElement | null;
-  template?: HTMLTemplateElement | null;
-  movableContent?: HTMLElement | null;
-  triggers?: readonly HTMLElement[];
-  closeButtons?: readonly HTMLElement[];
-  modal?: boolean;
-  closeOnEscape?: boolean;
-  closeOnBackdrop?: boolean;
-  onOpenChange?: (open: boolean, reason?: OverlayCloseReason) => void;
-}
-
-const nativeDialogStacks = /* @__PURE__ */ new WeakMap<
-  Document,
-  HTMLDialogElement[]
->();
-
-function pushNativeDialog(
-  doc: Document,
-  dialog: HTMLDialogElement,
-): () => void {
-  let stack = nativeDialogStacks.get(doc);
-  if (!stack) {
-    stack = [];
-    nativeDialogStacks.set(doc, stack);
-  }
-  const existingIdx = stack.indexOf(dialog);
-  if (existingIdx !== -1) {
-    stack.splice(existingIdx, 1);
-  }
-  stack.push(dialog);
-  return () => {
-    const current = nativeDialogStacks.get(doc);
-    if (!current) return;
-    const idx = current.indexOf(dialog);
-    if (idx !== -1) current.splice(idx, 1);
-  };
-}
-
-function isTopNativeDialog(doc: Document, dialog: HTMLDialogElement): boolean {
-  const stack = nativeDialogStacks.get(doc);
-  return Boolean(stack && stack[stack.length - 1] === dialog);
-}
-
-/**
- * Lightweight native `<dialog>` binder leveraging browser top-layer modal focus trapping
- * while coordinating nested layer Escape, press+release backdrop dismissal, and movable content restoration.
- */
-export function bindNativeDialog(
-  options: NativeDialogBehaviorOptions,
-): DialogBehaviorHandle {
-  const {
-    dialog,
-    triggers = [],
-    closeButtons = [],
-    movableContent,
-    contentHost,
-    template,
-    modal = true,
-    closeOnBackdrop = true,
-    closeOnEscape = true,
-    onOpenChange,
-  } = options;
-  const doc = getOwnerDocument(dialog);
-  const bag = createDisposeBag();
-  const preventScrollFocus = { preventScroll: true };
-
-  let session: DisposeBag | null = null;
-  let isOpen = dialog.open;
-  let hydrated = false;
-  let placeholder: Comment | null = null;
-
-  const syncExpandedState = (expanded: boolean, updateDataset = true) => {
-    const value = String(expanded);
-    if (updateDataset) dialog.dataset["open"] = value;
-    for (const trigger of triggers) {
-      trigger.setAttribute("aria-expanded", value);
-    }
-  };
-
-  const restoreMovableContent = () => {
-    if (movableContent && placeholder?.parentNode) {
-      placeholder.parentNode.insertBefore(movableContent, placeholder);
-      placeholder.remove();
-    }
-    placeholder = null;
-  };
-
-  const closeImpl = (reason: OverlayCloseReason, emit = true) => {
-    if (!isOpen) return;
-    isOpen = false;
-    restoreMovableContent();
-    session?.destroy();
-    session = null;
-    if (dialog.open) dialog.close();
-    dialog.returnValue = "";
-    syncExpandedState(false);
-    if (emit) onOpenChange?.(false, reason);
-  };
-
-  const open = (opener?: HTMLElement | null) => {
-    if (isOpen || bag.isDestroyed) return;
-    isOpen = true;
-    const previousActiveElement = isHtmlElement(doc.activeElement)
-      ? doc.activeElement
-      : null;
-    const openSession = (session = createDisposeBag());
-    openSession.add(pushNativeDialog(doc, dialog));
-
-    const host = contentHost ?? dialog;
-    if (template && !hydrated) {
-      hydrated = true;
-      host.append(template.content.cloneNode(true));
-    }
-    if (
-      movableContent &&
-      !placeholder &&
-      movableContent.parentNode &&
-      !host.contains(movableContent)
-    ) {
-      placeholder = doc.createComment("aui-dialog-placeholder");
-      movableContent.parentNode.insertBefore(placeholder, movableContent);
-      host.append(movableContent);
-    }
-
-    dialog.hidden = false;
-    syncExpandedState(true);
-    if (!dialog.open) {
-      if (modal) dialog.showModal?.();
-      else dialog.show?.();
-      if (!dialog.open) dialog.setAttribute("open", "");
-    }
-
-    let armedPointerId: number | null = null;
-    const isOutsideDialog = (event: PointerEvent): boolean => {
-      const rect = dialog.getBoundingClientRect();
-      return (
-        (rect.width > 0 || rect.height > 0) &&
-        (event.clientX < rect.left ||
-          event.clientX > rect.right ||
-          event.clientY < rect.top ||
-          event.clientY > rect.bottom)
-      );
-    };
-    if (closeOnBackdrop) {
-      openSession.listen(dialog, "pointerdown", (event: PointerEvent) => {
-        armedPointerId =
-          isTopNativeDialog(doc, dialog) &&
-          event.button === 0 &&
-          event.isPrimary !== false &&
-          event.target === dialog &&
-          isOutsideDialog(event)
-            ? event.pointerId
-            : null;
-      });
-      openSession.listen(dialog, "pointerup", (event: PointerEvent) => {
-        if (armedPointerId === event.pointerId && isOutsideDialog(event)) {
-          closeImpl("backdrop");
-        }
-        armedPointerId = null;
-      });
-      openSession.listen(dialog, "pointercancel", () => {
-        armedPointerId = null;
-      });
-    }
-    if (closeOnEscape) {
-      openSession.listen(
-        doc,
-        "keydown",
-        (event: KeyboardEvent) => {
-          if (
-            event.key === "Escape" &&
-            !event.defaultPrevented &&
-            !isComposingKeyEvent(event) &&
-            isTopNativeDialog(doc, dialog) &&
-            !dialog.querySelector("[data-open='true']")
-          ) {
-            event.preventDefault();
-            event.stopPropagation();
-            closeImpl("escape");
-          }
-        },
-        true,
-      );
-    }
-    openSession.add(() => {
-      const target = opener ?? previousActiveElement;
-      if (target?.isConnected) target.focus(preventScrollFocus);
-    });
-    dialog
-      .querySelector<HTMLElement>(
-        "[autofocus],button:not(:disabled),input:not(:disabled),a[href]",
-      )
-      ?.focus(preventScrollFocus);
-    onOpenChange?.(true);
-  };
-
-  bag.listen(dialog, "cancel", (event: Event) => event.preventDefault());
-  bag.listen(dialog, "close", () => {
-    dialog.returnValue = "";
-    if (!dialog.open) closeImpl("programmatic");
-  });
-  for (const trigger of triggers) {
-    bag.listen(trigger, "click", () =>
-      isOpen ? closeImpl("trigger-toggle") : open(trigger),
-    );
-  }
-  for (const button of closeButtons) {
-    bag.listen(button, "click", () => closeImpl("close-button"));
-  }
-  syncExpandedState(isOpen, false);
-
-  return {
-    get isOpen() {
-      return isOpen;
-    },
-    open,
-    close: (reason = "programmatic") => closeImpl(reason),
-    restoreMovableContent,
-    destroy() {
-      closeImpl("programmatic", false);
-      bag.destroy();
-    },
-  };
 }
 
 export function bindDialogBehavior(
@@ -323,8 +101,12 @@ export function bindDialogBehavior(
   let isOpen = isNative
     ? (dialog as HTMLDialogElement).open
     : !dialog.hidden && dialog.dataset["open"] === "true";
-  let hydrated = false;
-  let placeholder: Comment | null = null;
+  const contentSlot = createDialogContentSlot(
+    doc,
+    options.contentHost ?? dialog,
+    options.template,
+    options.movableContent,
+  );
 
   const syncTriggers = (exp: boolean) => {
     for (const t of options.triggers ?? []) {
@@ -332,29 +114,25 @@ export function bindDialogBehavior(
     }
   };
 
-  const restoreMovableContent = () => {
-    const mov = options.movableContent;
-    if (mov && placeholder?.parentNode) {
-      placeholder.parentNode.insertBefore(mov, placeholder);
-      placeholder.remove();
-    }
-    placeholder = null;
-  };
+  const restoreMovableContent = () => contentSlot.restore();
 
   const closeImpl = (reason: OverlayCloseReason, emit: boolean) => {
     if (!isOpen) return;
     isOpen = false;
-    restoreMovableContent();
-    const cur = session;
-    session = null;
-    cur?.destroy();
     if (isNative) {
       const nd = dialog as HTMLDialogElement;
-      if (nd.open) nd.close();
+      if (nd.open) {
+        nd.close?.();
+        if (nd.open) nd.removeAttribute("open");
+      }
       nd.returnValue = "";
     } else {
       dialog.hidden = true;
     }
+    restoreMovableContent();
+    const cur = session;
+    session = null;
+    cur?.destroy();
     dialog.dataset["open"] = "false";
     if (options.backdrop && options.backdrop !== dialog) {
       options.backdrop.hidden = true;
@@ -369,18 +147,18 @@ export function bindDialogBehavior(
     isOpen = true;
     const s = createDisposeBag();
     session = s;
+    const themeSource = opener ?? options.triggers?.[0] ?? null;
+    if (themeSource?.isConnected) {
+      s.add(
+        syncPortalTheme(
+          themeSource,
+          dialog,
+          options.backdrop !== dialog ? options.backdrop : undefined,
+        ),
+      );
+    }
 
-    const host = options.contentHost ?? dialog;
-    if (options.template && !hydrated) {
-      hydrated = true;
-      host.appendChild(options.template.content.cloneNode(true));
-    }
-    const mov = options.movableContent;
-    if (mov && !placeholder && mov.parentNode && !host.contains(mov)) {
-      placeholder = doc.createComment("aui-dialog-placeholder");
-      mov.parentNode.insertBefore(placeholder, mov);
-      host.appendChild(mov);
-    }
+    contentSlot.mount();
 
     if (options.backdrop && options.backdrop !== dialog) {
       options.backdrop.hidden = false;
@@ -465,6 +243,7 @@ export interface PopoverBehaviorOptions {
   align?: PlacementAlign;
   sideOffset?: number;
   collisionPadding?: number;
+  observeMutations?: boolean;
   focusMode?: FocusTabMode;
   initialFocus?: HTMLElement | (() => HTMLElement | null) | "none" | null;
   closeOnEscape?: boolean;
@@ -521,6 +300,7 @@ export function bindPopoverBehavior(
     isOpen = true;
     const s = createDisposeBag();
     session = s;
+    s.add(syncPortalTheme(trigger, surface));
     surface.hidden = false;
     surface.dataset["open"] = "true";
     trigger.setAttribute("aria-expanded", "true");
@@ -528,6 +308,9 @@ export function bindPopoverBehavior(
     tracker = trackPosition({
       anchor: trigger,
       floating: surface,
+      ...(options.observeMutations !== undefined
+        ? { observeMutations: options.observeMutations }
+        : {}),
       ...(options.side !== undefined ? { side: options.side } : {}),
       ...(options.align !== undefined ? { align: options.align } : {}),
       ...(options.sideOffset !== undefined
@@ -593,11 +376,15 @@ export function bindPopoverBehavior(
 export interface MenuBehaviorOptions {
   trigger: HTMLElement;
   menu: HTMLElement;
+  backdrop?: HTMLElement | null;
   itemSelector?: string;
   side?: LogicalSide;
   align?: PlacementAlign;
   sideOffset?: number;
+  observeMutations?: boolean;
   closeOnSelect?: boolean;
+  sheetOnCoarsePointer?: boolean;
+  scrollContainer?: HTMLElement | null;
   onSelect?: (item: HTMLElement) => void;
   onOpenChange?: (open: boolean, reason?: OverlayCloseReason) => void;
 }
@@ -656,6 +443,11 @@ export function bindMenuBehavior(
     cur?.destroy();
     menu.hidden = true;
     menu.dataset["open"] = "false";
+    delete menu.dataset["presentation"];
+    if (options.backdrop) {
+      options.backdrop.hidden = true;
+      options.backdrop.dataset["open"] = "false";
+    }
     trigger.setAttribute("aria-expanded", "false");
     if (restore && trigger.isConnected) trigger.focus({ preventScroll: true });
     options.onOpenChange?.(false, reason);
@@ -664,31 +456,71 @@ export function bindMenuBehavior(
   const open = (where: "first" | "last" = "first") => {
     if (isOpen || bag.isDestroyed) return;
     isOpen = true;
+    const doc = getOwnerDocument(menu);
     const s = createDisposeBag();
     session = s;
+    s.add(syncPortalTheme(trigger, menu, options.backdrop));
+
+    const useSheet =
+      (options.sheetOnCoarsePointer ?? true) && isCoarsePointer(trigger);
+    menu.dataset["presentation"] = useSheet ? "sheet" : "popover";
+    if (useSheet) {
+      setInlineStyle(menu, "position", null);
+      setInlineStyle(menu, "left", null);
+      setInlineStyle(menu, "top", null);
+      if (options.backdrop) {
+        options.backdrop.hidden = false;
+        options.backdrop.dataset["open"] = "true";
+      }
+      if (options.scrollContainer) {
+        s.add(
+          lockScrollContainer({ scrollContainer: options.scrollContainer }),
+        );
+      }
+    }
+
     menu.hidden = false;
     menu.dataset["open"] = "true";
     trigger.setAttribute("aria-expanded", "true");
 
-    s.add(
-      trackPosition({
-        anchor: trigger,
-        floating: menu,
-        ...(options.side !== undefined ? { side: options.side } : {}),
-        ...(options.align !== undefined ? { align: options.align } : {}),
-        ...(options.sideOffset !== undefined
-          ? { sideOffset: options.sideOffset }
-          : {}),
-      }),
-    );
+    if (!useSheet) {
+      s.add(
+        trackPosition({
+          anchor: trigger,
+          floating: menu,
+          ...(options.observeMutations !== undefined
+            ? { observeMutations: options.observeMutations }
+            : {}),
+          ...(options.side !== undefined ? { side: options.side } : {}),
+          ...(options.align !== undefined ? { align: options.align } : {}),
+          ...(options.sideOffset !== undefined
+            ? { sideOffset: options.sideOffset }
+            : {}),
+        }),
+      );
+    }
     s.add(
       registerLayer({
         surface: menu,
+        backdrop: useSheet ? (options.backdrop ?? null) : null,
         anchors: [trigger],
-        modal: false,
-        onDismiss: (r) => close(r, r === "escape"),
+        modal: useSheet,
+        closeOnEscape: true,
+        closeOnOutsidePress: true,
+        onDismiss: (r) => close(r, useSheet || r === "escape"),
       }),
     );
+    if (useSheet) {
+      const trap = createFocusController({
+        container: menu,
+        mode: "trap",
+        opener: trigger,
+        initialFocus: "none",
+        restoreFocusOnDestroy: false,
+      });
+      s.add(pushModalFocus(doc, trap));
+      s.add(trap);
+    }
     const roving = createRovingFocus({
       container: menu,
       getItems: itemsOf,
@@ -707,7 +539,9 @@ export function bindMenuBehavior(
     s.listen(menu, "keydown", (ev: KeyboardEvent) => {
       if (isComposingKeyEvent(ev)) return;
       if (ev.key === "Tab") {
-        close("tab-exit", false);
+        if (!useSheet) {
+          close("tab-exit", false);
+        }
         return;
       }
       if (ev.key === "Enter" || ev.key === " ") {
@@ -834,6 +668,10 @@ export function bindDrawerBehavior(
     isOpen = true;
     const s = createDisposeBag();
     session = s;
+    const themeSource = opener ?? options.triggers?.[0] ?? null;
+    if (themeSource?.isConnected) {
+      s.add(syncPortalTheme(themeSource, drawer, options.backdrop));
+    }
     if (options.backdrop) {
       options.backdrop.hidden = false;
       options.backdrop.dataset["open"] = "true";
@@ -1049,9 +887,11 @@ export function bindDisclosureBehavior(
     const ch = open !== next;
     open = next;
     trigger.setAttribute("aria-expanded", String(next));
+    trigger.dataset["disclosure"] = "true";
     trigger.dataset["open"] = String(next);
     if (panel) {
       panel.hidden = !next;
+      panel.dataset["disclosure"] = "true";
       panel.dataset["open"] = String(next);
     }
     if (emit && ch) options.onOpenChange?.(next);

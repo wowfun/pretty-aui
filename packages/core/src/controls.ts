@@ -1,9 +1,14 @@
 import {
+  observeThemeAncestors,
+  resolveEffectiveTheme,
+  runWithSelfThemeMutation,
+} from "./portal-theme.js";
+import {
   createDisposeBag,
   getOwnerDocument,
   getOwnerWindow,
   type Destroyable,
-} from "./dom.js";
+} from "./dom-base.js";
 
 export type ChoiceMode = "single" | "multi" | "ranked";
 
@@ -162,6 +167,7 @@ export interface NoticeTimerOptions {
 export interface NoticeTimerHandle extends Destroyable {
   pause(): void;
   resume(): void;
+  reset(): void;
   readonly remainingMs: number;
 }
 
@@ -237,6 +243,13 @@ export function createNoticeTimer(
   return {
     pause,
     resume,
+    reset() {
+      if (done || bag.isDestroyed) return;
+      const wasRunning = timer !== null;
+      clear();
+      rem = Math.max(0, options.durationMs);
+      if (wasRunning) resume();
+    },
     get remainingMs() {
       return timer === null ? rem : Math.max(0, rem - (Date.now() - started));
     },
@@ -278,7 +291,7 @@ export function syncColorScheme(
   options: ColorSchemeOptions,
 ): ColorSchemeHandle {
   const { root, theme, storageKey, onChange } = options;
-  const docEl = getOwnerDocument(root).documentElement;
+  const doc = getOwnerDocument(root);
   const win = getOwnerWindow(root);
   const bag = createDisposeBag();
   const mediaQuery = win.matchMedia?.("(prefers-color-scheme: dark)");
@@ -300,78 +313,50 @@ export function syncColorScheme(
   const resolveNow = (): ResolvedTheme => {
     if (isResolvedTheme(preference)) return preference;
     if (preference === "host") {
-      for (
-        let ancestor: HTMLElement | null = root.parentElement ?? docEl;
-        ancestor;
-        ancestor = ancestor.parentElement
-      ) {
-        const attrTheme =
-          ancestor.dataset["auiTheme"] ??
-          ancestor.dataset["theme"] ??
-          ancestor.dataset["colorScheme"];
-        if (isResolvedTheme(attrTheme)) return attrTheme;
-        for (const candidate of ["dark", "light"] as const) {
-          if (
-            ancestor.classList.contains(candidate) ||
-            ancestor.classList.contains(`theme-${candidate}`)
-          ) {
-            return candidate;
-          }
-        }
-      }
-      const computedScheme = docEl && win.getComputedStyle(docEl).colorScheme;
-      if (isResolvedTheme(computedScheme)) return computedScheme;
+      return resolveEffectiveTheme(root, root);
     }
     return mediaQuery?.matches ? "dark" : "light";
   };
 
-  let resolved: ResolvedTheme = resolveNow();
+  let isApplying = false;
+  let resolved: ResolvedTheme = "light";
   const applyTheme = (
     notifyMode: "none" | "changed" | "always" = "none",
   ): void => {
-    const next = resolveNow();
-    const changed = next !== resolved;
-    resolved = next;
-    root.dataset["auiTheme"] = preference;
-    root.dataset["auiResolvedTheme"] = next;
-    if (notifyMode === "always" || (notifyMode === "changed" && changed)) {
-      onChange?.(next, preference);
+    if (isApplying) return;
+    isApplying = true;
+    try {
+      const next = resolveNow();
+      const changed = next !== resolved;
+      resolved = next;
+      runWithSelfThemeMutation(doc, root, () => {
+        if (root.getAttribute("data-aui-theme") !== preference) {
+          root.dataset["auiTheme"] = preference;
+        }
+        if (root.getAttribute("data-aui-resolved-theme") !== next) {
+          root.dataset["auiResolvedTheme"] = next;
+        }
+      });
+      if (notifyMode === "always" || (notifyMode === "changed" && changed)) {
+        onChange?.(next, preference);
+      }
+    } finally {
+      isApplying = false;
     }
   };
   applyTheme("none");
 
-  if (mediaQuery) {
-    bag.listen(mediaQuery, "change", () => {
-      if (preference === "system" || preference === "host") {
-        applyTheme("changed");
-      }
-    });
-  }
-  if (win.MutationObserver && docEl) {
-    const observer = new win.MutationObserver((records) => {
-      if (
-        preference === "host" &&
-        records.some(
-          (record) =>
-            record.target !== root && (record.target as Node).contains(root),
-        )
-      ) {
-        applyTheme("changed");
-      }
-    });
-    observer.observe(docEl, {
-      attributes: true,
-      subtree: true,
-      attributeFilter: [
-        "class",
-        "style",
-        "data-aui-theme",
-        "data-theme",
-        "data-color-scheme",
-      ],
-    });
-    bag.add(() => observer.disconnect());
-  }
+  bag.add(
+    observeThemeAncestors(
+      root,
+      () => {
+        if (preference === "host" || preference === "system") {
+          applyTheme("changed");
+        }
+      },
+      { includeSelf: true, ignoreSelfOwnedMutations: true },
+    ),
+  );
 
   return {
     get preference() {

@@ -5,7 +5,7 @@ import {
   setCssVar,
   setInlineStyle,
   type Destroyable,
-} from "./dom.js";
+} from "./dom-base.js";
 
 export interface ScrollbarCompensationOptions {
   scrollContainer: HTMLElement;

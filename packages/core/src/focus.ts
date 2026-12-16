@@ -5,7 +5,7 @@ import {
   isElementVisible,
   isHtmlElement,
   type Destroyable,
-} from "./dom.js";
+} from "./dom-base.js";
 
 const CANDIDATE_SELECTOR =
   "a[href],area[href],button:not([disabled]),input:not([disabled]):not([type='hidden']),select:not([disabled]),textarea:not([disabled]),summary,[contenteditable]:not([contenteditable='false']),[tabindex]";
@@ -166,13 +166,14 @@ export function createFocusController(
   let deactivated = false;
   let addedTabIndex = false;
 
-  const resolveInitial = (): HTMLElement | null => {
-    if (options.initialFocus === "none") return null;
-    const exp =
-      typeof options.initialFocus === "function"
-        ? options.initialFocus()
-        : options.initialFocus;
-    if (exp?.isConnected && isElementVisible(exp)) return exp;
+  const resolveFallbackTarget = (): HTMLElement => {
+    if (options.initialFocus !== "none") {
+      const exp =
+        typeof options.initialFocus === "function"
+          ? options.initialFocus()
+          : options.initialFocus;
+      if (exp?.isConnected && isElementVisible(exp)) return exp;
+    }
     const auto = container.querySelector<HTMLElement>("[autofocus]");
     if (auto && isElementVisible(auto)) return auto;
     const tabs = getTabbableElements(container);
@@ -182,6 +183,11 @@ export function createFocusController(
       addedTabIndex = true;
     }
     return container;
+  };
+
+  const resolveInitial = (): HTMLElement | null => {
+    if (options.initialFocus === "none") return null;
+    return resolveFallbackTarget();
   };
 
   bag.listen(
@@ -280,7 +286,7 @@ export function createFocusController(
       if (!target) return;
       if (mode === "trap" && options.enforceFocus !== false) {
         if (!container.contains(target)) {
-          resolveInitial()?.focus({ preventScroll: true });
+          resolveFallbackTarget().focus({ preventScroll: true });
         }
       } else if (mode === "native") {
         const anchor = options.anchor ?? options.opener ?? null;

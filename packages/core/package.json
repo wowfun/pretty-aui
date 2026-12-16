@@ -1,6 +1,6 @@
 {
   "name": "@pretty-aui/core",
-  "version": "0.2.0-rc.1",
+  "version": "0.3.0-rc.1",
   "description": "Zero-dependency, zero-DOM-construction behavioral primitives for native web UIs.",
   "repository": {
     "type": "git",
@@ -17,7 +17,8 @@
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
   ],
   "main": "./dist/index.js",
   "module": "./dist/index.js",
@@ -47,6 +48,10 @@
       "types": "./dist/scrollbar.d.ts",
       "import": "./dist/scrollbar.js"
     },
+    "./native-dialog": {
+      "types": "./dist/native-dialog.d.ts",
+      "import": "./dist/native-dialog.js"
+    },
     "./overlays": {
       "types": "./dist/overlays.d.ts",
       "import": "./dist/overlays.js"
@@ -63,6 +68,6 @@
   },
   "publishConfig": {
     "access": "public",
-    "tag": "rc"
+    "tag": "next"
   }
 }

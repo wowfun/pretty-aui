@@ -4,7 +4,7 @@ import {
   isComposingKeyEvent,
   type Destroyable,
   type DisposeBag,
-} from "./dom.js";
+} from "./dom-base.js";
 
 export type LayerDismissReason =
   "escape" | "backdrop" | "outside-press" | "programmatic";

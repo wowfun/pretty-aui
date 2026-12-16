@@ -1,0 +1,41 @@
+{
+  "name": "@pretty-aui/design",
+  "version": "0.3.0-rc.1",
+  "description": "Zero-dependency portable semantic design token contract (W3C DTCG 2025.10 + Normalized v1.0.0), strict DESIGN.md compiler, and WCAG 2.2 contrast-rail validator.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wowfun/pretty-aui.git",
+    "directory": "packages/design"
+  },
+  "homepage": "https://github.com/wowfun/pretty-aui#readme",
+  "bugs": {
+    "url": "https://github.com/wowfun/pretty-aui/issues"
+  },
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./tokens.light.dtcg.json": "./dist/tokens.light.dtcg.json",
+    "./tokens.dark.dtcg.json": "./dist/tokens.dark.dtcg.json",
+    "./tokens.resolver.json": "./dist/tokens.resolver.json",
+    "./normalized-tokens.json": "./dist/normalized-tokens.json",
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public",
+    "tag": "next"
+  }
+}

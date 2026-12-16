@@ -1,5 +1,5 @@
 import "./zod-csp-init.js";
-import { SessionError } from "@pretty-aui/session";
+import { SessionError } from "@pretty-aui/session/composer";
 
 export const DEFAULT_MAX_MESSAGE_BYTES = 2_097_152; // 2 MiB
 

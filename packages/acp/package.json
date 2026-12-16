@@ -1,6 +1,6 @@
 {
   "name": "@pretty-aui/acp",
-  "version": "0.2.0-rc.1",
+  "version": "0.3.0-rc.1",
   "description": "Official Agent Client Protocol (ACP) WebSocket and HTTP drivers for @pretty-aui/session, safe under strict no-eval CSP.",
   "repository": {
     "type": "git",
@@ -19,7 +19,8 @@
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
   ],
   "main": "./dist/index.js",
   "module": "./dist/index.js",
@@ -37,6 +38,10 @@
       "types": "./dist/http.d.ts",
       "import": "./dist/http.js"
     },
+    "./driver": {
+      "types": "./dist/driver.d.ts",
+      "import": "./dist/driver.js"
+    },
     "./package.json": "./package.json"
   },
   "dependencies": {
@@ -46,6 +51,6 @@
   },
   "publishConfig": {
     "access": "public",
-    "tag": "rc"
+    "tag": "next"
   }
 }

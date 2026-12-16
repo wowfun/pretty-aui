@@ -1,27 +1,39 @@
 import "./zod-csp-init.js";
+import packageInfo from "../package.json" with { type: "json" };
 import * as acpV1 from "@agentclientprotocol/sdk";
 import { RequestError } from "@agentclientprotocol/sdk";
 import * as acpV2 from "@agentclientprotocol/sdk/experimental/v2";
 import {
   SessionError,
+  type ComposerAttachment,
+  type SessionKey,
+} from "@pretty-aui/session/composer";
+import {
   createConversationStore,
-  findMatchingApprovalOption,
   type ContentBlock,
   type ConversationStore,
   type ConversationStoreOptions,
+  type PlanEntryItem,
+  type SessionCommandDescriptor,
+  type SessionConfigOption,
+  type SessionContextOccupancy,
+  type SessionTokenUsage,
+  type TurnSubmission,
+} from "@pretty-aui/session/store";
+import {
+  findMatchingApprovalOption,
   type ElicitationFieldValue,
   type ElicitationResolution,
   type PermissionOptionItem,
   type PermissionResolution,
-  type PlanEntryItem,
-  type SessionCommandDescriptor,
-  type SessionConfigOption,
-  type SessionKey,
+} from "@pretty-aui/session/interaction";
+import {
+  isToolStatusActive,
+  normalizeToolStatus,
   type SupplementaryBlock,
   type ToolPresentation,
   type ToolStatus,
-  type TurnSubmission,
-} from "@pretty-aui/session";
+} from "@pretty-aui/session/tools";
 import {
   type AcpConnector,
   type AcpProtocolPolicy,
@@ -115,6 +127,25 @@ export interface AcpControllerOptions {
   readonly host?: AcpHostHooks;
 }
 
+export type AcpEmbeddedResourceContents =
+  | {
+      readonly uri: string;
+      readonly mimeType?: string;
+      readonly text: string;
+    }
+  | {
+      readonly uri: string;
+      readonly mimeType?: string;
+      readonly blob: string;
+    };
+
+export interface AcpEmbeddedResourceBlock {
+  readonly type: "resource";
+  readonly resource: AcpEmbeddedResourceContents;
+}
+
+export type AcpContentBlock = ContentBlock | AcpEmbeddedResourceBlock;
+
 export interface AcpController {
   readonly store: ConversationStore;
   readonly protocolVersion: AcpProtocolVersion | null;
@@ -123,7 +154,7 @@ export interface AcpController {
   readonly promptCapabilities: AcpPromptCapabilities;
 
   connect(): Promise<void>;
-  reconnect(): Promise<void>;
+  reconnect(options?: { readonly preserveSessions?: boolean }): Promise<void>;
 
   newSession(
     options?: AcpSessionOptions,
@@ -152,7 +183,7 @@ export interface AcpController {
 
   send(
     sessionKey: SessionKey,
-    explicitBlocks?: readonly ContentBlock[],
+    explicitBlocks?: readonly AcpContentBlock[],
   ): TurnSubmission;
   interrupt(sessionKey: SessionKey, turnId?: string): Promise<void>;
   setConfigOption(
@@ -195,7 +226,7 @@ interface InternalProtocolDriver {
   deleteSession(sessionId: string): Promise<void>;
   sendPrompt(
     sessionId: string,
-    blocks: readonly ContentBlock[],
+    blocks: readonly AcpContentBlock[],
     onDispatched: () => void,
     onWriteFailed: (err: unknown) => void,
     onRpcAcknowledged: (response: unknown) => void,
@@ -221,6 +252,7 @@ interface ActiveTurnContext {
   dispatched: boolean;
   promptRpcResolved: boolean;
   sawTurnProgress: boolean;
+  firstTokenStamped?: boolean;
   earlyIdleStopReason: string | null;
   remoteTurnId: string | undefined;
   writeError: unknown;
@@ -234,10 +266,36 @@ interface TombstoneEntry {
   closeConfirmed: boolean;
 }
 
+interface ReplaySessionState {
+  readonly generation: number;
+  currentTurnId: string | null;
+  lastRole: "user" | "assistant" | "thought" | null;
+  turnSeq: number;
+}
+
+interface ConfigFieldOrderState {
+  latestClientReqSeq: number;
+  pendingClientReqSeq: number | null;
+  appliedSeq: number;
+}
+
+interface SessionConfigOrderState {
+  nextSeq: number;
+  latestStructureSeq: number;
+  readonly fields: Map<string, ConfigFieldOrderState>;
+}
+
 export function createAcpController(
   options: AcpControllerOptions,
 ): AcpController {
   const store = options.store ?? createConversationStore(options.limits);
+  if (
+    typeof options.connector.maxMessageBytes === "number" &&
+    options.connector.maxMessageBytes > 0 &&
+    store.composer.maxTransportFrameChars === undefined
+  ) {
+    store.composer.setMaxTransportFrameChars(options.connector.maxMessageBytes);
+  }
   const protocolPolicy: AcpProtocolPolicy = options.protocol ?? "auto";
   const allowAuthentication = options.allowAuthentication ?? true;
   const cancelAckTimeoutMs = Math.max(
@@ -246,10 +304,11 @@ export function createAcpController(
   );
   const clientInfo: AcpClientInfo = options.clientInfo ?? {
     name: "pretty-aui",
-    version: "0.2.0-rc.1",
+    version: packageInfo.version,
   };
 
   let driver: InternalProtocolDriver | null = null;
+  let restoringDriver: InternalProtocolDriver | null = null;
   let connectAbort: AbortController | null = null;
   let connectionGeneration = 0;
   let nextControllerTurnSeq = 1;
@@ -259,20 +318,66 @@ export function createAcpController(
   const activeTurnsByKey = new Map<SessionKey, ActiveTurnContext>();
   const postCancelReplacementGuard = new Set<SessionKey>();
   const inFlightOpensByRemoteId = new Map<string, Promise<SessionKey>>();
-  const replayByKey = new Map<
-    SessionKey,
-    {
-      currentTurnId: string | null;
-      lastRole: "user" | "assistant" | "thought" | null;
-      turnSeq: number;
-    }
-  >();
+  const preservingHistory = new Map<SessionKey, number>();
+  const restoringSessions = new Map<SessionKey, number>();
+  const replayByKey = new Map<SessionKey, ReplaySessionState>();
+  const configOrderByKey = new Map<SessionKey, SessionConfigOrderState>();
   const terminalDecoders = new Map<string, TextDecoder>();
   const cancelTimersByKey = new Map<
     SessionKey,
     ReturnType<typeof setTimeout>
   >();
   const retiredTombstones = new Map<string, TombstoneEntry>();
+
+  const ensureConfigOrderState = (
+    sessionKey: SessionKey,
+  ): SessionConfigOrderState => {
+    let state = configOrderByKey.get(sessionKey);
+    if (!state) {
+      state = {
+        nextSeq: 0,
+        latestStructureSeq: 0,
+        fields: new Map(),
+      };
+      configOrderByKey.set(sessionKey, state);
+    }
+    return state;
+  };
+
+  const ensureConfigFieldOrder = (
+    state: SessionConfigOrderState,
+    optionId: string,
+  ): ConfigFieldOrderState => {
+    let field = state.fields.get(optionId);
+    if (!field) {
+      field = {
+        latestClientReqSeq: 0,
+        pendingClientReqSeq: null,
+        appliedSeq: 0,
+      };
+      state.fields.set(optionId, field);
+    }
+    return field;
+  };
+
+  const clearSessionConfigState = (sessionKey: SessionKey): void => {
+    configOrderByKey.delete(sessionKey);
+  };
+
+  const resetAndSetConfigOptions = (
+    sessionKey: SessionKey,
+    opts: readonly SessionConfigOption[],
+  ): void => {
+    configOrderByKey.delete(sessionKey);
+    store.setConfigOptions(sessionKey, opts);
+  };
+
+  const isSessionRestoring = (sessionKey: SessionKey): boolean => {
+    if (restoringSessions.get(sessionKey) === connectionGeneration) return true;
+    if (preservingHistory.get(sessionKey) === connectionGeneration) return true;
+    const rep = replayByKey.get(sessionKey);
+    return rep !== undefined && rep.generation === connectionGeneration;
+  };
 
   const clearTerminalDecodersForSession = (sessionKey: SessionKey): void => {
     const prefix = `${sessionKey}\u0000`;
@@ -283,35 +388,39 @@ export function createAcpController(
 
   const runWithReplayLoad = async <T>(
     sessionKey: SessionKey,
+    expectedGeneration: number,
     fn: () => Promise<T>,
   ): Promise<T> => {
-    replayByKey.set(sessionKey, {
+    const entry: ReplaySessionState = {
+      generation: expectedGeneration,
       currentTurnId: null,
       lastRole: null,
       turnSeq: 0,
-    });
+    };
+    replayByKey.set(sessionKey, entry);
     try {
       return await fn();
     } finally {
-      const rep = replayByKey.get(sessionKey);
-      replayByKey.delete(sessionKey);
-      const snap = store.getSessionSnapshot(sessionKey);
-      if (snap) {
-        const turnToSettle = rep?.currentTurnId ?? snap.activeTurnId;
-        if (turnToSettle) {
-          store.settleTurn({
-            sessionKey,
-            turnId: turnToSettle,
-            status: "completed",
-          });
-        } else if (
-          snap.items.some((it) => it.kind === "message" && it.streaming)
-        ) {
-          store.settleTurn({
-            sessionKey,
-            turnId: "replay_init",
-            status: "completed",
-          });
+      if (replayByKey.get(sessionKey) === entry) {
+        replayByKey.delete(sessionKey);
+        if (!destroyed && connectionGeneration === expectedGeneration) {
+          const meta = store.getSessionMeta(sessionKey);
+          if (meta) {
+            const turnToSettle = entry.currentTurnId ?? meta.activeTurnId;
+            if (turnToSettle) {
+              store.settleTurn({
+                sessionKey,
+                turnId: turnToSettle,
+                status: "completed",
+              });
+            } else if (meta.hasStreamingMessages) {
+              store.settleTurn({
+                sessionKey,
+                turnId: "replay_init",
+                status: "completed",
+              });
+            }
+          }
         }
       }
     }
@@ -344,17 +453,19 @@ export function createAcpController(
     remoteSessionId: string,
     version: AcpProtocolVersion,
     rawParams: unknown,
+    sourceGeneration: number,
   ): Promise<{
     outcome:
       { outcome: "selected"; optionId: string } | { outcome: "cancelled" };
   }> => {
-    if (destroyed || isRetiredRemoteSession(remoteSessionId)) {
-      if (isRetiredRemoteSession(remoteSessionId)) {
-        store.emitDiagnostic({
-          code: "STALE_SESSION_STATE",
-          sessionId: remoteSessionId,
-        });
-      }
+    if (destroyed || sourceGeneration !== connectionGeneration) {
+      return { outcome: { outcome: "cancelled" } };
+    }
+    if (isRetiredRemoteSession(remoteSessionId)) {
+      store.emitDiagnostic({
+        code: "STALE_SESSION_STATE",
+        sessionId: remoteSessionId,
+      });
       return { outcome: { outcome: "cancelled" } };
     }
     const sessionKey = resolveLiveSessionKey(remoteSessionId);
@@ -419,11 +530,14 @@ export function createAcpController(
   const handleElicitationRequest = async (
     remoteSessionId: string | undefined,
     rawParams: unknown,
+    sourceGeneration: number,
   ): Promise<
     | { action: "accept"; content?: Record<string, ElicitationFieldValue> }
     | { action: "decline" | "cancel" }
   > => {
-    if (destroyed) return { action: "cancel" };
+    if (destroyed || sourceGeneration !== connectionGeneration) {
+      return { action: "cancel" };
+    }
     if (remoteSessionId && isRetiredRemoteSession(remoteSessionId)) {
       store.emitDiagnostic({
         code: "STALE_SESSION_STATE",
@@ -434,7 +548,7 @@ export function createAcpController(
 
     const sessionKey = remoteSessionId
       ? resolveLiveSessionKey(remoteSessionId)
-      : store.getSnapshot().activeSessionKey;
+      : store.activeSessionKey;
     if (!sessionKey) {
       return { action: "cancel" };
     }
@@ -463,7 +577,7 @@ export function createAcpController(
         type: "elicitation",
         sessionId:
           remoteSessionId ??
-          store.getSessionSnapshot(sessionKey)?.remoteSessionId ??
+          store.getSessionMeta(sessionKey)?.remoteSessionId ??
           "",
         mode,
         message,
@@ -495,8 +609,15 @@ export function createAcpController(
     remoteSessionId: string,
     rawUpdate: unknown,
     version: AcpProtocolVersion,
+    sourceGeneration: number,
   ): void => {
-    if (destroyed || !isRecord(rawUpdate)) return;
+    if (
+      destroyed ||
+      sourceGeneration !== connectionGeneration ||
+      !isRecord(rawUpdate)
+    ) {
+      return;
+    }
     if (isRetiredRemoteSession(remoteSessionId)) {
       store.emitDiagnostic({
         code: "STALE_SESSION_STATE",
@@ -509,6 +630,14 @@ export function createAcpController(
 
     const kind = asString(rawUpdate["sessionUpdate"]);
     if (!kind) return;
+    if (
+      preservingHistory.get(sessionKey) === sourceGeneration &&
+      kind !== "session_info_update" &&
+      kind !== "config_options_update" &&
+      kind !== "config_option_update" &&
+      kind !== "current_mode_update"
+    )
+      return;
 
     if (kind === "state_update" && version === 2) {
       const state = asString(rawUpdate["state"]);
@@ -531,16 +660,16 @@ export function createAcpController(
         return;
       }
       if (state === "idle") {
-        const snap = store.getSessionSnapshot(sessionKey);
-        if (!snap) return;
+        const meta = store.getSessionMeta(sessionKey);
+        if (!meta) return;
 
         // 1. If session is in `cancelling` fence, consume fence acknowledgement!
-        if (snap.cancellingFenceCount > 0) {
-          const nextFence = snap.cancellingFenceCount - 1;
+        if (meta.cancellingFenceCount > 0) {
+          const nextFence = meta.cancellingFenceCount - 1;
           store.setCancellingFence(sessionKey, nextFence);
           if (nextFence === 0) {
             clearCancelTimer(sessionKey);
-            if (snap.phase === "cancelling") {
+            if (meta.phase === "cancelling") {
               store.setSessionPhase(sessionKey, "idle");
             }
           }
@@ -603,10 +732,15 @@ export function createAcpController(
       }
     };
 
+    const activeReplay = replayByKey.get(sessionKey);
+    const isReplay =
+      activeReplay !== undefined &&
+      activeReplay.generation === sourceGeneration;
+
     const ensureReplayTurn = (
       role: "user" | "assistant" | "thought",
     ): string | undefined => {
-      const rep = replayByKey.get(sessionKey);
+      const rep = isReplay ? activeReplay : undefined;
       if (!rep) return undefined;
       if (role === "user") {
         if (!rep.currentTurnId || rep.lastRole !== "user") {
@@ -627,6 +761,48 @@ export function createAcpController(
       rep.lastRole = role;
       return rep.currentTurnId;
     };
+    const metaObj = isRecord(rawUpdate["_meta"])
+      ? rawUpdate["_meta"]
+      : undefined;
+    const timingObj =
+      metaObj && isRecord(metaObj["timing"]) ? metaObj["timing"] : undefined;
+
+    const isUsageUpdateKind =
+      kind === "usage_update" ||
+      kind === "_usage_update" ||
+      kind === "session_usage_update" ||
+      kind === "_session_usage_update" ||
+      kind === "context_occupancy_update" ||
+      kind === "_context_occupancy_update";
+
+    const rawUsage = rawUpdate["usage"] ?? metaObj?.["usage"];
+    const rawOccupancy =
+      rawUpdate["contextOccupancy"] ??
+      metaObj?.["contextOccupancy"] ??
+      (isUsageUpdateKind ? rawUpdate : undefined);
+    if (rawUsage !== undefined || rawOccupancy !== undefined) {
+      const usage =
+        rawUsage !== undefined
+          ? parseWireTokenUsage(
+              rawUsage,
+              rawUpdate["scope"] === "turn" ? "turn" : "session",
+            )
+          : undefined;
+      const contextOccupancy =
+        rawOccupancy !== undefined
+          ? parseWireContextOccupancy(rawOccupancy)
+          : undefined;
+      if (usage || contextOccupancy) {
+        store.setSessionTelemetry(sessionKey, {
+          ...(usage ? { usage } : {}),
+          ...(contextOccupancy ? { contextOccupancy } : {}),
+        });
+      }
+    }
+
+    if (isUsageUpdateKind) {
+      return;
+    }
 
     if (
       kind === "agent_message_chunk" ||
@@ -645,20 +821,30 @@ export function createAcpController(
           : kind === "agent_thought_chunk"
             ? "thought"
             : "assistant";
-      if (
-        role === "user" &&
-        !replayByKey.has(sessionKey) &&
-        activeTurnsByKey.has(sessionKey)
-      ) {
+      if (role === "user" && !isReplay && activeTurnsByKey.has(sessionKey)) {
         return;
       }
+      const activeTurnForChunk = activeTurnsByKey.get(sessionKey);
+      const needsFirstTokenClock =
+        !isReplay &&
+        role !== "user" &&
+        (!activeTurnForChunk || !activeTurnForChunk.firstTokenStamped);
       const replayTurnId = ensureReplayTurn(role);
+      const explicitTs = asFiniteTimestamp(
+        timingObj?.["firstTokenAt"] ?? timingObj?.["timestampMs"],
+      );
+      const timestampMs =
+        explicitTs ?? (needsFirstTokenClock ? Date.now() : undefined);
+      if (timestampMs !== undefined && activeTurnForChunk) {
+        activeTurnForChunk.firstTokenStamped = true;
+      }
       store.appendMessageDelta({
         sessionKey,
         role,
         delta: text,
         ...(replayTurnId !== undefined ? { turnId: replayTurnId } : {}),
         ...(msgId !== undefined ? { messageId: msgId } : {}),
+        ...(timestampMs !== undefined ? { timestampMs } : {}),
       });
       return;
     }
@@ -685,10 +871,7 @@ export function createAcpController(
               : "assistant";
       if (role !== "user") {
         markActiveTurnProgress();
-      } else if (
-        !replayByKey.has(sessionKey) &&
-        activeTurnsByKey.has(sessionKey)
-      ) {
+      } else if (!isReplay && activeTurnsByKey.has(sessionKey)) {
         return;
       }
       const replayTurnId = ensureReplayTurn(role);
@@ -716,7 +899,12 @@ export function createAcpController(
       if (!toolCallId) return;
       markActiveTurnProgress();
       const replayTurnId = ensureReplayTurn("assistant");
-      const projected = projectAcpToolUpdate(toolCallId, rawUpdate, kind);
+      const projected = projectAcpToolUpdate(
+        toolCallId,
+        rawUpdate,
+        kind,
+        !isReplay,
+      );
       store.upsertToolCall(sessionKey, {
         ...projected,
         ...(replayTurnId !== undefined ? { turnId: replayTurnId } : {}),
@@ -775,15 +963,37 @@ export function createAcpController(
           terminalDecoders.delete(decKey);
         }
       }
+      const exitStatusObj = isRecord(rawUpdate["exitStatus"])
+        ? rawUpdate["exitStatus"]
+        : undefined;
+      const exitCode =
+        typeof exitStatusObj?.["exitCode"] === "number"
+          ? exitStatusObj["exitCode"]
+          : typeof rawUpdate["exitStatus"] === "number"
+            ? rawUpdate["exitStatus"]
+            : undefined;
+      const exitSignal = asString(exitStatusObj?.["signal"]);
+      const termCwd = asString(rawUpdate["cwd"]);
+      const nowTs = !isReplay ? Date.now() : undefined;
       store.upsertToolCall(sessionKey, {
         toolCallId: `terminal:${terminalId}`,
         ...(replayTurnId !== undefined ? { turnId: replayTurnId } : {}),
         ...(cmd !== undefined ? { title: cmd } : {}),
         toolKind: "terminal",
-        status: exited ? "completed" : "in_progress",
+        status: exited
+          ? (exitCode !== undefined && exitCode !== 0) ||
+            (exitSignal !== undefined && exitSignal.length > 0)
+            ? "failed"
+            : "completed"
+          : "in_progress",
+        ...(nowTs !== undefined && !exited ? { startedAt: nowTs } : {}),
+        ...(nowTs !== undefined && exited ? { completedAt: nowTs } : {}),
         presentation: {
           kind: "terminal",
           ...(cmd !== undefined ? { command: cmd } : {}),
+          ...(termCwd !== undefined ? { cwd: termCwd } : {}),
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(exitSignal !== undefined ? { signal: exitSignal } : {}),
         },
         ...(decoded !== undefined
           ? {
@@ -829,7 +1039,32 @@ export function createAcpController(
     if (kind === "config_option_update" || kind === "config_options_update") {
       const opts = normalizeConfigOptions(rawUpdate["configOptions"]);
       if (opts.length > 0) {
-        store.setConfigOptions(sessionKey, opts);
+        const meta = store.getSessionMeta(sessionKey);
+        if (meta) {
+          const state = ensureConfigOrderState(sessionKey);
+          const notifSeq = ++state.nextSeq;
+          state.latestStructureSeq = notifSeq;
+          const currentById = new Map(
+            meta.configOptions.map((o) => [o.id, o] as const),
+          );
+          const merged = opts.map((inc) => {
+            const f = ensureConfigFieldOrder(state, inc.id);
+            const cur = currentById.get(inc.id);
+            if (f.pendingClientReqSeq !== null) {
+              return cur
+                ? {
+                    ...inc,
+                    currentValue: cur.currentValue,
+                  }
+                : inc;
+            }
+            if (!cur || !areConfigOptionsEqual(cur, inc)) {
+              f.appliedSeq = notifSeq;
+            }
+            return inc;
+          });
+          store.setConfigOptions(sessionKey, merged);
+        }
       }
       return;
     }
@@ -844,22 +1079,31 @@ export function createAcpController(
     if (kind === "current_mode_update") {
       const modeId = asString(rawUpdate["currentModeId"]);
       if (modeId) {
-        const snap = store.getSessionSnapshot(sessionKey);
-        if (snap) {
-          const updated = snap.configOptions.map((opt) =>
-            opt.id === "mode" ? { ...opt, currentValue: modeId } : opt,
-          );
-          store.setConfigOptions(sessionKey, updated);
+        const meta = store.getSessionMeta(sessionKey);
+        if (meta) {
+          const state = ensureConfigOrderState(sessionKey);
+          const modeField = ensureConfigFieldOrder(state, "mode");
+          if (modeField.pendingClientReqSeq === null) {
+            modeField.appliedSeq = ++state.nextSeq;
+            const updated = meta.configOptions.map((opt) =>
+              opt.id === "mode" ? { ...opt, currentValue: modeId } : opt,
+            );
+            store.setConfigOptions(sessionKey, updated);
+          }
         }
       }
     }
   };
 
-  const handleUnexpectedDisconnect = (): void => {
-    if (destroyed) return;
+  const handleUnexpectedDisconnect = (sourceGeneration: number): void => {
+    if (destroyed || sourceGeneration !== connectionGeneration) return;
     driver = null;
+    restoringDriver = null;
     inFlightOpensByRemoteId.clear();
     terminalDecoders.clear();
+    preservingHistory.clear();
+    restoringSessions.clear();
+    replayByKey.clear();
     for (const [sk, active] of [...activeTurnsByKey.entries()]) {
       activeTurnsByKey.delete(sk);
       const err =
@@ -896,6 +1140,8 @@ export function createAcpController(
           turnId: active.turnId,
           status: "failed",
           diagnostic: err.message,
+          completedAt: Date.now(),
+          ...(err.completionUnknown ? { deliveryUncertain: true } : {}),
           nextSessionPhase: "error",
         });
       }
@@ -903,6 +1149,9 @@ export function createAcpController(
     }
     for (const sk of cancelTimersByKey.keys()) {
       clearCancelTimer(sk);
+    }
+    for (const summary of store.getSessionSummaries()) {
+      store.revokeSessionInteractions(summary.sessionKey);
     }
     store.setConnectionState({ phase: "error" });
     store.emitError(
@@ -915,6 +1164,7 @@ export function createAcpController(
 
   const openNegotiatedDriver = async (
     signal: AbortSignal,
+    attemptGeneration: number,
   ): Promise<InternalProtocolDriver> => {
     const openAttempt = async (
       version: AcpProtocolVersion,
@@ -928,11 +1178,11 @@ export function createAcpController(
 
     if (protocolPolicy === 1) {
       const stream = await openAttempt(1, 1);
-      return connectV1Driver(stream);
+      return connectV1Driver(stream, attemptGeneration);
     }
     if (protocolPolicy === 2) {
       const stream = await openAttempt(2, 1);
-      return connectV2Driver(stream);
+      return connectV2Driver(stream, attemptGeneration);
     }
 
     // `"auto"`: probe v2 on attempt 1; if agent negotiates version 1, close probe cleanly
@@ -940,19 +1190,20 @@ export function createAcpController(
     const probeStream = await openAttempt(2, 1);
     const observed = observeInitializeVersion(probeStream);
     try {
-      return await connectV2Driver(observed.stream);
+      return await connectV2Driver(observed.stream, attemptGeneration);
     } catch (err) {
       if (observed.getNegotiatedVersion() !== 1) {
         throw err;
       }
       await closeWireStreamQuietly(probeStream);
       const v1Stream = await openAttempt(1, 2);
-      return connectV1Driver(v1Stream);
+      return connectV1Driver(v1Stream, attemptGeneration);
     }
   };
 
   const connectV2Driver = async (
     rawStream: AcpWireStream,
+    attemptGeneration: number,
   ): Promise<InternalProtocolDriver> => {
     const dispatchTracked = trackPromptWireDispatch(rawStream);
     const stream = dispatchTracked.stream;
@@ -962,7 +1213,12 @@ export function createAcpController(
       .onRequest(
         acpV2.methods.client.session.requestPermission,
         async ({ params }) =>
-          handlePermissionRequest(params.sessionId, 2, params as unknown),
+          handlePermissionRequest(
+            params.sessionId,
+            2,
+            params as unknown,
+            attemptGeneration,
+          ),
       )
       .onRequest(acpV2.methods.client.elicitation.create, async ({ params }) =>
         handleElicitationRequest(
@@ -970,21 +1226,28 @@ export function createAcpController(
             ? params.sessionId
             : undefined,
           params as unknown,
+          attemptGeneration,
         ),
       )
       .onNotification(acpV2.methods.client.session.update, ({ params }) => {
-        handleSessionUpdate(params.sessionId, params.update, 2);
+        handleSessionUpdate(
+          params.sessionId,
+          params.update,
+          2,
+          attemptGeneration,
+        );
       })
       .onNotification(
         acpV2.methods.client.elicitation.complete,
         ({ params }) => {
+          if (destroyed || attemptGeneration !== connectionGeneration) return;
           store.completeElicitationById(params.elicitationId);
         },
       );
 
     const connection = app.connect(stream as acpV2.Stream);
     void connection.closed.then(() => {
-      if (reportDisconnect) handleUnexpectedDisconnect();
+      if (reportDisconnect) handleUnexpectedDisconnect(attemptGeneration);
     });
 
     let response: acpV2.InitializeResponse;
@@ -1200,6 +1463,7 @@ export function createAcpController(
 
   const connectV1Driver = async (
     rawStream: AcpWireStream,
+    attemptGeneration: number,
   ): Promise<InternalProtocolDriver> => {
     const dispatchTracked = trackPromptWireDispatch(rawStream);
     const stream = dispatchTracked.stream;
@@ -1210,7 +1474,12 @@ export function createAcpController(
       .onRequest(
         acpV1.methods.client.session.requestPermission,
         async ({ params }) =>
-          handlePermissionRequest(params.sessionId, 1, params as unknown),
+          handlePermissionRequest(
+            params.sessionId,
+            1,
+            params as unknown,
+            attemptGeneration,
+          ),
       )
       .onRequest(acpV1.methods.client.elicitation.create, async ({ params }) =>
         handleElicitationRequest(
@@ -1218,21 +1487,28 @@ export function createAcpController(
             ? params.sessionId
             : undefined,
           params as unknown,
+          attemptGeneration,
         ),
       )
       .onNotification(acpV1.methods.client.session.update, ({ params }) => {
-        handleSessionUpdate(params.sessionId, params.update, 1);
+        handleSessionUpdate(
+          params.sessionId,
+          params.update,
+          1,
+          attemptGeneration,
+        );
       })
       .onNotification(
         acpV1.methods.client.elicitation.complete,
         ({ params }) => {
+          if (destroyed || attemptGeneration !== connectionGeneration) return;
           store.completeElicitationById(params.elicitationId);
         },
       );
 
     const connection = app.connect(stream as acpV1.Stream);
     void connection.closed.then(() => {
-      if (reportDisconnect) handleUnexpectedDisconnect();
+      if (reportDisconnect) handleUnexpectedDisconnect(attemptGeneration);
     });
 
     let response: acpV1.InitializeResponse;
@@ -1508,6 +1784,7 @@ export function createAcpController(
     sessionKey: SessionKey,
     remoteSessionId: string,
     currentOptions: readonly SessionConfigOption[],
+    isStillCurrent: () => boolean = () => !destroyed && driver === drv,
   ): Promise<void> => {
     let latest = currentOptions;
     if (options.newSessionMode) {
@@ -1523,6 +1800,7 @@ export function createAcpController(
           modeOpt.id,
           options.newSessionMode,
         );
+        if (!isStillCurrent() || !store.getSessionMeta(sessionKey)) return;
         if (next.length > 0) latest = next;
         else {
           latest = latest.map((o) =>
@@ -1531,7 +1809,7 @@ export function createAcpController(
               : o,
           );
         }
-        store.setConfigOptions(sessionKey, latest);
+        resetAndSetConfigOptions(sessionKey, latest);
       }
     }
     if (options.modelPreference) {
@@ -1547,6 +1825,7 @@ export function createAcpController(
           modelOpt.id,
           options.modelPreference,
         );
+        if (!isStillCurrent() || !store.getSessionMeta(sessionKey)) return;
         if (next.length > 0) latest = next;
         else {
           latest = latest.map((o) =>
@@ -1555,7 +1834,7 @@ export function createAcpController(
               : o,
           );
         }
-        store.setConfigOptions(sessionKey, latest);
+        resetAndSetConfigOptions(sessionKey, latest);
       }
     }
   };
@@ -1570,8 +1849,15 @@ export function createAcpController(
     if (!driver) {
       throw new SessionError(
         "CONNECTION_CLOSED",
-        "ACP controller is not connected",
-        { phase: "connection", retryable: true },
+        restoringDriver
+          ? "ACP controller is restoring sessions during reconnect"
+          : "ACP controller is not connected",
+        {
+          phase: "connection",
+          retryable: true,
+          accepted: false,
+          completionUnknown: false,
+        },
       );
     }
     return driver;
@@ -1617,16 +1903,31 @@ export function createAcpController(
       connectAbort?.abort();
       const abort = new AbortController();
       connectAbort = abort;
-      connectionGeneration += 1;
+      const attemptGen = ++connectionGeneration;
+      const isCurrentAttempt = (): boolean =>
+        !destroyed &&
+        connectionGeneration === attemptGen &&
+        connectAbort === abort;
+
+      const prevRestoring = restoringDriver;
+      restoringDriver = null;
       retiredTombstones.clear();
       inFlightOpensByRemoteId.clear();
       postCancelReplacementGuard.clear();
       terminalDecoders.clear();
+      preservingHistory.clear();
+      restoringSessions.clear();
+      replayByKey.clear();
       store.setConnectionState({ phase: "connecting" });
 
+      if (prevRestoring) {
+        await prevRestoring.close();
+        if (!isCurrentAttempt()) return;
+      }
+
       try {
-        const drv = await openNegotiatedDriver(abort.signal);
-        if (destroyed || connectAbort !== abort) {
+        const drv = await openNegotiatedDriver(abort.signal, attemptGen);
+        if (!isCurrentAttempt()) {
           await drv.close();
           return;
         }
@@ -1637,6 +1938,7 @@ export function createAcpController(
           ...(drv.agentName !== undefined ? { agentName: drv.agentName } : {}),
         });
       } catch (err) {
+        if (!isCurrentAttempt()) return;
         const sessErr =
           err instanceof SessionError
             ? err
@@ -1651,16 +1953,23 @@ export function createAcpController(
       }
     },
 
-    async reconnect() {
+    async reconnect({ preserveSessions = false } = {}) {
       if (destroyed) {
         throw new SessionError(
           "CONTROLLER_DESTROYED",
           "ACP controller has been destroyed",
         );
       }
-      const snap = store.getSnapshot();
-      for (const s of snap.sessions) {
-        if (s.activeTurnId !== null || s.pendingInteractions.length > 0) {
+      const priorActiveKey = store.activeSessionKey;
+      const metas = store
+        .getSessionSummaries()
+        .map((s) => store.getSessionMeta(s.sessionKey))
+        .filter((m): m is NonNullable<typeof m> => m !== null);
+      for (const s of metas) {
+        const hasLiveActiveTurn =
+          activeTurnsByKey.has(s.sessionKey) ||
+          (s.activeTurnId !== null && !replayByKey.has(s.sessionKey));
+        if (hasLiveActiveTurn || s.hasPendingInteractions) {
           throw new SessionError(
             "RECONNECT_BLOCKED",
             "Cannot reconnect while a session has an active turn or pending interaction",
@@ -1669,126 +1978,293 @@ export function createAcpController(
         }
       }
 
-      store.setConnectionState({ phase: "reconnecting" });
-      for (const sk of cancelTimersByKey.keys()) {
-        clearCancelTimer(sk);
-      }
-      if (driver) {
-        const old = driver;
-        driver = null;
-        await old.close();
-      }
-
       connectAbort?.abort();
       const abort = new AbortController();
       connectAbort = abort;
-      connectionGeneration += 1;
+      const attemptGen = ++connectionGeneration;
+      const isCurrentAttempt = (): boolean =>
+        !destroyed &&
+        connectionGeneration === attemptGen &&
+        connectAbort === abort;
+
+      const prevDriver = driver;
+      const prevRestoring = restoringDriver;
+      driver = null;
+      restoringDriver = null;
+
+      for (const sk of cancelTimersByKey.keys()) {
+        clearCancelTimer(sk);
+      }
       retiredTombstones.clear();
       inFlightOpensByRemoteId.clear();
       postCancelReplacementGuard.clear();
       terminalDecoders.clear();
-
-      let drv: InternalProtocolDriver;
-      try {
-        drv = await openNegotiatedDriver(abort.signal);
-      } catch (err) {
-        const sessErr =
-          err instanceof SessionError
-            ? err
-            : new SessionError(
-                "CONNECTION_CLOSED",
-                err instanceof Error ? err.message : String(err),
-                { cause: err, phase: "reconnect", retryable: true },
-              );
-        store.setConnectionState({ phase: "error" });
-        store.emitError(sessErr);
-        throw sessErr;
+      preservingHistory.clear();
+      replayByKey.clear();
+      restoringSessions.clear();
+      for (const s of metas) {
+        restoringSessions.set(s.sessionKey, attemptGen);
+        if (s.activeTurnId !== null || s.hasStreamingMessages) {
+          store.settleTurn({
+            sessionKey: s.sessionKey,
+            turnId: s.activeTurnId ?? "replay_init",
+            status: "completed",
+          });
+        }
       }
-      driver = drv;
-      store.setConnectionState({
-        phase: "connected",
-        protocolVersion: drv.version,
-        ...(drv.agentName !== undefined ? { agentName: drv.agentName } : {}),
-      });
 
-      // Restore activeSessionKey first, then background sessions serially!
-      const orderedSessions = [...snap.sessions].sort((a, b) => {
-        const aIsActive = a.sessionKey === snap.activeSessionKey ? 0 : 1;
-        const bIsActive = b.sessionKey === snap.activeSessionKey ? 0 : 1;
-        return aIsActive - bIsActive;
-      });
+      store.setConnectionState({ phase: "reconnecting" });
 
-      for (const s of orderedSessions) {
-        const wasActive = s.sessionKey === snap.activeSessionKey;
-        store.setCancellingFence(s.sessionKey, 0);
-        const sessOpts =
-          sessionOptionsByKey.get(s.sessionKey) ??
-          (s.cwd ? { cwd: s.cwd } : options.defaultSession);
-        if (!sessOpts) {
-          clearTerminalDecodersForSession(s.sessionKey);
-          store.removeSession(s.sessionKey);
-          continue;
+      const cleanupAttemptRestorationFlags = (): void => {
+        for (const [sk, gen] of [...restoringSessions.entries()]) {
+          if (gen === attemptGen) restoringSessions.delete(sk);
         }
+        for (const [sk, gen] of [...preservingHistory.entries()]) {
+          if (gen === attemptGen) preservingHistory.delete(sk);
+        }
+        for (const [sk, entry] of [...replayByKey.entries()]) {
+          if (entry.generation === attemptGen) replayByKey.delete(sk);
+        }
+      };
+
+      try {
+        if (prevDriver) {
+          await prevDriver.close();
+        }
+        if (prevRestoring && prevRestoring !== prevDriver) {
+          await prevRestoring.close();
+        }
+        if (!isCurrentAttempt()) {
+          return;
+        }
+
+        let drv: InternalProtocolDriver;
         try {
-          if (drv.capabilities.resumeSession) {
-            const reopened = await drv.openSession(
-              s.remoteSessionId,
-              sessOpts,
-              "none",
-            );
-            store.setConfigOptions(s.sessionKey, reopened.configOptions);
-            store.setSessionPhase(s.sessionKey, "idle");
-          } else if (drv.capabilities.loadSession) {
-            store.clearSessionTranscript(s.sessionKey);
-            const reopened = await runWithReplayLoad(s.sessionKey, () =>
-              drv.openSession(s.remoteSessionId, sessOpts, "all"),
-            );
-            store.setConfigOptions(s.sessionKey, reopened.configOptions);
-            if (reopened.historyGap) {
-              store.recordGap(s.sessionKey, 1);
-            }
-            store.setSessionPhase(s.sessionKey, "idle");
-          } else {
-            throw new SessionError(
-              "CAPABILITY_REQUIRED",
-              "Agent supports neither session/resume nor session/load",
-              { protocol: drv.version, phase: "session/open" },
-            );
+          drv = await openNegotiatedDriver(abort.signal, attemptGen);
+        } catch (err) {
+          if (!isCurrentAttempt()) {
+            return;
           }
-        } catch {
-          // Fallback: allocate a fresh local SessionKey incarnation so old transcript history
-          // is never displayed against a newly created remote conversation!
+          const sessErr =
+            err instanceof SessionError
+              ? err
+              : new SessionError(
+                  "CONNECTION_CLOSED",
+                  err instanceof Error ? err.message : String(err),
+                  { cause: err, phase: "reconnect", retryable: true },
+                );
+          store.setConnectionState({ phase: "error" });
+          store.emitError(sessErr);
+          throw sessErr;
+        }
+        if (!isCurrentAttempt()) {
+          await drv.close();
+          return;
+        }
+        restoringDriver = drv;
+
+        // Restore activeSessionKey first, then background sessions serially!
+        const orderedSessions = [...metas].sort((a, b) => {
+          const aIsActive = a.sessionKey === priorActiveKey ? 0 : 1;
+          const bIsActive = b.sessionKey === priorActiveKey ? 0 : 1;
+          return aIsActive - bIsActive;
+        });
+
+        for (const s of orderedSessions) {
+          if (!isCurrentAttempt()) {
+            if (restoringDriver === drv) restoringDriver = null;
+            await drv.close();
+            return;
+          }
+          if (!store.getSessionMeta(s.sessionKey)) {
+            if (restoringSessions.get(s.sessionKey) === attemptGen) {
+              restoringSessions.delete(s.sessionKey);
+            }
+            continue;
+          }
+          const wasActive = s.sessionKey === priorActiveKey;
+          store.setCancellingFence(s.sessionKey, 0);
+          const sessOpts =
+            sessionOptionsByKey.get(s.sessionKey) ??
+            (s.cwd ? { cwd: s.cwd } : options.defaultSession);
+          if (!sessOpts) {
+            clearTerminalDecodersForSession(s.sessionKey);
+            clearSessionConfigState(s.sessionKey);
+            if (restoringSessions.get(s.sessionKey) === attemptGen) {
+              restoringSessions.delete(s.sessionKey);
+            }
+            store.removeSession(s.sessionKey);
+            continue;
+          }
+          clearSessionConfigState(s.sessionKey);
           try {
-            const fresh = await drv.newSession(sessOpts);
-            clearTerminalDecodersForSession(s.sessionKey);
-            sessionOptionsByKey.delete(s.sessionKey);
-            postCancelReplacementGuard.delete(s.sessionKey);
-            store.removeSession(s.sessionKey);
-            const freshKey = store.createSession({
-              remoteSessionId: fresh.sessionId,
-              cwd: sessOpts.cwd,
-              configOptions: fresh.configOptions,
-              select: wasActive,
-            });
-            sessionOptionsByKey.set(freshKey, sessOpts);
-            await applyFreshSessionPreferences(
-              drv,
-              freshKey,
-              fresh.sessionId,
-              fresh.configOptions,
-            );
-          } catch {
-            clearTerminalDecodersForSession(s.sessionKey);
-            sessionOptionsByKey.delete(s.sessionKey);
-            postCancelReplacementGuard.delete(s.sessionKey);
-            store.removeSession(s.sessionKey);
+            if (drv.capabilities.resumeSession) {
+              const reopened = await drv.openSession(
+                s.remoteSessionId,
+                sessOpts,
+                "none",
+              );
+              if (!isCurrentAttempt()) {
+                if (restoringDriver === drv) restoringDriver = null;
+                await drv.close();
+                return;
+              }
+              if (
+                reopened.configOptions.length > 0 ||
+                !configOrderByKey.has(s.sessionKey)
+              ) {
+                resetAndSetConfigOptions(s.sessionKey, reopened.configOptions);
+              }
+              store.setSessionPhase(s.sessionKey, "idle");
+            } else if (drv.capabilities.loadSession && preserveSessions) {
+              preservingHistory.set(s.sessionKey, attemptGen);
+              try {
+                const reopened = await drv.openSession(
+                  s.remoteSessionId,
+                  sessOpts,
+                  "all",
+                );
+                if (!isCurrentAttempt()) {
+                  if (restoringDriver === drv) restoringDriver = null;
+                  await drv.close();
+                  return;
+                }
+                if (
+                  reopened.configOptions.length > 0 ||
+                  !configOrderByKey.has(s.sessionKey)
+                ) {
+                  resetAndSetConfigOptions(
+                    s.sessionKey,
+                    reopened.configOptions,
+                  );
+                }
+                store.setSessionPhase(s.sessionKey, "idle");
+              } finally {
+                if (preservingHistory.get(s.sessionKey) === attemptGen) {
+                  preservingHistory.delete(s.sessionKey);
+                }
+              }
+            } else if (drv.capabilities.loadSession) {
+              store.clearSessionTranscript(s.sessionKey);
+              const reopened = await runWithReplayLoad(
+                s.sessionKey,
+                attemptGen,
+                () => drv.openSession(s.remoteSessionId, sessOpts, "all"),
+              );
+              if (!isCurrentAttempt()) {
+                if (restoringDriver === drv) restoringDriver = null;
+                await drv.close();
+                return;
+              }
+              if (
+                reopened.configOptions.length > 0 ||
+                !configOrderByKey.has(s.sessionKey)
+              ) {
+                resetAndSetConfigOptions(s.sessionKey, reopened.configOptions);
+              }
+              if (reopened.historyGap) {
+                store.recordGap(s.sessionKey, 1);
+              }
+              store.setSessionPhase(s.sessionKey, "idle");
+            } else {
+              throw new SessionError(
+                "CAPABILITY_REQUIRED",
+                "Agent supports neither session/resume nor session/load",
+                { protocol: drv.version, phase: "session/open" },
+              );
+            }
+            if (restoringSessions.get(s.sessionKey) === attemptGen) {
+              restoringSessions.delete(s.sessionKey);
+            }
+          } catch (error) {
+            if (!isCurrentAttempt()) {
+              if (restoringDriver === drv) restoringDriver = null;
+              await drv.close();
+              return;
+            }
+            if (preserveSessions) {
+              if (restoringDriver === drv) restoringDriver = null;
+              await drv.close();
+              if (isCurrentAttempt()) {
+                store.setConnectionState({ phase: "error" });
+              }
+              throw error;
+            }
+            // Fallback: allocate a fresh local SessionKey incarnation so old transcript history
+            // is never displayed against a newly created remote conversation!
+            try {
+              const fresh = await drv.newSession(sessOpts);
+              if (!isCurrentAttempt()) {
+                if (restoringDriver === drv) restoringDriver = null;
+                await drv.close();
+                return;
+              }
+              clearTerminalDecodersForSession(s.sessionKey);
+              sessionOptionsByKey.delete(s.sessionKey);
+              postCancelReplacementGuard.delete(s.sessionKey);
+              clearSessionConfigState(s.sessionKey);
+              if (restoringSessions.get(s.sessionKey) === attemptGen) {
+                restoringSessions.delete(s.sessionKey);
+              }
+              store.removeSession(s.sessionKey);
+              const freshKey = store.createSession({
+                remoteSessionId: fresh.sessionId,
+                cwd: sessOpts.cwd,
+                configOptions: fresh.configOptions,
+                select: wasActive,
+              });
+              clearSessionConfigState(freshKey);
+              sessionOptionsByKey.set(freshKey, sessOpts);
+              await applyFreshSessionPreferences(
+                drv,
+                freshKey,
+                fresh.sessionId,
+                fresh.configOptions,
+                isCurrentAttempt,
+              );
+              if (!isCurrentAttempt()) {
+                if (restoringDriver === drv) restoringDriver = null;
+                await drv.close();
+                return;
+              }
+            } catch {
+              if (!isCurrentAttempt()) {
+                if (restoringDriver === drv) restoringDriver = null;
+                await drv.close();
+                return;
+              }
+              clearTerminalDecodersForSession(s.sessionKey);
+              sessionOptionsByKey.delete(s.sessionKey);
+              postCancelReplacementGuard.delete(s.sessionKey);
+              clearSessionConfigState(s.sessionKey);
+              if (restoringSessions.get(s.sessionKey) === attemptGen) {
+                restoringSessions.delete(s.sessionKey);
+              }
+              store.removeSession(s.sessionKey);
+            }
           }
         }
+
+        if (!isCurrentAttempt()) {
+          if (restoringDriver === drv) restoringDriver = null;
+          await drv.close();
+          return;
+        }
+        restoringDriver = null;
+        driver = drv;
+        store.setConnectionState({
+          phase: "connected",
+          protocolVersion: drv.version,
+          ...(drv.agentName !== undefined ? { agentName: drv.agentName } : {}),
+        });
+      } finally {
+        cleanupAttemptRestorationFlags();
       }
     },
 
     async newSession(rawOpts, select = true) {
       const drv = requireConnectedDriver();
+      const openGen = connectionGeneration;
       const sessOpts = rawOpts ?? options.defaultSession;
       if (!sessOpts) {
         throw new SessionError(
@@ -1800,18 +2276,29 @@ export function createAcpController(
       const releaseSlot = store.reserveSessionSlot();
       try {
         const res = await drv.newSession(sessOpts);
+        if (destroyed || connectionGeneration !== openGen) {
+          throw new SessionError(
+            "CONNECTION_CLOSED",
+            "ACP connection changed during session/new",
+            { phase: "session/new", retryable: true },
+          );
+        }
+        releaseSlot();
         const sk = store.createSession({
           remoteSessionId: res.sessionId,
           cwd: sessOpts.cwd,
           configOptions: res.configOptions,
           select,
         });
+        clearSessionConfigState(sk);
         sessionOptionsByKey.set(sk, sessOpts);
         await applyFreshSessionPreferences(
           drv,
           sk,
           res.sessionId,
           res.configOptions,
+          () =>
+            !destroyed && connectionGeneration === openGen && driver === drv,
         );
         return sk;
       } finally {
@@ -1821,6 +2308,7 @@ export function createAcpController(
 
     async openSession(remoteSessionId, rawOpts) {
       const drv = requireConnectedDriver();
+      const openGen = connectionGeneration;
       if (isRetiredRemoteSession(remoteSessionId)) {
         throw new SessionError(
           "SESSION_WEDGED",
@@ -1839,7 +2327,7 @@ export function createAcpController(
       const inFlight = inFlightOpensByRemoteId.get(remoteSessionId);
       if (inFlight) {
         const key = await inFlight;
-        if (select && store.getSessionSnapshot(key)) {
+        if (select && store.getSessionMeta(key)) {
           store.selectSession(key);
         }
         return key;
@@ -1861,30 +2349,49 @@ export function createAcpController(
         const releaseSlot = store.reserveSessionSlot();
         try {
           // Create local session record before replay so streamed replay updates land directly in it!
+          releaseSlot();
           const sk = store.createSession({
             remoteSessionId,
             cwd: sessOpts.cwd,
             select,
           });
+          clearSessionConfigState(sk);
           sessionOptionsByKey.set(sk, sessOpts);
+          restoringSessions.set(sk, openGen);
           try {
             const res =
               history === "all"
-                ? await runWithReplayLoad(sk, () =>
+                ? await runWithReplayLoad(sk, openGen, () =>
                     drv.openSession(remoteSessionId, sessOpts, history),
                   )
                 : await drv.openSession(remoteSessionId, sessOpts, history);
-            store.setConfigOptions(sk, res.configOptions);
+            if (destroyed || connectionGeneration !== openGen) {
+              throw new SessionError(
+                "CONNECTION_CLOSED",
+                "ACP connection changed while opening session",
+                { phase: "session/open", retryable: true },
+              );
+            }
+            if (res.configOptions.length > 0 || !configOrderByKey.has(sk)) {
+              resetAndSetConfigOptions(sk, res.configOptions);
+            }
             if (res.historyGap) {
               store.recordGap(sk, 1);
             }
             // Intentionally DO NOT apply `newSessionMode` or `modelPreference` on openSession!
             return sk;
           } catch (err) {
-            clearTerminalDecodersForSession(sk);
-            sessionOptionsByKey.delete(sk);
-            store.removeSession(sk);
+            if (!destroyed && connectionGeneration === openGen) {
+              clearTerminalDecodersForSession(sk);
+              clearSessionConfigState(sk);
+              sessionOptionsByKey.delete(sk);
+              store.removeSession(sk);
+            }
             throw err;
+          } finally {
+            if (restoringSessions.get(sk) === openGen) {
+              restoringSessions.delete(sk);
+            }
           }
         } finally {
           releaseSlot();
@@ -1903,14 +2410,18 @@ export function createAcpController(
 
     async closeSession(sessionKey) {
       const drv = requireConnectedDriver();
-      const snap = store.getSessionSnapshot(sessionKey);
-      if (!snap) return;
+      const meta = store.getSessionMeta(sessionKey);
+      if (!meta) return;
 
       const wasCancelling =
-        snap.phase === "cancelling" || snap.cancellingFenceCount > 0;
-      const remoteId = snap.remoteSessionId;
+        meta.phase === "cancelling" || meta.cancellingFenceCount > 0;
+      const remoteId = meta.remoteSessionId;
       clearCancelTimer(sessionKey);
       clearTerminalDecodersForSession(sessionKey);
+      clearSessionConfigState(sessionKey);
+      restoringSessions.delete(sessionKey);
+      preservingHistory.delete(sessionKey);
+      replayByKey.delete(sessionKey);
       postCancelReplacementGuard.delete(sessionKey);
       activeTurnsByKey.delete(sessionKey);
       sessionOptionsByKey.delete(sessionKey);
@@ -1943,6 +2454,10 @@ export function createAcpController(
       if (sk) {
         clearCancelTimer(sk);
         clearTerminalDecodersForSession(sk);
+        clearSessionConfigState(sk);
+        restoringSessions.delete(sk);
+        preservingHistory.delete(sk);
+        replayByKey.delete(sk);
         postCancelReplacementGuard.delete(sk);
         activeTurnsByKey.delete(sk);
         sessionOptionsByKey.delete(sk);
@@ -1962,19 +2477,19 @@ export function createAcpController(
 
     async resetSession(sessionKey, overrideOptions) {
       const drv = requireConnectedDriver();
-      const snap = store.getSessionSnapshot(sessionKey);
-      if (!snap) {
+      const meta = store.getSessionMeta(sessionKey);
+      if (!meta) {
         throw new SessionError(
           "SESSION_NOT_FOUND",
           `Unknown SessionKey: ${sessionKey}`,
         );
       }
 
-      const wasActive = store.getSnapshot().activeSessionKey === sessionKey;
+      const wasActive = store.activeSessionKey === sessionKey;
       const savedOpts =
         overrideOptions ??
         sessionOptionsByKey.get(sessionKey) ??
-        (snap.cwd ? { cwd: snap.cwd } : options.defaultSession);
+        (meta.cwd ? { cwd: meta.cwd } : options.defaultSession);
 
       if (!savedOpts) {
         throw new SessionError(
@@ -1984,7 +2499,7 @@ export function createAcpController(
         );
       }
 
-      const oldRemoteId = snap.remoteSessionId;
+      const oldRemoteId = meta.remoteSessionId;
       const tomb: TombstoneEntry = {
         generation: connectionGeneration,
         closeConfirmed: false,
@@ -1993,6 +2508,10 @@ export function createAcpController(
 
       clearCancelTimer(sessionKey);
       clearTerminalDecodersForSession(sessionKey);
+      clearSessionConfigState(sessionKey);
+      restoringSessions.delete(sessionKey);
+      preservingHistory.delete(sessionKey);
+      replayByKey.delete(sessionKey);
       postCancelReplacementGuard.delete(sessionKey);
       const active = activeTurnsByKey.get(sessionKey);
       if (active) {
@@ -2054,14 +2573,27 @@ export function createAcpController(
       }> => {
         try {
           const drv = requireConnectedDriver();
-          const snap = store.getSessionSnapshot(sessionKey);
-          if (!snap) {
+          const meta = store.getSessionMeta(sessionKey);
+          if (!meta) {
             throw new SessionError(
               "SESSION_NOT_FOUND",
               `Unknown SessionKey: ${sessionKey}`,
             );
           }
-          if (snap.phase === "cancelling" || snap.cancellingFenceCount > 0) {
+          if (isSessionRestoring(sessionKey)) {
+            throw new SessionError(
+              "SESSION_BUSY",
+              "Session is still restoring history",
+              {
+                protocol: drv.version,
+                phase: "prompt",
+                retryable: true,
+                accepted: false,
+                completionUnknown: false,
+              },
+            );
+          }
+          if (meta.phase === "cancelling" || meta.cancellingFenceCount > 0) {
             throw new SessionError(
               "SESSION_CANCELLING",
               "Session is awaiting cancellation acknowledgement; wait or call resetSession",
@@ -2073,7 +2605,7 @@ export function createAcpController(
               },
             );
           }
-          if (snap.activeTurnId !== null || activeTurnsByKey.has(sessionKey)) {
+          if (meta.activeTurnId !== null || activeTurnsByKey.has(sessionKey)) {
             throw new SessionError(
               "SESSION_BUSY",
               "Session already has an active turn",
@@ -2090,14 +2622,14 @@ export function createAcpController(
             ? null
             : store.composer.beginSend(sessionKey);
 
-          let blocks: ContentBlock[];
+          let blocks: AcpContentBlock[];
           let userText = "";
           try {
             if (explicitBlocks) {
               blocks = [...explicitBlocks];
               userText = blocks
                 .filter(
-                  (b): b is Extract<ContentBlock, { type: "text" }> =>
+                  (b): b is Extract<AcpContentBlock, { type: "text" }> =>
                     b.type === "text",
                 )
                 .map((b) => b.text)
@@ -2109,15 +2641,7 @@ export function createAcpController(
                 blocks.push({ type: "text", text: lockedDraft!.text });
               }
               for (const att of lockedDraft!.attachments) {
-                blocks.push({
-                  type: "image",
-                  mimeType: att.mimeType,
-                  data: att.dataBase64 ?? "",
-                  ...(att.previewUrl !== undefined &&
-                  !att.previewUrl.startsWith("blob:")
-                    ? { uri: att.previewUrl }
-                    : {}),
-                });
+                blocks.push(mapComposerAttachmentToPromptBlock(att, drv));
               }
             }
 
@@ -2125,22 +2649,63 @@ export function createAcpController(
               throw new SessionError(
                 "INVALID_CONFIGURATION",
                 "Cannot send an empty prompt",
-                { protocol: drv.version, phase: "prompt" },
+                {
+                  protocol: drv.version,
+                  phase: "prompt",
+                  accepted: false,
+                  completionUnknown: false,
+                },
               );
             }
 
             for (const b of blocks) {
-              if (b.type === "image" && !drv.promptCapabilities.image) {
+              if (b.type === "image") {
+                if (!drv.promptCapabilities.image) {
+                  throw new SessionError(
+                    "CAPABILITY_REQUIRED",
+                    "Agent does not support image prompt blocks",
+                    {
+                      protocol: drv.version,
+                      phase: "prompt",
+                      accepted: false,
+                      completionUnknown: false,
+                    },
+                  );
+                }
+                if (typeof b.data !== "string" || b.data.length === 0) {
+                  throw new SessionError(
+                    "INVALID_CONFIGURATION",
+                    "Image prompt block has no inline content",
+                    {
+                      protocol: drv.version,
+                      phase: "prompt",
+                      accepted: false,
+                      completionUnknown: false,
+                    },
+                  );
+                }
+              } else if (
+                b.type === "resource" &&
+                !drv.promptCapabilities.embeddedContext
+              ) {
                 throw new SessionError(
                   "CAPABILITY_REQUIRED",
-                  "Agent does not support image prompt blocks",
-                  { protocol: drv.version, phase: "prompt" },
+                  "Agent does not support file attachments (embeddedContext)",
+                  {
+                    protocol: drv.version,
+                    phase: "prompt",
+                    accepted: false,
+                    completionUnknown: false,
+                  },
                 );
               }
             }
           } catch (preflightErr) {
             if (lockedDraft) {
               store.composer.abortSend(sessionKey);
+            }
+            if (preflightErr instanceof SessionError) {
+              store.emitError(preflightErr, sessionKey);
             }
             failDispatched(preflightErr);
             throw preflightErr;
@@ -2159,10 +2724,12 @@ export function createAcpController(
             sessionKey,
             turnId: submissionTurnId,
             userText,
+            startedAt: Date.now(),
             ...(lockedDraft
               ? {
                   attachments: lockedDraft.attachments.map((a) => ({
                     id: a.id,
+                    ...(a.kind !== undefined ? { kind: a.kind } : {}),
                     name: a.name,
                     mimeType: a.mimeType,
                     byteLength: a.byteLength,
@@ -2176,7 +2743,7 @@ export function createAcpController(
 
           const ctx: ActiveTurnContext = {
             sessionKey,
-            remoteSessionId: snap.remoteSessionId,
+            remoteSessionId: meta.remoteSessionId,
             turnId: submissionTurnId,
             userMessageId: started.userMessageId,
             hasLockedDraft: lockedDraft !== null,
@@ -2195,7 +2762,7 @@ export function createAcpController(
 
           try {
             const promptRes = await drv.sendPrompt(
-              snap.remoteSessionId,
+              meta.remoteSessionId,
               blocks,
               () => {
                 ctx.dispatched = true;
@@ -2244,14 +2811,19 @@ export function createAcpController(
 
             const status =
               stopReason === "cancelled" ? "cancelled" : "completed";
+            const turnUsage = isRecord(promptRes)
+              ? parseWireTokenUsage(promptRes["usage"], "turn")
+              : undefined;
             // If already locally settled by v2 interrupt(), don't overwrite `cancelling` phase!
-            const curSnap = store.getSessionSnapshot(sessionKey);
-            if (curSnap && curSnap.activeTurnId === submissionTurnId) {
+            const curMeta = store.getSessionMeta(sessionKey);
+            if (curMeta && curMeta.activeTurnId === submissionTurnId) {
               store.settleTurn({
                 sessionKey,
                 turnId: submissionTurnId,
                 status,
                 stopReason,
+                completedAt: Date.now(),
+                ...(turnUsage !== undefined ? { usage: turnUsage } : {}),
               });
             }
             return { status, stopReason };
@@ -2283,13 +2855,17 @@ export function createAcpController(
               }
               failDispatched(mapped);
             } else {
-              const curSnap = store.getSessionSnapshot(sessionKey);
-              if (curSnap && curSnap.activeTurnId === submissionTurnId) {
+              const curMeta = store.getSessionMeta(sessionKey);
+              if (curMeta && curMeta.activeTurnId === submissionTurnId) {
                 store.settleTurn({
                   sessionKey,
                   turnId: submissionTurnId,
                   status: "failed",
                   diagnostic: mapped.message,
+                  completedAt: Date.now(),
+                  ...(mapped.completionUnknown
+                    ? { deliveryUncertain: true }
+                    : {}),
                   nextSessionPhase: "error",
                 });
               }
@@ -2316,8 +2892,8 @@ export function createAcpController(
 
     async interrupt(sessionKey, expectedTurnId) {
       const drv = requireConnectedDriver();
-      const snap = store.getSessionSnapshot(sessionKey);
-      if (!snap) {
+      const meta = store.getSessionMeta(sessionKey);
+      if (!meta) {
         throw new SessionError(
           "SESSION_NOT_FOUND",
           `Unknown SessionKey: ${sessionKey}`,
@@ -2333,9 +2909,7 @@ export function createAcpController(
       }
 
       // Cancel any pending interactions for this session immediately
-      for (const int of snap.pendingInteractions) {
-        store.revokeInteraction(int.id, undefined, sessionKey);
-      }
+      store.revokeSessionInteractions(sessionKey);
 
       if (drv.version === 2 && active) {
         activeTurnsByKey.delete(sessionKey);
@@ -2346,22 +2920,23 @@ export function createAcpController(
           turnId: active.turnId,
           status: "cancelled",
           stopReason: "cancelled",
+          completedAt: Date.now(),
           nextSessionPhase: "cancelling",
         });
 
         clearCancelTimer(sessionKey);
         const timer = setTimeout(() => {
           cancelTimersByKey.delete(sessionKey);
-          const currentSnap = store.getSessionSnapshot(sessionKey);
+          const currentMeta = store.getSessionMeta(sessionKey);
           if (
-            currentSnap &&
-            currentSnap.cancellingFenceCount > 0 &&
-            currentSnap.phase === "cancelling"
+            currentMeta &&
+            currentMeta.cancellingFenceCount > 0 &&
+            currentMeta.phase === "cancelling"
           ) {
             store.emitDiagnostic({
               code: "CANCEL_ACK_TIMEOUT",
               sessionKey,
-              sessionId: currentSnap.remoteSessionId,
+              sessionId: currentMeta.remoteSessionId,
               detail: `Agent did not acknowledge cancellation within ${cancelAckTimeoutMs}ms; call resetSession(sessionKey) to recover without reconnect`,
             });
           }
@@ -2369,7 +2944,7 @@ export function createAcpController(
         cancelTimersByKey.set(sessionKey, timer);
 
         try {
-          await drv.cancel(snap.remoteSessionId);
+          await drv.cancel(meta.remoteSessionId);
           active.resolveSettled("cancelled");
         } catch (err) {
           clearCancelTimer(sessionKey);
@@ -2381,32 +2956,172 @@ export function createAcpController(
         return;
       }
 
-      await drv.cancel(snap.remoteSessionId);
+      await drv.cancel(meta.remoteSessionId);
     },
 
     async setConfigOption(sessionKey, configId, value) {
       const drv = requireConnectedDriver();
-      const snap = store.getSessionSnapshot(sessionKey);
-      if (!snap) {
+      const reqGen = connectionGeneration;
+      const meta = store.getSessionMeta(sessionKey);
+      if (!meta) {
         throw new SessionError(
           "SESSION_NOT_FOUND",
           `Unknown SessionKey: ${sessionKey}`,
         );
       }
-      const updated = await drv.setConfigOption(
-        snap.remoteSessionId,
+      if (isSessionRestoring(sessionKey)) {
+        throw new SessionError(
+          "SESSION_BUSY",
+          "Session is still restoring history",
+          {
+            protocol: drv.version,
+            phase: "session/set_config_option",
+            retryable: true,
+          },
+        );
+      }
+      const composerSeq = store.composer.beginConfigOptionRequest(
+        sessionKey,
         configId,
         value,
       );
-      if (updated.length > 0) {
-        store.setConfigOptions(sessionKey, updated);
-      } else {
-        store.setConfigOptions(
-          sessionKey,
-          snap.configOptions.map((o) =>
-            o.id === configId ? { ...o, currentValue: value } : o,
-          ),
+      const state = ensureConfigOrderState(sessionKey);
+      const reqSeq = ++state.nextSeq;
+      const targetField = ensureConfigFieldOrder(state, configId);
+      targetField.latestClientReqSeq = reqSeq;
+      targetField.pendingClientReqSeq = reqSeq;
+
+      try {
+        const updated = await drv.setConfigOption(
+          meta.remoteSessionId,
+          configId,
+          value,
         );
+        store.composer.settleConfigOptionRequest(
+          sessionKey,
+          configId,
+          composerSeq,
+        );
+        if (destroyed || connectionGeneration !== reqGen) return;
+        const latestMeta = store.getSessionMeta(sessionKey);
+        if (!latestMeta) return;
+
+        const curState = ensureConfigOrderState(sessionKey);
+        const curTarget = ensureConfigFieldOrder(curState, configId);
+        if (curTarget.pendingClientReqSeq === reqSeq) {
+          curTarget.pendingClientReqSeq = null;
+        }
+        const ownsTarget =
+          curTarget.latestClientReqSeq === reqSeq &&
+          curTarget.appliedSeq <= reqSeq;
+
+        if (updated.length === 0) {
+          if (!ownsTarget) return;
+          curTarget.appliedSeq = reqSeq;
+          store.setConfigOptions(
+            sessionKey,
+            latestMeta.configOptions.map((o) =>
+              o.id === configId ? { ...o, currentValue: value } : o,
+            ),
+          );
+          return;
+        }
+
+        const currentById = new Map(
+          latestMeta.configOptions.map((o) => [o.id, o] as const),
+        );
+        const incomingById = new Map(updated.map((o) => [o.id, o] as const));
+
+        const orderedIds: string[] = [];
+        const seenIds = new Set<string>();
+        if (reqSeq >= curState.latestStructureSeq) {
+          curState.latestStructureSeq = reqSeq;
+          for (const inc of updated) {
+            seenIds.add(inc.id);
+            orderedIds.push(inc.id);
+          }
+          for (const cur of latestMeta.configOptions) {
+            if (seenIds.has(cur.id)) continue;
+            const f = ensureConfigFieldOrder(curState, cur.id);
+            if (f.latestClientReqSeq > reqSeq || f.appliedSeq > reqSeq) {
+              seenIds.add(cur.id);
+              orderedIds.push(cur.id);
+            }
+          }
+        } else {
+          for (const cur of latestMeta.configOptions) {
+            seenIds.add(cur.id);
+            orderedIds.push(cur.id);
+          }
+        }
+
+        const merged: SessionConfigOption[] = [];
+        for (const id of orderedIds) {
+          const cur = currentById.get(id);
+          const inc = incomingById.get(id);
+          const f = ensureConfigFieldOrder(curState, id);
+
+          if (id === configId) {
+            if (ownsTarget) {
+              f.appliedSeq = reqSeq;
+              if (inc) {
+                merged.push(inc);
+              } else if (cur) {
+                merged.push({ ...cur, currentValue: value });
+              }
+            } else if (cur) {
+              merged.push(cur);
+            } else if (inc) {
+              merged.push(inc);
+            }
+            continue;
+          }
+
+          if (f.latestClientReqSeq > reqSeq || f.appliedSeq > reqSeq) {
+            if (cur) merged.push(cur);
+            else if (inc) merged.push(inc);
+            continue;
+          }
+
+          if (
+            f.pendingClientReqSeq !== null &&
+            f.pendingClientReqSeq < reqSeq
+          ) {
+            if (inc) merged.push(inc);
+            else if (cur) merged.push(cur);
+            continue;
+          }
+
+          if (inc) {
+            if (!cur || !areConfigOptionsEqual(cur, inc)) {
+              f.appliedSeq = reqSeq;
+            }
+            merged.push(inc);
+          } else if (cur) {
+            merged.push(cur);
+          }
+        }
+
+        store.setConfigOptions(sessionKey, merged);
+      } catch (err) {
+        store.composer.settleConfigOptionRequest(
+          sessionKey,
+          configId,
+          composerSeq,
+        );
+        if (!destroyed && connectionGeneration === reqGen) {
+          const curState = configOrderByKey.get(sessionKey);
+          const curTarget = curState?.fields.get(configId);
+          if (curTarget) {
+            if (curTarget.pendingClientReqSeq === reqSeq) {
+              curTarget.pendingClientReqSeq = null;
+            }
+            if (curTarget.latestClientReqSeq === reqSeq) {
+              curTarget.latestClientReqSeq = curTarget.appliedSeq;
+            }
+          }
+        }
+        throw err;
       }
     },
 
@@ -2431,6 +3146,7 @@ export function createAcpController(
     async destroy() {
       if (destroyed) return;
       destroyed = true;
+      connectionGeneration += 1;
       connectAbort?.abort();
       for (const sk of cancelTimersByKey.keys()) {
         clearCancelTimer(sk);
@@ -2448,16 +3164,24 @@ export function createAcpController(
       activeTurnsByKey.clear();
       inFlightOpensByRemoteId.clear();
       postCancelReplacementGuard.clear();
+      preservingHistory.clear();
+      restoringSessions.clear();
       replayByKey.clear();
+      configOrderByKey.clear();
       terminalDecoders.clear();
       sessionOptionsByKey.clear();
       retiredTombstones.clear();
 
-      const old = driver;
+      const oldDriver = driver;
+      const oldRestoring = restoringDriver;
       driver = null;
+      restoringDriver = null;
       store.destroy();
-      if (old) {
-        await old.close();
+      if (oldDriver) {
+        await oldDriver.close();
+      }
+      if (oldRestoring && oldRestoring !== oldDriver) {
+        await oldRestoring.close();
       }
     },
   };
@@ -2570,7 +3294,23 @@ function mapPromptFailure(
   protocol: AcpProtocolVersion,
   dispatched: boolean,
 ): SessionError {
-  if (err instanceof SessionError) return err;
+  if (err instanceof SessionError) {
+    if (
+      dispatched &&
+      err.code !== "CONTROLLER_DESTROYED" &&
+      !err.completionUnknown
+    ) {
+      return new SessionError(err.code, err.message, {
+        cause: err.cause ?? err,
+        protocol: err.protocol ?? protocol,
+        phase: err.phase ?? "prompt",
+        retryable: false,
+        accepted: true,
+        completionUnknown: true,
+      });
+    }
+    return err;
+  }
   const definitelyNotDelivered =
     !dispatched ||
     (err instanceof RequestError &&
@@ -2588,6 +3328,174 @@ function mapPromptFailure(
       completionUnknown: accepted && !(err instanceof RequestError),
     },
   );
+}
+
+const TEXTUAL_APPLICATION_MIMES = new Set([
+  "application/json",
+  "application/jsonl",
+  "application/ndjson",
+  "application/ld+json",
+  "application/xml",
+  "application/xhtml+xml",
+  "application/javascript",
+  "application/x-javascript",
+  "application/ecmascript",
+  "application/typescript",
+  "application/x-typescript",
+  "application/yaml",
+  "application/x-yaml",
+  "application/toml",
+  "application/x-toml",
+  "application/x-sh",
+  "application/x-shellscript",
+  "application/sql",
+  "application/graphql",
+]);
+
+function isTextualMimeType(mimeType: string): boolean {
+  const base = mimeType.split(";", 1)[0]!.trim().toLowerCase();
+  if (!base) return false;
+  if (base.startsWith("text/")) return true;
+  if (
+    base.endsWith("+json") ||
+    base.endsWith("+xml") ||
+    base.endsWith("+yaml")
+  ) {
+    return true;
+  }
+  return TEXTUAL_APPLICATION_MIMES.has(base);
+}
+
+function isWireUrl(candidate: string | undefined): candidate is string {
+  if (
+    !candidate ||
+    candidate.startsWith("blob:") ||
+    candidate.startsWith("data:")
+  ) {
+    return false;
+  }
+  try {
+    return new URL(candidate).protocol.length > 1;
+  } catch {
+    return false;
+  }
+}
+
+function resolveFileResourceUri(att: {
+  readonly name: string;
+  readonly previewUrl?: string;
+}): string {
+  if (isWireUrl(att.previewUrl)) {
+    return att.previewUrl;
+  }
+  const segments = att.name
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter((seg) => seg.length > 0)
+    .map((seg) => encodeURIComponent(seg));
+  return `file:///${segments.length > 0 ? segments.join("/") : "attachment"}`;
+}
+
+function tryDecodeStrictBase64Utf8(b64: string): string | null {
+  try {
+    const bin = globalThis.atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+function mapComposerAttachmentToPromptBlock(
+  att: ComposerAttachment,
+  drv: InternalProtocolDriver,
+): AcpContentBlock {
+  const kind = att.kind ?? "image";
+  if (kind === "file") {
+    if (!drv.promptCapabilities.embeddedContext) {
+      throw new SessionError(
+        "CAPABILITY_REQUIRED",
+        "Agent does not support file attachments (embeddedContext)",
+        {
+          protocol: drv.version,
+          phase: "prompt",
+          accepted: false,
+          completionUnknown: false,
+        },
+      );
+    }
+    const isEmptyZeroByte = att.dataBase64 === "" && att.byteLength === 0;
+    if (
+      typeof att.dataBase64 !== "string" ||
+      (att.dataBase64.length === 0 && !isEmptyZeroByte)
+    ) {
+      throw new SessionError(
+        "INVALID_CONFIGURATION",
+        `Attachment "${att.name}" has no inline content`,
+        {
+          protocol: drv.version,
+          phase: "prompt",
+          accepted: false,
+          completionUnknown: false,
+        },
+      );
+    }
+    const uri = resolveFileResourceUri(att);
+    const mimeType = att.mimeType.trim() || "application/octet-stream";
+    if (isTextualMimeType(mimeType)) {
+      if (att.dataBase64.length === 0) {
+        return {
+          type: "resource",
+          resource: { uri, mimeType, text: "" },
+        };
+      }
+      const decoded = tryDecodeStrictBase64Utf8(att.dataBase64);
+      if (decoded !== null) {
+        return {
+          type: "resource",
+          resource: { uri, mimeType, text: decoded },
+        };
+      }
+    }
+    return {
+      type: "resource",
+      resource: { uri, mimeType, blob: att.dataBase64 },
+    };
+  }
+
+  if (!drv.promptCapabilities.image) {
+    throw new SessionError(
+      "CAPABILITY_REQUIRED",
+      "Agent does not support image prompt blocks",
+      {
+        protocol: drv.version,
+        phase: "prompt",
+        accepted: false,
+        completionUnknown: false,
+      },
+    );
+  }
+  if (typeof att.dataBase64 !== "string" || att.dataBase64.length === 0) {
+    throw new SessionError(
+      "INVALID_CONFIGURATION",
+      `Attachment "${att.name}" has no inline content`,
+      {
+        protocol: drv.version,
+        phase: "prompt",
+        accepted: false,
+        completionUnknown: false,
+      },
+    );
+  }
+  return {
+    type: "image",
+    mimeType: att.mimeType,
+    data: att.dataBase64,
+    ...(isWireUrl(att.previewUrl) ? { uri: att.previewUrl } : {}),
+  };
 }
 
 function toV2SessionReq(opts: AcpSessionOptions): acpV2.NewSessionRequest {
@@ -2674,14 +3582,153 @@ function normalizePermissionOptions(raw: unknown): PermissionOptionItem[] {
   if (!Array.isArray(raw)) return [];
   return raw.slice(0, 32).flatMap((item, idx) => {
     if (!isRecord(item)) return [];
+    const description = asString(item["description"]);
+    const durationLabel =
+      asString(item["durationLabel"]) ?? asString(item["duration"]);
     return [
       {
-        id: asString(item["optionId"]) ?? `option-${idx}`,
-        name: asString(item["name"]) ?? `Option ${idx + 1}`,
+        id:
+          asString(item["optionId"]) ?? asString(item["id"]) ?? `option-${idx}`,
+        name:
+          asString(item["name"]) ??
+          asString(item["label"]) ??
+          `Option ${idx + 1}`,
         kind: asString(item["kind"]) ?? "unknown",
+        ...(description !== undefined ? { description } : {}),
+        ...(durationLabel !== undefined ? { durationLabel } : {}),
       },
     ];
   });
+}
+
+function asFiniteTimestamp(val: unknown): number | undefined {
+  return typeof val === "number" && Number.isFinite(val) && val > 0
+    ? val
+    : undefined;
+}
+
+function asNonNegativeInt(val: unknown): number | undefined {
+  return typeof val === "number" && Number.isFinite(val) && val >= 0
+    ? Math.trunc(val)
+    : undefined;
+}
+
+function asPositiveInt(val: unknown): number | undefined {
+  return typeof val === "number" && Number.isFinite(val) && val >= 1
+    ? Math.trunc(val)
+    : undefined;
+}
+
+function parseWireTokenUsage(
+  raw: unknown,
+  defaultScope: "turn" | "session",
+): SessionTokenUsage | undefined {
+  if (!isRecord(raw)) return undefined;
+  const scope =
+    raw["scope"] === "turn" || raw["scope"] === "session"
+      ? raw["scope"]
+      : defaultScope;
+  const inputTokens =
+    asNonNegativeInt(raw["inputTokens"]) ??
+    asNonNegativeInt(raw["promptTokens"]);
+  const outputTokens =
+    asNonNegativeInt(raw["outputTokens"]) ??
+    asNonNegativeInt(raw["completionTokens"]);
+  const cachedReadTokens = asNonNegativeInt(raw["cachedReadTokens"]);
+  const cachedWriteTokens = asNonNegativeInt(raw["cachedWriteTokens"]);
+  const reasoningTokens =
+    asNonNegativeInt(raw["reasoningTokens"]) ??
+    asNonNegativeInt(raw["thoughtTokens"]);
+  const totalTokens = asNonNegativeInt(raw["totalTokens"]);
+  if (
+    inputTokens === undefined &&
+    outputTokens === undefined &&
+    cachedReadTokens === undefined &&
+    cachedWriteTokens === undefined &&
+    reasoningTokens === undefined &&
+    totalTokens === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    scope,
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cachedReadTokens !== undefined ? { cachedReadTokens } : {}),
+    ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+  };
+}
+
+function parseWireContextOccupancy(
+  raw: unknown,
+): SessionContextOccupancy | undefined {
+  if (!isRecord(raw)) return undefined;
+  const usedTokens =
+    asNonNegativeInt(raw["usedTokens"]) ?? asNonNegativeInt(raw["used"]);
+  const contextWindow =
+    asNonNegativeInt(raw["contextWindow"]) ?? asNonNegativeInt(raw["size"]);
+  if (
+    usedTokens === undefined ||
+    contextWindow === undefined ||
+    contextWindow <= 0
+  ) {
+    return undefined;
+  }
+  const bd = isRecord(raw["breakdown"]) ? raw["breakdown"] : undefined;
+  const systemTokens = asNonNegativeInt(bd?.["systemTokens"]);
+  const toolsTokens = asNonNegativeInt(bd?.["toolsTokens"]);
+  const messagesTokens = asNonNegativeInt(bd?.["messagesTokens"]);
+  const hasBreakdown =
+    systemTokens !== undefined ||
+    toolsTokens !== undefined ||
+    messagesTokens !== undefined;
+  return {
+    usedTokens,
+    contextWindow,
+    ...(hasBreakdown
+      ? {
+          breakdown: {
+            ...(systemTokens !== undefined ? { systemTokens } : {}),
+            ...(toolsTokens !== undefined ? { toolsTokens } : {}),
+            ...(messagesTokens !== undefined ? { messagesTokens } : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+function areConfigOptionsEqual(
+  a: SessionConfigOption,
+  b: SessionConfigOption,
+): boolean {
+  if (
+    a.id !== b.id ||
+    a.name !== b.name ||
+    a.description !== b.description ||
+    a.category !== b.category ||
+    a.type !== b.type ||
+    a.currentValue !== b.currentValue ||
+    Boolean(a.readOnly) !== Boolean(b.readOnly)
+  ) {
+    return false;
+  }
+  const aOpts = a.options ?? [];
+  const bOpts = b.options ?? [];
+  if (aOpts.length !== bOpts.length) return false;
+  for (let i = 0; i < aOpts.length; i += 1) {
+    const ao = aOpts[i]!;
+    const bo = bOpts[i]!;
+    if (
+      ao.id !== bo.id ||
+      ao.name !== bo.name ||
+      ao.description !== bo.description
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function normalizeConfigOptions(raw: unknown): SessionConfigOption[] {
@@ -2852,19 +3899,93 @@ function decodeBase64Bytes(
   }
 }
 
+function matchNumberedLinePrefixLen(
+  text: string,
+  start: number,
+  end: number,
+): number {
+  if (start === end) return 0;
+  let i = start;
+  while (i < end) {
+    const c = text.charCodeAt(i);
+    if (c < 48 || c > 57) break;
+    i += 1;
+  }
+  if (
+    i > start &&
+    i + 1 < end &&
+    text.charCodeAt(i) === 58 &&
+    text.charCodeAt(i + 1) === 32
+  ) {
+    return i + 2 - start;
+  }
+  return -1;
+}
+
+function stripNumberedFileDisplayText(rawText: string): string {
+  if (rawText.length === 0) return rawText;
+  let hasNumberedLine = false;
+  const parts: string[] = [];
+  let cursor = 0;
+  while (cursor <= rawText.length) {
+    const nl = rawText.indexOf("\n", cursor);
+    const lineEnd = nl === -1 ? rawText.length : nl;
+    const prefixLen = matchNumberedLinePrefixLen(rawText, cursor, lineEnd);
+    if (prefixLen < 0) {
+      return rawText;
+    }
+    if (prefixLen > 0) {
+      hasNumberedLine = true;
+    }
+    const strippedLine = rawText.slice(cursor + prefixLen, lineEnd);
+    if (nl === -1) {
+      parts.push(strippedLine);
+      break;
+    }
+    parts.push(`${strippedLine}\n`);
+    cursor = nl + 1;
+  }
+  return hasNumberedLine ? parts.join("") : rawText;
+}
+
 function projectAcpToolUpdate(
   toolCallId: string,
   raw: Record<string, unknown>,
   updateKind: "tool_call" | "tool_call_update" | "tool_call_content_chunk",
+  isLive = true,
 ) {
-  const rawStatus = asString(raw["status"]);
-  const status: ToolStatus | undefined =
-    rawStatus === "pending" ||
-    rawStatus === "in_progress" ||
-    rawStatus === "completed" ||
-    rawStatus === "failed"
-      ? rawStatus
-      : undefined;
+  const rawStatusStr = asString(raw["status"]);
+  let status: ToolStatus | undefined;
+  let rawStatus: string | undefined;
+  if (rawStatusStr !== undefined) {
+    const norm = normalizeToolStatus(rawStatusStr);
+    status = norm.status;
+    rawStatus = norm.rawStatus;
+  }
+
+  const meta = isRecord(raw["_meta"]) ? raw["_meta"] : undefined;
+  if (meta?.["verdict"] === "auto_denied") {
+    status = "auto_denied";
+    rawStatus = undefined;
+  }
+  const timing = meta && isRecord(meta["timing"]) ? meta["timing"] : undefined;
+  const parentCallId =
+    asString(raw["parentToolCallId"]) ??
+    asString(raw["parentCallId"]) ??
+    asString(meta?.["parentToolCallId"]) ??
+    asString(meta?.["parentCallId"]);
+
+  const explicitStartedAt = asFiniteTimestamp(timing?.["startedAt"]);
+  const explicitCompletedAt = asFiniteTimestamp(timing?.["completedAt"]);
+  const nowMs = isLive ? Date.now() : undefined;
+  const startedAt =
+    explicitStartedAt ??
+    (updateKind === "tool_call" && nowMs !== undefined ? nowMs : undefined);
+  const completedAt =
+    explicitCompletedAt ??
+    (status !== undefined && !isToolStatusActive(status) && nowMs !== undefined
+      ? nowMs
+      : undefined);
 
   const locations: string[] | undefined = Array.isArray(raw["locations"])
     ? raw["locations"]
@@ -2903,9 +4024,14 @@ function projectAcpToolUpdate(
       };
     } else if (itemType === "terminal") {
       const cmd = asString(item["command"]);
+      const cwd = asString(item["cwd"]);
+      const exitCode =
+        typeof item["exitCode"] === "number" ? item["exitCode"] : undefined;
       presentation = {
         kind: "terminal",
         ...(cmd !== undefined ? { command: cmd } : {}),
+        ...(cwd !== undefined ? { cwd } : {}),
+        ...(exitCode !== undefined ? { exitCode } : {}),
       };
     } else if (itemType === "content" && isRecord(item["content"])) {
       const inner = item["content"];
@@ -2932,21 +4058,119 @@ function projectAcpToolUpdate(
     outputText = raw["rawOutput"];
   }
 
-  const inputText =
-    typeof raw["rawInput"] === "string"
-      ? raw["rawInput"]
-      : isRecord(raw["rawInput"])
-        ? JSON.stringify(raw["rawInput"])
-        : undefined;
-
   const title = asString(raw["title"]);
   const toolKind = asString(raw["kind"]);
+  const input = raw["rawInput"];
+  let inputText = typeof input === "string" ? input : undefined;
+  if (isRecord(input)) {
+    const filePath =
+      asString(input["filePath"]) ??
+      asString(input["file_path"]) ??
+      asString(input["path"]) ??
+      asString(input["Path"]);
+    const queryStr = asString(input["query"]) ?? asString(input["pattern"]);
+    const urlStr = asString(input["url"]) ?? asString(input["uri"]);
+
+    if (
+      !presentation &&
+      (toolKind === "execute" || toolKind === "terminal") &&
+      typeof input["command"] === "string"
+    ) {
+      const cwd = asString(input["cwd"]);
+      presentation = {
+        kind: "terminal",
+        command: input["command"],
+        ...(cwd !== undefined ? { cwd } : {}),
+        ...(input["background"] === true ? { background: true } : {}),
+      };
+    } else if (
+      !presentation &&
+      filePath !== undefined &&
+      (toolKind === "read" || (toolKind === undefined && !queryStr && !urlStr))
+    ) {
+      const explicitStart = asPositiveInt(
+        input["startLine"] ?? input["StartLine"],
+      );
+      const explicitEnd = asPositiveInt(input["endLine"] ?? input["EndLine"]);
+      const offsetLine = asPositiveInt(input["offset"]);
+      const rawLimit = input["limit"];
+      const limitCount =
+        typeof rawLimit === "number" && Number.isFinite(rawLimit)
+          ? Math.trunc(rawLimit)
+          : undefined;
+
+      const startLine = explicitStart ?? offsetLine;
+      const endLine =
+        explicitEnd !== undefined
+          ? startLine === undefined || explicitEnd >= startLine
+            ? explicitEnd
+            : undefined
+          : startLine !== undefined &&
+              limitCount !== undefined &&
+              limitCount > 0
+            ? startLine + limitCount - 1
+            : undefined;
+      presentation = {
+        kind: "read",
+        path: filePath,
+        ...(startLine !== undefined ? { startLine } : {}),
+        ...(endLine !== undefined ? { endLine } : {}),
+      };
+    } else if (
+      !presentation &&
+      (toolKind === "search" || queryStr !== undefined)
+    ) {
+      if (urlStr || toolKind === "web" || toolKind === "fetch") {
+        presentation = {
+          kind: "web",
+          mode: urlStr ? "fetch" : "search",
+          queryOrUrl: urlStr ?? queryStr ?? "",
+        };
+      } else if (queryStr) {
+        const glob = asString(input["glob"]) ?? asString(input["include"]);
+        presentation = {
+          kind: "search",
+          query: queryStr,
+          ...(glob !== undefined ? { glob } : {}),
+        };
+      }
+    } else if (!presentation && urlStr !== undefined) {
+      presentation = {
+        kind: "web",
+        mode: "fetch",
+        queryOrUrl: urlStr,
+      };
+    }
+    if (!presentation && updateKind !== "tool_call_content_chunk") {
+      inputText = JSON.stringify(input);
+    }
+  }
+  const output = raw["rawOutput"];
+  if (
+    outputText === undefined &&
+    updateKind !== "tool_call_content_chunk" &&
+    isRecord(output) &&
+    isRecord(output["metadata"])
+  ) {
+    const display = output["metadata"]["display"];
+    if (
+      isRecord(display) &&
+      display["type"] === "file" &&
+      typeof display["text"] === "string"
+    ) {
+      outputText = stripNumberedFileDisplayText(display["text"]);
+    }
+  }
 
   return {
     toolCallId,
+    ...(parentCallId !== undefined ? { parentCallId } : {}),
     ...(title !== undefined ? { title } : {}),
     ...(toolKind !== undefined ? { toolKind } : {}),
     ...(status !== undefined ? { status } : {}),
+    ...(rawStatus !== undefined ? { rawStatus } : {}),
+    ...(startedAt !== undefined ? { startedAt } : {}),
+    ...(completedAt !== undefined ? { completedAt } : {}),
     ...(locations !== undefined ? { locations } : {}),
     ...(inputText !== undefined ? { inputText } : {}),
     ...(outputText !== undefined

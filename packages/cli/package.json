@@ -1,6 +1,6 @@
 {
   "name": "pretty-aui",
-  "version": "0.2.0-rc.1",
+  "version": "0.3.0-rc.1",
   "description": "CLI, canonical Vanilla DOM + @layer CSS UI registry, and bundler-free browser ESM vendor exporter for @pretty-aui/*.",
   "repository": {
     "type": "git",
@@ -32,10 +32,11 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./registry/targets.json": "./dist/registry/targets.json",
     "./package.json": "./package.json"
   },
   "publishConfig": {
     "access": "public",
-    "tag": "rc"
+    "tag": "next"
   }
 }

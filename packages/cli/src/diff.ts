@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import {
+  CliUsageError,
   discoverInstalledManagedFiles,
   loadConfig,
   loadRegistryManifest,
@@ -39,7 +40,17 @@ export async function classifyPlannedFile(
     };
   }
 
-  if (diskText === planned.expectedText) {
+  const normalizedDisk = diskText.replaceAll("\r\n", "\n");
+  const requiredBlocks =
+    planned.requiredNoticeBlocks ?? planned.requiredCopyrights;
+
+  if (
+    diskText === planned.expectedText ||
+    (planned.isNotice &&
+      requiredBlocks !== undefined &&
+      requiredBlocks.length > 0 &&
+      requiredBlocks.every((block) => normalizedDisk.includes(block)))
+  ) {
     return {
       planned,
       state: "clean",
@@ -120,31 +131,39 @@ export async function runDiffCommand(options: {
   recipes: readonly string[];
   check: boolean;
   stdout: (line: string) => void;
+  stderr?: (line: string) => void;
 }): Promise<number> {
-  const manifest = await loadRegistryManifest();
-  const { config, configDir } = await loadConfig(options.configPath);
+  try {
+    const { config, configDir } = await loadConfig(options.configPath);
+    const manifest = await loadRegistryManifest(config.target, "diff");
 
-  const planned =
-    options.recipes.length > 0
-      ? await planManagedFiles(manifest, config, configDir, options.recipes)
-      : await discoverInstalledManagedFiles(manifest, config, configDir);
+    const planned =
+      options.recipes.length > 0
+        ? await planManagedFiles(manifest, config, configDir, options.recipes)
+        : await discoverInstalledManagedFiles(manifest, config, configDir);
 
-  if (planned.length === 0) {
-    options.stdout("No managed UI files found.");
-    return 0;
-  }
+    if (planned.length === 0) {
+      options.stdout("No managed UI files found.");
+      return 0;
+    }
 
-  let hasDrift = false;
-  for (const item of planned) {
-    const classified = await classifyPlannedFile(item, { includeDiff: true });
-    options.stdout(`${classified.state}\t${item.relPath}`);
-    if (classified.state !== "clean") {
-      hasDrift = true;
-      if (classified.unifiedDiff) {
-        options.stdout(classified.unifiedDiff);
+    let hasDrift = false;
+    for (const item of planned) {
+      const classified = await classifyPlannedFile(item, { includeDiff: true });
+      options.stdout(`${classified.state}\t${item.relPath}`);
+      if (classified.state !== "clean") {
+        hasDrift = true;
+        if (classified.unifiedDiff) {
+          options.stdout(classified.unifiedDiff);
+        }
       }
     }
-  }
 
-  return options.check && hasDrift ? 1 : 0;
+    return options.check && hasDrift ? 1 : 0;
+  } catch (err) {
+    (options.stderr ?? options.stdout)(
+      err instanceof Error ? err.message : String(err),
+    );
+    return err instanceof CliUsageError ? 2 : 1;
+  }
 }

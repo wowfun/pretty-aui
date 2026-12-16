@@ -76,7 +76,7 @@ export async function assertNoSymlinksInSubtree(
   }
 }
 
-export async function validateSafeTargetDir(
+export async function validateTargetRoot(
   targetDir: string,
   forbiddenRoots: readonly string[],
 ): Promise<string> {
@@ -97,26 +97,22 @@ export async function validateSafeTargetDir(
     }
   }
   await assertNoSymlinkAncestors(abs);
+  return abs;
+}
+
+export async function validateSafeTargetDir(
+  targetDir: string,
+  forbiddenRoots: readonly string[],
+): Promise<string> {
+  const abs = await validateTargetRoot(targetDir, forbiddenRoots);
   await assertNoSymlinksInSubtree(abs);
   return abs;
 }
 
-export interface AtomicWriteOptions {
-  /** Hook for fault-injection tests (e.g. simulating Windows EBUSY on rename). */
-  renameImpl?: (from: string, to: string) => Promise<void>;
-}
-
-export async function atomicWriteIfChanged(
+export async function readExistingRegularFile(
   filePath: string,
-  content: Uint8Array | string,
-  options: AtomicWriteOptions = {},
-): Promise<{ written: boolean }> {
+): Promise<Buffer | null> {
   const abs = resolve(filePath);
-  const bytes =
-    typeof content === "string"
-      ? Buffer.from(content, "utf8")
-      : Buffer.from(content);
-
   try {
     const stats = await lstat(abs);
     if (stats.isSymbolicLink()) {
@@ -125,16 +121,26 @@ export async function atomicWriteIfChanged(
     if (!stats.isFile()) {
       throw new Error(`Refusing to overwrite non-file entry: ${abs}`);
     }
-    const existing = await readFile(abs);
-    if (Buffer.compare(existing, bytes) === 0) {
-      return { written: false };
-    }
+    return await readFile(abs);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-      throw err;
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return null;
     }
+    throw err;
   }
+}
 
+export interface AtomicWriteOptions {
+  /** Hook for fault-injection tests (e.g. simulating Windows EBUSY on rename). */
+  renameImpl?: (from: string, to: string) => Promise<void>;
+}
+
+export async function atomicReplaceBytes(
+  filePath: string,
+  bytes: Uint8Array,
+  options: AtomicWriteOptions = {},
+): Promise<void> {
+  const abs = resolve(filePath);
   const dir = dirname(abs);
   await mkdir(dir, { recursive: true });
 
@@ -167,7 +173,6 @@ export async function atomicWriteIfChanged(
         throw err;
       }
     }
-    return { written: true };
   } catch (err) {
     if (!closed) {
       await handle.close().catch(() => undefined);
@@ -175,4 +180,24 @@ export async function atomicWriteIfChanged(
     await unlink(tmpPath).catch(() => undefined);
     throw err;
   }
+}
+
+export async function atomicWriteIfChanged(
+  filePath: string,
+  content: Uint8Array | string,
+  options: AtomicWriteOptions = {},
+): Promise<{ written: boolean }> {
+  const abs = resolve(filePath);
+  const bytes =
+    typeof content === "string"
+      ? Buffer.from(content, "utf8")
+      : Buffer.from(content);
+
+  const existing = await readExistingRegularFile(abs);
+  if (existing !== null && Buffer.compare(existing, bytes) === 0) {
+    return { written: false };
+  }
+
+  await atomicReplaceBytes(abs, bytes, options);
+  return { written: true };
 }

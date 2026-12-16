@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import {
+  lstat,
   mkdtemp,
   mkdir,
   readFile,
@@ -10,13 +11,22 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { join, resolve, sep } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   getCliDistRoot,
   loadRegistryManifest,
   runCli,
 } from "../../packages/cli/src/index.js";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    readFile: vi.fn(actual.readFile),
+    lstat: vi.fn(actual.lstat),
+  };
+});
 
 const REPO_ROOT = resolve(import.meta.dirname, "..", "..");
 const TSC_BIN = resolve(REPO_ROOT, "node_modules", "typescript", "bin", "tsc");
@@ -53,7 +63,14 @@ describe("CLI registry artifacts & JSDoc emission", () => {
     const manifest = await loadRegistryManifest();
 
     const bootstrapJs = await readFile(
-      resolve(distRoot, "registry", "js", "color-scheme-bootstrap.js"),
+      resolve(
+        distRoot,
+        "registry",
+        "targets",
+        "web-dom",
+        "js",
+        "color-scheme-bootstrap.js",
+      ),
       "utf8",
     );
     expect(bootstrapJs).not.toMatch(/\bimport\s/);
@@ -63,7 +80,14 @@ describe("CLI registry artifacts & JSDoc emission", () => {
     for (const rec of Object.values(manifest.recipes)) {
       if (rec.classicScript) continue;
       const jsText = await readFile(
-        resolve(distRoot, "registry", "js", `${rec.uiFile}.js`),
+        resolve(
+          distRoot,
+          "registry",
+          "targets",
+          "web-dom",
+          "js",
+          `${rec.uiFile}.js`,
+        ),
         "utf8",
       );
       expect(jsText.startsWith("// @ts-check\n")).toBe(true);
@@ -326,10 +350,140 @@ describe("CLI lockfile-free diff & zero-clobber add", () => {
         stderr: missingDiff.stderr,
       }),
     ).toBe(2);
+
+    // 5. Target schema contract: init writes target: "web-dom", omitted target defaults to "web-dom",
+    // unknown target fails fast with exit 2 before writing, add/diff reject --target, and donor recipes emit THIRD_PARTY_NOTICES.md
+    const targetDir = await makeTempDir();
+    const tLogs = createLogCapture();
+    expect(
+      await runCli(["init", "--target", "unknown-native-target"], {
+        cwd: targetDir,
+        stdout: tLogs.stdout,
+        stderr: tLogs.stderr,
+      }),
+    ).toBe(2);
+    expect(await readdir(targetDir)).toEqual([]);
+
+    expect(
+      await runCli(["init", "--lang", "ts", "--import-mode", "package"], {
+        cwd: targetDir,
+        stdout: tLogs.stdout,
+        stderr: tLogs.stderr,
+      }),
+    ).toBe(0);
+    const writtenCfg = JSON.parse(
+      await readFile(join(targetDir, "pretty-aui.json"), "utf8"),
+    ) as { target: string };
+    expect(writtenCfg.target).toBe("web-dom");
+
+    expect(
+      await runCli(["add", "dialog", "--target", "web-dom"], {
+        cwd: targetDir,
+        stdout: tLogs.stdout,
+        stderr: tLogs.stderr,
+      }),
+    ).toBe(2);
+
+    // Legacy v1 config without explicit target defaults cleanly to web-dom; donor recipe writes THIRD_PARTY_NOTICES.md
+    await writeFile(
+      join(targetDir, "pretty-aui.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        lang: "ts",
+        importMode: "package",
+        uiDir: "src/ui",
+        cssDir: "src/styles",
+      }),
+      "utf8",
+    );
+    expect(
+      await runCli(["add", "hover-preview", "code-block"], {
+        cwd: targetDir,
+        stdout: tLogs.stdout,
+        stderr: tLogs.stderr,
+      }),
+    ).toBe(0);
+    const noticeText = await readFile(
+      join(targetDir, "src", "ui", "THIRD_PARTY_NOTICES.md"),
+      "utf8",
+    );
+    expect(noticeText).toContain(
+      "Copyright (c) 2026 jekyll-obsidian contributors",
+    );
+    expect(
+      await runCli(["diff", "--check"], {
+        cwd: targetDir,
+        stdout: tLogs.stdout,
+        stderr: tLogs.stderr,
+      }),
+    ).toBe(0);
   });
 });
 
 describe("CLI vendor dotfile-free output, subset pruning, foreign-file protection & .d.ts checks", () => {
+  it("installs chat independently and vendors only the selected entry closures", async () => {
+    const cwd = await makeTempDir();
+    const io = { cwd, ...createLogCapture() };
+    expect(
+      await runCli(
+        [
+          "init",
+          "--lang",
+          "js",
+          "--import-mode",
+          "vendor",
+          "--vendor-dir",
+          "vendor",
+          "--ui-dir",
+          "ui",
+          "--css-dir",
+          "styles",
+        ],
+        io,
+      ),
+    ).toBe(0);
+    expect(await runCli(["add", "chat-panel"], io)).toBe(0);
+    const ui = await readdir(join(cwd, "ui"));
+    expect(ui).toContain("chat-panel.js");
+    expect(ui).not.toContain("trajectory-view.js");
+    expect(ui).not.toContain("segmented-control.js");
+    expect(await readdir(join(cwd, "styles"))).not.toContain("trajectory.css");
+    const args = [
+      "vendor",
+      "vendor",
+      "--entries",
+      "@pretty-aui/acp/driver,@pretty-aui/core/dom",
+    ];
+    expect(await runCli(args, io)).toBe(0);
+    expect(await runCli([...args, "--check"], io)).toBe(0);
+    expect(await runCli([...args, "--packages", "core"], io)).toBe(2);
+    expect(
+      await runCli(["vendor", "vendor", "--entries", "constructor"], io),
+    ).toBe(2);
+    const files = await readdir(join(cwd, "vendor"), { recursive: true });
+    const paths = files.map((file) => file.replaceAll(sep, "/"));
+    expect(paths).toEqual(
+      expect.arrayContaining([
+        "acp/driver.js",
+        "acp/driver.js.map",
+        "acp/transport.d.ts",
+        "session/store.d.ts",
+        "core/dom.js",
+        "LICENSE",
+        "THIRD_PARTY_LICENSES.txt",
+      ]),
+    );
+    expect(
+      paths.filter((file) => /trajectory|polling|http/.test(file)),
+    ).toEqual([]);
+    for (const file of files.filter((file) => file.endsWith(".js.map"))) {
+      const map = JSON.parse(await readFile(join(cwd, "vendor", file), "utf8"));
+      expect(map.sources.join(" ")).not.toMatch(
+        /session\/src\/(trajectory|polling)\.ts/,
+      );
+    }
+  });
+
   it("emits zero hidden dotfiles, prunes obsolete chunks, supports --packages & --check, retries EBUSY, and refuses foreign files unless --overwrite", async () => {
     const projectDir = await makeTempDir();
     const vendorDir = join(projectDir, "vendor");
@@ -360,7 +514,7 @@ describe("CLI vendor dotfile-free output, subset pruning, foreign-file protectio
       }),
     ).toBe(0);
 
-    // 3. Obsolete prior-version chunk is flagged by --check and pruned on upgrade, with EBUSY rename retry
+    // 3. Unverified prior-version chunk is flagged by --check, refused without --overwrite, and pruned under --overwrite (with EBUSY rename retry)
     const staleChunk = join(vendorDir, "chunks", "chunk-OLD12345.js");
     await writeFile(staleChunk, "export {};", "utf8");
 
@@ -376,10 +530,23 @@ describe("CLI vendor dotfile-free output, subset pruning, foreign-file protectio
       "obsolete\tchunks/chunk-OLD12345.js",
     );
 
+    const refusedStaleLogs = createLogCapture();
+    expect(
+      await runCli(["vendor", "vendor"], {
+        cwd: projectDir,
+        stdout: refusedStaleLogs.stdout,
+        stderr: refusedStaleLogs.stderr,
+      }),
+    ).toBe(1);
+    expect(refusedStaleLogs.err.join("\n")).toContain(
+      "chunks/chunk-OLD12345.js",
+    );
+    expect(await readFile(staleChunk, "utf8")).toBe("export {};");
+
     let ebusyInjected = false;
     const retryLogs = createLogCapture();
     expect(
-      await runCli(["vendor", "vendor"], {
+      await runCli(["vendor", "vendor", "--overwrite"], {
         cwd: projectDir,
         stdout: retryLogs.stdout,
         stderr: retryLogs.stderr,
@@ -524,6 +691,418 @@ describe("CLI vendor dotfile-free output, subset pruning, foreign-file protectio
       {
         stdio: "pipe",
       },
+    );
+  });
+
+  it("scaffolds session-organizer cleanly in package and vendor modes and emits psycheval donor notice", async () => {
+    for (const importMode of ["package", "vendor"] as const) {
+      const dir = await makeTempDir();
+      const logs = createLogCapture();
+      const initArgs =
+        importMode === "vendor"
+          ? [
+              "init",
+              "--lang",
+              "ts",
+              "--import-mode",
+              "vendor",
+              "--vendor-dir",
+              "src/vendor",
+            ]
+          : ["init", "--lang", "ts", "--import-mode", "package"];
+      expect(
+        await runCli(initArgs, {
+          cwd: dir,
+          stdout: logs.stdout,
+          stderr: logs.stderr,
+        }),
+      ).toBe(0);
+      if (importMode === "vendor") {
+        expect(
+          await runCli(["vendor", "src/vendor", "--packages", "core,session"], {
+            cwd: dir,
+            stdout: logs.stdout,
+            stderr: logs.stderr,
+          }),
+        ).toBe(0);
+      }
+      expect(
+        await runCli(
+          ["add", "session-panel", "session-organizer", "session-card"],
+          {
+            cwd: dir,
+            stdout: logs.stdout,
+            stderr: logs.stderr,
+          },
+        ),
+      ).toBe(0);
+      expect(
+        await runCli(
+          [
+            "diff",
+            "session-panel",
+            "session-organizer",
+            "session-card",
+            "--check",
+          ],
+          {
+            cwd: dir,
+            stdout: logs.stdout,
+            stderr: logs.stderr,
+          },
+        ),
+      ).toBe(0);
+      const noticePath =
+        importMode === "vendor"
+          ? join(dir, "src", "vendor", "THIRD_PARTY_LICENSES.txt")
+          : join(dir, "src", "ui", "THIRD_PARTY_NOTICES.md");
+      const notices = await readFile(noticePath, "utf8");
+      expect(notices.toLowerCase()).toContain("psycheval contributors");
+    }
+  });
+
+  it("rejects prototype recipe/target names and malformed config JSON with exit code 2", async () => {
+    const dir = await makeTempDir();
+    const logs = createLogCapture();
+    expect(
+      await runCli(["init", "--lang", "ts", "--import-mode", "package"], {
+        cwd: dir,
+        stdout: logs.stdout,
+        stderr: logs.stderr,
+      }),
+    ).toBe(0);
+    expect(
+      await runCli(["add", "constructor"], {
+        cwd: dir,
+        stdout: logs.stdout,
+        stderr: logs.stderr,
+      }),
+    ).toBe(2);
+
+    await writeFile(join(dir, "pretty-aui.json"), "{ invalid json", "utf8");
+    expect(
+      await runCli(["add", "button"], {
+        cwd: dir,
+        stdout: logs.stdout,
+        stderr: logs.stderr,
+      }),
+    ).toBe(2);
+  });
+
+  it("preflights vendor conflicts across same and narrower --entries selections, prunes unmodified narrowed subsets, and describes exact replacement in --help", async () => {
+    const dir = await makeTempDir();
+    const outDir = join(dir, "out");
+
+    const helpLogs = createLogCapture();
+    expect(
+      await runCli(["vendor", "--help"], {
+        cwd: dir,
+        stdout: helpLogs.stdout,
+        stderr: helpLogs.stderr,
+      }),
+    ).toBe(0);
+    expect(helpLogs.out.join("\n")).toContain(
+      "Synchronizes <dir> to the exact selected ESM closure",
+    );
+
+    // 1. Fresh export of two entries + identical rerun
+    const freshLogs = createLogCapture();
+    expect(
+      await runCli(
+        [
+          "vendor",
+          "out",
+          "--entries",
+          "@pretty-aui/core/dom,@pretty-aui/session/polling",
+        ],
+        { cwd: dir, stdout: freshLogs.stdout, stderr: freshLogs.stderr },
+      ),
+    ).toBe(0);
+
+    const rerunLogs = createLogCapture();
+    expect(
+      await runCli(
+        [
+          "vendor",
+          "out",
+          "--entries",
+          "@pretty-aui/core/dom,@pretty-aui/session/polling",
+        ],
+        { cwd: dir, stdout: rerunLogs.stdout, stderr: rerunLogs.stderr },
+      ),
+    ).toBe(0);
+    expect(rerunLogs.out.join("\n")).toContain("(0 updated)");
+
+    // 2. Unmodified narrower selection prunes unselected canonical files cleanly (and --check flags stale extra entries)
+    const staleEntryCheck = createLogCapture();
+    expect(
+      await runCli(
+        ["vendor", "out", "--entries", "@pretty-aui/core/dom", "--check"],
+        {
+          cwd: dir,
+          stdout: staleEntryCheck.stdout,
+          stderr: staleEntryCheck.stderr,
+        },
+      ),
+    ).toBe(1);
+    expect(staleEntryCheck.out.join("\n")).toContain(
+      "obsolete\tsession/polling.js",
+    );
+
+    const narrowCleanLogs = createLogCapture();
+    expect(
+      await runCli(["vendor", "out", "--entries", "@pretty-aui/core/dom"], {
+        cwd: dir,
+        stdout: narrowCleanLogs.stdout,
+        stderr: narrowCleanLogs.stderr,
+      }),
+    ).toBe(0);
+    const narrowedFiles = (await readdir(outDir, { recursive: true })).map(
+      (f) => f.replaceAll(sep, "/"),
+    );
+    expect(narrowedFiles).toContain("core/dom.js");
+    expect(narrowedFiles).not.toContain("session/polling.js");
+    expect(narrowedFiles).not.toContain("session");
+
+    // 3. Local edit on same selection aborts before writing unless --overwrite
+    const domJsPath = join(outDir, "core", "dom.js");
+    const canonicalDomJs = await readFile(domJsPath, "utf8");
+    const editedDomJs = `${canonicalDomJs}\n// local-vendor-edit\n`;
+    await writeFile(domJsPath, editedDomJs, "utf8");
+
+    const conflictSame = createLogCapture();
+    expect(
+      await runCli(["vendor", "out", "--entries", "@pretty-aui/core/dom"], {
+        cwd: dir,
+        stdout: conflictSame.stdout,
+        stderr: conflictSame.stderr,
+      }),
+    ).toBe(1);
+    expect(conflictSame.err.join("\n")).toContain("core/dom.js");
+    expect(await readFile(domJsPath, "utf8")).toBe(editedDomJs);
+
+    // 4. Local edit on unselected file when switching/narrowing selection ALSO aborts before writing or deleting!
+    const conflictSwitch = createLogCapture();
+    expect(
+      await runCli(
+        ["vendor", "out", "--entries", "@pretty-aui/session/polling"],
+        {
+          cwd: dir,
+          stdout: conflictSwitch.stdout,
+          stderr: conflictSwitch.stderr,
+        },
+      ),
+    ).toBe(1);
+    expect(conflictSwitch.err.join("\n")).toContain("core/dom.js");
+    expect(await readFile(domJsPath, "utf8")).toBe(editedDomJs);
+    const filesAfterAbort = (await readdir(outDir, { recursive: true })).map(
+      (f) => f.replaceAll(sep, "/"),
+    );
+    expect(filesAfterAbort).not.toContain("session/polling.js");
+
+    // 5. Explicit --overwrite replaces/prunes divergent vendor content cleanly
+    const overwriteSwitch = createLogCapture();
+    expect(
+      await runCli(
+        [
+          "vendor",
+          "out",
+          "--entries",
+          "@pretty-aui/session/polling",
+          "--overwrite",
+        ],
+        {
+          cwd: dir,
+          stdout: overwriteSwitch.stdout,
+          stderr: overwriteSwitch.stderr,
+        },
+      ),
+    ).toBe(0);
+    const filesAfterOverwrite = (
+      await readdir(outDir, { recursive: true })
+    ).map((f) => f.replaceAll(sep, "/"));
+    expect(filesAfterOverwrite).toContain("session/polling.js");
+    expect(
+      await runCli(
+        [
+          "vendor",
+          "out",
+          "--entries",
+          "@pretty-aui/session/polling",
+          "--check",
+        ],
+        {
+          cwd: dir,
+          stdout: overwriteSwitch.stdout,
+          stderr: overwriteSwitch.stderr,
+        },
+      ),
+    ).toBe(0);
+  });
+
+  it("rejects THIRD_PARTY_NOTICES.md stripped of license bodies while permitting merged host sections and unused-donor omission", async () => {
+    const dir = await makeTempDir();
+    const logs = createLogCapture();
+
+    expect(
+      await runCli(["init", "--lang", "ts", "--import-mode", "package"], {
+        cwd: dir,
+        stdout: logs.stdout,
+        stderr: logs.stderr,
+      }),
+    ).toBe(0);
+    expect(
+      await runCli(["add", "hover-preview", "code-block"], {
+        cwd: dir,
+        stdout: logs.stdout,
+        stderr: logs.stderr,
+      }),
+    ).toBe(0);
+
+    const noticePath = join(dir, "src", "ui", "THIRD_PARTY_NOTICES.md");
+    const fullNotice = await readFile(noticePath, "utf8");
+
+    // 1. Replacing notice file with bare copyright lines MUST fail diff --check!
+    await writeFile(
+      noticePath,
+      [
+        "Copyright (c) 2026 jekyll-obsidian contributors",
+        "Copyright (c) 2026 DeepSeek",
+        "Copyright (c) 2026 Psycheval contributors",
+      ].join("\n"),
+      "utf8",
+    );
+    const strippedDiff = createLogCapture();
+    expect(
+      await runCli(["diff", "--check", "hover-preview", "code-block"], {
+        cwd: dir,
+        stdout: strippedDiff.stdout,
+        stderr: strippedDiff.stderr,
+      }),
+    ).toBe(1);
+    expect(strippedDiff.out.join("\n")).toContain(
+      "modified\tsrc/ui/THIRD_PARTY_NOTICES.md",
+    );
+
+    // 2. Keeping donor headers + copyright lines while stripping the MIT license body MUST also fail!
+    const withoutMitBody = fullNotice.replace(
+      /Permission is hereby granted[\s\S]*?SOFTWARE\./,
+      "License stripped.",
+    );
+    await writeFile(noticePath, withoutMitBody, "utf8");
+    const noBodyDiff = createLogCapture();
+    expect(
+      await runCli(["diff", "--check", "hover-preview", "code-block"], {
+        cwd: dir,
+        stdout: noBodyDiff.stdout,
+        stderr: noBodyDiff.stderr,
+      }),
+    ).toBe(1);
+
+    // 3. Merged host document with extra host sections and unused `psycheval` donor omitted passes diff --check!
+    const withoutUnusedPsycheval = fullNotice.replace(
+      /### `psycheval`[\s\S]*?Copyright \(c\) 2026 Psycheval contributors\n*/,
+      "",
+    );
+    const mergedHostNotice = `${withoutUnusedPsycheval}\n### Host Application Library\n\nCopyright (c) 2026 Example Host\n`;
+    await writeFile(noticePath, mergedHostNotice, "utf8");
+    const mergedDiff = createLogCapture();
+    expect(
+      await runCli(["diff", "--check", "hover-preview", "code-block"], {
+        cwd: dir,
+        stdout: mergedDiff.stdout,
+        stderr: mergedDiff.stderr,
+      }),
+    ).toBe(0);
+  });
+
+  it("ignores unrelated symlinks in uiDir during add, blocks directly targeted symlinks, and reads unchanged or overwritten destinations once", async () => {
+    const dir = await makeTempDir();
+    const logs = createLogCapture();
+
+    expect(
+      await runCli(
+        [
+          "init",
+          "--lang",
+          "ts",
+          "--import-mode",
+          "package",
+          "--ui-dir",
+          "src/ui",
+          "--css-dir",
+          "src/styles",
+        ],
+        { cwd: dir, stdout: logs.stdout, stderr: logs.stderr },
+      ),
+    ).toBe(0);
+
+    await mkdir(join(dir, "src", "ui"), { recursive: true });
+    await mkdir(join(dir, "src", "styles"), { recursive: true });
+    const unrelatedSym = join(dir, "src", "ui", "unrelated");
+    await symlink(join(dir, "src", "styles"), unrelatedSym);
+
+    const lstatMock = vi.mocked(lstat);
+    const readFileMock = vi.mocked(readFile);
+    lstatMock.mockClear();
+
+    // 1. Unrelated sibling symlink inside src/ui does NOT block `add badge` and is never lstat'd
+    expect(
+      await runCli(["add", "badge"], {
+        cwd: dir,
+        stdout: logs.stdout,
+        stderr: logs.stderr,
+      }),
+    ).toBe(0);
+    const lstatTargets = lstatMock.mock.calls.map((c) => String(c[0]));
+    expect(lstatTargets).not.toContain(unrelatedSym);
+
+    const badgePath = join(dir, "src", "ui", "badge.ts");
+
+    // 2. Unchanged rerun reads badge.ts exactly once
+    readFileMock.mockClear();
+    expect(
+      await runCli(["add", "badge"], {
+        cwd: dir,
+        stdout: logs.stdout,
+        stderr: logs.stderr,
+      }),
+    ).toBe(0);
+    expect(
+      readFileMock.mock.calls.filter((c) => String(c[0]) === badgePath),
+    ).toHaveLength(1);
+
+    // 3. Overwriting a modified file reads badge.ts once (shared compare/replace decision)
+    await writeFile(badgePath, "// local badge customization\n", "utf8");
+    readFileMock.mockClear();
+    expect(
+      await runCli(["add", "badge", "--overwrite"], {
+        cwd: dir,
+        stdout: logs.stdout,
+        stderr: logs.stderr,
+      }),
+    ).toBe(0);
+    expect(
+      readFileMock.mock.calls.filter((c) => String(c[0]) === badgePath),
+    ).toHaveLength(1);
+
+    // 4. Directly targeted symlink at a managed destination path IS refused
+    await rm(badgePath);
+    const externalFile = join(dir, "outside.ts");
+    await writeFile(externalFile, "export const KEEP = 1;\n", "utf8");
+    await symlink(externalFile, badgePath);
+
+    const symErr = createLogCapture();
+    expect(
+      await runCli(["add", "badge", "--overwrite"], {
+        cwd: dir,
+        stdout: symErr.stdout,
+        stderr: symErr.stderr,
+      }),
+    ).toBe(1);
+    expect(symErr.err.join("\n")).toContain("Refusing to overwrite symlink");
+    expect(await readFile(externalFile, "utf8")).toBe(
+      "export const KEEP = 1;\n",
     );
   });
 });

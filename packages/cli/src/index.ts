@@ -1,7 +1,11 @@
 import { access } from "node:fs/promises";
 import { resolve } from "node:path";
 import { runAddCommand } from "./add.js";
-import type { PrettyAuiConfig } from "./config.js";
+import {
+  CliUsageError,
+  resolveRegisteredTarget,
+  type PrettyAuiConfig,
+} from "./config.js";
 import { runDiffCommand } from "./diff.js";
 import { atomicWriteIfChanged, type AtomicWriteOptions } from "./fs-replace.js";
 import { runVendorCommand } from "./vendor.js";
@@ -70,16 +74,22 @@ export async function runCli(
   const stdout = io.stdout ?? ((line: string) => console.log(line));
   const stderr = io.stderr ?? ((line: string) => console.error(line));
 
+  const helpText =
+    "Usage: pretty-aui <init|add|diff|vendor> [options]\n" +
+    "  init [--target web-dom] [--lang ts|js] [--import-mode package|vendor] [--vendor-dir <dir>] [--ui-dir <dir>] [--css-dir <dir>] [--overwrite]\n" +
+    "  add <recipes...> [--overwrite] [--config <path>]\n" +
+    "  diff [recipes...] [--check] [--config <path>]\n" +
+    "  vendor <dir> [--target web-dom] [--packages core,wikilink,session,acp | --entries @pretty-aui/core/dom,...] [--overwrite] [--check]\n" +
+    "    Synchronizes <dir> to the exact selected ESM closure, pruning unmodified extra vendor files while refusing to overwrite or delete modified/unknown files without --overwrite.";
+
   const [subcommand, ...rest] = argv;
   if (!subcommand || subcommand === "--help" || subcommand === "-h") {
-    stdout(
-      "Usage: pretty-aui <init|add|diff|vendor> [options]\n" +
-        "  init [--lang ts|js] [--import-mode package|vendor] [--vendor-dir <dir>] [--ui-dir <dir>] [--css-dir <dir>] [--overwrite]\n" +
-        "  add <recipes...> [--overwrite] [--config <path>]\n" +
-        "  diff [recipes...] [--check] [--config <path>]\n" +
-        "  vendor <dir> [--packages core,wikilink,session,acp] [--overwrite] [--check]",
-    );
+    stdout(helpText);
     return subcommand ? 0 : 2;
+  }
+  if (rest.includes("--help") || rest.includes("-h")) {
+    stdout(helpText);
+    return 0;
   }
 
   let parsed;
@@ -111,6 +121,7 @@ export async function runCli(
     if (subcommand === "init") {
       if (
         !assertAllowedFlags([
+          "target",
           "lang",
           "import-mode",
           "vendor-dir",
@@ -122,15 +133,30 @@ export async function runCli(
       ) {
         return 2;
       }
+      const targetRaw = String(parsed.flags.get("target") ?? "web-dom").trim();
+      if (!targetRaw) {
+        stderr("Invalid empty --target value");
+        return 2;
+      }
+      const descriptor = await resolveRegisteredTarget(targetRaw, "init");
+
       const langRaw = parsed.flags.get("lang") ?? "ts";
-      if (langRaw !== "ts" && langRaw !== "js") {
-        stderr(`Invalid --lang "${String(langRaw)}" (expected ts or js)`);
+      if (
+        (langRaw !== "ts" && langRaw !== "js") ||
+        !descriptor.languages.includes(langRaw)
+      ) {
+        stderr(
+          `Invalid --lang "${String(langRaw)}" for target "${targetRaw}" (supported: ${descriptor.languages.join(", ")})`,
+        );
         return 2;
       }
       const modeRaw = parsed.flags.get("import-mode") ?? "package";
-      if (modeRaw !== "package" && modeRaw !== "vendor") {
+      if (
+        (modeRaw !== "package" && modeRaw !== "vendor") ||
+        !descriptor.importModes.includes(modeRaw)
+      ) {
         stderr(
-          `Invalid --import-mode "${String(modeRaw)}" (expected package or vendor)`,
+          `Invalid --import-mode "${String(modeRaw)}" for target "${targetRaw}" (supported: ${descriptor.importModes.join(", ")})`,
         );
         return 2;
       }
@@ -159,6 +185,7 @@ export async function runCli(
 
       const config: PrettyAuiConfig = {
         schemaVersion: 1,
+        target: targetRaw,
         lang: langRaw,
         importMode: modeRaw,
         uiDir,
@@ -195,16 +222,32 @@ export async function runCli(
         recipes: parsed.positionals,
         check: parsed.flags.get("check") === true,
         stdout,
+        stderr,
       });
     }
 
     if (subcommand === "vendor") {
-      if (!assertAllowedFlags(["packages", "overwrite", "check"])) return 2;
+      if (
+        !assertAllowedFlags([
+          "target",
+          "packages",
+          "entries",
+          "overwrite",
+          "check",
+        ])
+      ) {
+        return 2;
+      }
       const target = parsed.positionals[0];
       if (!target || parsed.positionals.length > 1) {
         stderr(
-          "Usage: pretty-aui vendor <directory> [--packages ...] [--overwrite] [--check]",
+          "Usage: pretty-aui vendor <directory> [--target web-dom] [--packages ... | --entries ...] [--overwrite] [--check]",
         );
+        return 2;
+      }
+      const targetFlag = parsed.flags.get("target");
+      if (targetFlag !== undefined && typeof targetFlag !== "string") {
+        stderr("Invalid --target value");
         return 2;
       }
       const pkgFlag = parsed.flags.get("packages");
@@ -212,8 +255,15 @@ export async function runCli(
         stderr("Invalid --packages value");
         return 2;
       }
+      const entriesFlag = parsed.flags.get("entries");
+      if (entriesFlag !== undefined && typeof entriesFlag !== "string") {
+        stderr("Invalid --entries value");
+        return 2;
+      }
       return await runVendorCommand({
+        ...(typeof entriesFlag === "string" ? { entriesFlag } : {}),
         targetDir: resolve(cwd, target),
+        ...(typeof targetFlag === "string" ? { targetId: targetFlag } : {}),
         ...(typeof pkgFlag === "string" ? { packagesFlag: pkgFlag } : {}),
         overwrite: parsed.flags.get("overwrite") === true,
         check: parsed.flags.get("check") === true,
@@ -227,7 +277,7 @@ export async function runCli(
     return 2;
   } catch (err) {
     stderr(err instanceof Error ? err.message : String(err));
-    return 1;
+    return err instanceof CliUsageError ? 2 : 1;
   }
 }
 

@@ -1,25 +1,63 @@
-# `pretty-aui` CLI & Canonical UI Registry
+# `pretty-aui` CLI & Multi-Target UI Registry
 
-Zero-runtime-dependency CLI, canonical Vanilla DOM + `@layer` CSS UI recipe registry, and bundler-free browser ESM vendor exporter for `@pretty-aui/*`.
+Zero-runtime-dependency CLI, multi-target UI recipe registry (`targets/web-dom`), and bundler-free browser ESM vendor exporter for `@pretty-aui/*`.
 
-## Canonical Recipe Registry & Build-Time Artifacts
+## Multi-Target Registry & `web-dom` Build Artifacts
 
-`packages/cli/registry/src/` is the sole canonical owner of DOM construction, `@layer aui.tokens, aui.base, aui.components` stylesheets (scoped to `.aui-root[data-aui-theme="light"|"dark"|"system"|"host"]`), and default English `Labels`.
+Registered targets live under `packages/cli/registry/targets/<target>/` and emit `dist/registry/targets.json` (`RegisteredTargetDescriptor`, `schemaVersion: 1`, declaring `id`, `tokenContractVersion`, `languages`, `importModes`, `assetKinds`, `supportedCommands`, and `manifestPath`).
 
-During `pnpm build`, `packages/cli` precompiles:
+For the shipped `"web-dom"` target (`packages/cli/registry/targets/web-dom/`), `packages/cli` is the sole canonical owner of visible DOM construction, `@layer aui.tokens, aui.base, aui.components` stylesheets, and default English `Labels`. During `pnpm build`, `packages/cli` precompiles:
 
-- `dist/registry/ts/` — canonical TypeScript recipes (`importMode: "package"`).
-- `dist/registry/js/` — TypeScript AST-transformed JavaScript recipes with `// @ts-check` and complete JSDoc `@typedef` / `@param` / `@returns` annotations (`importMode: "vendor"` or `"package"`).
-- `dist/registry/styles/` — `@layer` token, base, and per-recipe stylesheets (zero inline `style=` attributes; runtime updates use CSSOM `style.setProperty` exclusively) plus classic blocking `color-scheme-bootstrap.js` for hosts persisting light/dark preferences under `script-src 'self'` without inline script nonces.
-- `dist/vendor/` — bundler-free browser ESM graph (`pretty-aui.js` root entry, package subpath modules, shared `chunks/*.js`, `.d.ts` declarations, `.map` source maps, `LICENSE`, and `THIRD_PARTY_LICENSES.txt`). Every entry and subpath reaching `@pretty-aui/acp` / `zod` prepends `globalThis.__zod_globalConfig ??= {}; globalThis.__zod_globalConfig.jitless = true;` at byte 0.
+- `dist/registry/targets/web-dom/ts/` — canonical TypeScript recipes (`importMode: "package"`).
+- `dist/registry/targets/web-dom/js/` — TypeScript AST-transformed JavaScript recipes with `// @ts-check` and complete JSDoc annotations (`importMode: "vendor"` or `"package"`).
+- `dist/registry/targets/web-dom/styles/` — `@layer aui.tokens, aui.base, aui.components` stylesheets (`tokens.css` compiled deterministically from [`DESIGN.md`](../../DESIGN.md) via [`@pretty-aui/design`](../design/README.md)), zero inline `style=` attributes, plus classic blocking `color-scheme-bootstrap.js` for standalone hosts without an existing scheme bootstrap.
+- `dist/vendor/` — bundler-free browser ESM graph (`pretty-aui.js` root entry, bidirectionally verified package subpath modules, shared `chunks/*.js`, `.d.ts` declarations, `.map` source maps, `LICENSE`, and `THIRD_PARTY_LICENSES.txt`). Every entry reaching `@pretty-aui/acp` / `zod` prepends `globalThis.__zod_globalConfig ??= {}; globalThis.__zod_globalConfig.jitless = true;` at byte 0.
 
-## Configuration (`pretty-aui.json`), `add`, and Git-Native `diff`
+## Canonical Host Extension Slots (`session-panel` & `composer`)
 
-`pretty-aui init` creates `pretty-aui.json` (defaulting to `<cwd>/pretty-aui.json`, overridable via `--config <path>`):
+See the [composer focus rules](../session/docs/design/composer-takeovers-and-ledger.md) for text entry and keyboard navigation.
+Only enabled attachment kinds mount file inputs. Images are enabled by
+default and generic files require `allowFiles: true`.
+
+Closed tool cards defer body rendering until opened. Expanded file, diff
+and search previews bound the number of displayed lines. Copy actions
+retain the underlying tool output. Single-choice questions use native
+buttons with a pressed state.
+
+Use `pretty-aui add chat-panel` and `mountChatPanel` for a conversation with
+standard work details and the composer. The `session-panel` recipe extends
+this panel with the trajectory view, view switch and work-detail modes.
+Both panels queue up to five prompts per session by default. Automatic dispatch
+takes the oldest item when the panel observes a connected, active conversation
+finish its turn and become idle, with no pending draft, recovery or configuration
+change. A turn that starts and finishes between two render frames still counts.
+Cancellation, reopening an idle conversation and reconnecting leave
+queued messages available for manual editing and sending. Set `enablePromptQueue: false`
+to disable queuing and automatic dispatch.
+
+Hosts customize chrome, localization, and menus through documented extension seams without forking recipe files:
+
+- **`MountedSessionPanel`**:
+  - `root`: Outer `.aui-root.aui-session` element.
+  - `slots`: `{ headerLeading, sessionIdentity, beforeNewSession, headerTrailing, composerHeader, composerLeading, composerTrailing }` stable DOM mount containers.
+  - `topbar` (`slots.headerLeading` parent header bar) and `actionsHost` (`slots.composerLeading`) named mount aliases.
+  - `flushNow()`, `focusComposer()`, `setViewMode("chat" | "trajectory")`, `destroy()`.
+- **Host Option Seams**:
+  - `labels?: Partial<SessionPanelLabels>` — full localization override table.
+  - `slashCommands?: SlashCommandProvider` & `references?: ReferenceProvider` — `/` command and `@` context popup providers.
+  - `onSetConfigOption?: (sessionKey, optionId, value) => void | Promise<void>` — Promise-aware pending lock and reconciliation hook (`readOnly: true` options render as locked badges/triggers).
+  - `onSteer?: (sessionKey, submission, expectedTurnId?) => void | Promise<void>`, `onInterrupt?: (sessionKey, expectedTurnId?) => void | Promise<void>`, & `onLoadMoreTurnOutput?: (sessionKey, turnId, afterByteOffset) => void | Promise<void>` — mid-turn steering, turn-fenced interruption, and paged historical output loading.
+  - `mountSessionOrganizer` (`session-organizer` recipe) — pairs `slots.sessionIdentity` inline title editing (`dblclick` / `F2`, static when `readOnly`) with `slots.beforeNewSession` modal session history, archive/pin/rename/close/delete, and native session import.
+  - `markdownDelegates?: MarkdownRenderDelegates` — zero-dependency hooks (`highlightCode`, `renderMath`, `onOpenFile`, `isWorkspacePath`).
+
+## Configuration (`pretty-aui.json`), `init`, `add`, and Git-Native `diff`
+
+`pretty-aui init [--target web-dom]` creates `pretty-aui.json`:
 
 ```json
 {
   "schemaVersion": 1,
+  "target": "web-dom",
   "lang": "ts",
   "importMode": "package",
   "uiDir": "src/ui",
@@ -27,36 +65,18 @@ During `pnpm build`, `packages/cli` precompiles:
 }
 ```
 
-When `"importMode": "vendor"`, `"vendorDir"` is required and `@pretty-aui/*` imports inside copied recipes are rewritten to POSIX relative paths into `vendorDir`. No auxiliary lockfiles or hidden hash manifests are written into the host repository; Git owns version history.
-
-`pretty-aui add <recipes...> [--overwrite]` resolves transitive recipe and stylesheet dependencies:
-
-- Writes missing files (`installed`).
-- Skips byte-identical files (`unchanged`).
-- Preserves existing modified files by default (`preserved`), replacing them only when `--overwrite` is passed.
-
-`pretty-aui diff [recipes...] [--check]` compares installed files in `uiDir` and `cssDir` (or the requested recipe closure) directly against the current registry output:
-
-- `clean`: disk contents match expected registry output.
-- `modified`: disk contents differ from expected registry output (prints unified textual diff).
-- `missing`: an explicitly requested recipe or one of its required dependencies is absent on disk.
-
-Boolean flags (`--overwrite`, `--check`, `--help`) accept explicit `=true` / `=false` assignments and reject invalid values with exit `2`. `--check` exits `0` when all inspected files are `clean`, `1` on drift (`modified` or `missing`), and `2` on invalid CLI arguments.
+- `target` is optional when reading existing `schemaVersion: 1` configs (defaulting to `"web-dom"`) and validated against `dist/registry/targets.json` before any filesystem write. Unknown targets or invalid CLI flags exit with code `2`.
+- `pretty-aui add <recipes...> [--overwrite] [--config <path>]` reads `target` strictly from `pretty-aui.json` (rejecting `--target` overrides with exit `2`), resolves transitive recipe and stylesheet dependencies, and rewrites `@pretty-aui/*` imports to POSIX relative paths when `"importMode": "vendor"`. Third-party attribution uses one destination per import mode: in `"importMode": "package"`, `pretty-aui add` writes `<uiDir>/THIRD_PARTY_NOTICES.md` whenever donor-attributed (`derivedFrom`) recipes are installed; in `"importMode": "vendor"`, `pretty-aui add` omits `<uiDir>/THIRD_PARTY_NOTICES.md` because `pretty-aui vendor` distributes `<vendorDir>/LICENSE` and `<vendorDir>/THIRD_PARTY_LICENSES.txt`.
+- `pretty-aui diff [recipes...] [--check] [--config <path>]` compares installed files in `uiDir` and `cssDir` against expected registry output (`clean` -> exit `0`, `modified` / `missing` -> exit `1` under `--check`), requiring every active donor's full attribution section and license body in `<uiDir>/THIRD_PARTY_NOTICES.md` while permitting extra host sections.
 
 ## Vendoring Browser ESM (`pretty-aui vendor`)
 
-`pretty-aui vendor <directory> [--packages core,wikilink,session,acp] [--overwrite] [--check]` exports a self-contained browser ESM closure (`pretty-aui.js` when all packages are selected, package subpaths, `chunks/*.js`, closure-complete `.d.ts` declarations, aligned `.map` source maps, `LICENSE`, and `THIRD_PARTY_LICENSES.txt` including `jekyll-obsidian` donor attribution) with zero dotfiles inside `<directory>`.
+`pretty-aui vendor <directory> [--target web-dom] [--packages core,wikilink,session,acp] [--overwrite] [--check]` synchronizes `<directory>` to the exact selected browser ESM closure (`LICENSE` and `THIRD_PARTY_LICENSES.txt` included) with zero dotfiles inside `<directory>`.
 
-Existing files in `<directory>` are checked against recognized `pretty-aui` vendor filenames and `chunks/chunk-*.js(.map)` artifacts; if any unrecognized foreign file is present, `vendor` refuses to modify `<directory>` unless `--overwrite` is passed. Obsolete recognized vendor files outside the selected `--packages` closure are pruned after writing the new closure.
+To select individual public imports, use `--entries @pretty-aui/acp/driver,@pretty-aui/core/dom`
+in place of `--packages`. Each entry includes its transitive runtime chunks,
+source maps, declarations and license files. Unmodified canonical vendor files from broader prior exports are pruned when narrowing `--packages` or `--entries`, whereas modified vendor files, unrecognized host files, or unverified obsolete chunks abort before any write or deletion unless `--overwrite` is passed. Use the same selection for `--check` (which reports `modified`, `missing`, and `obsolete` paths).
 
-## Atomic File Replacement Safety
+## Atomic File Replacement & Release Verification
 
-Both `vendor` and `add` enforce cross-platform (POSIX & Windows) file safety without directory lockfiles or per-file `fsync` stalls:
-
-- Rejects symlinks, filesystem roots, and target directories overlapping CLI package sources.
-- Leaves byte-identical target files untouched (`0` redundant writes).
-- Writes changed files via sibling `.pretty-aui-<pid>-<uuid>.tmp` (`wx`, closed before `rename`, with bounded retry on Windows `EPERM`/`EBUSY` and `.tmp` cleanup on failure), writing leaf chunks/stylesheets before public entrypoints/recipes and pruning obsolete vendor chunks last.
-
-## Release Verification
-
-`pnpm check:package` packs all five co-versioned tarballs (`@pretty-aui/core`, `@pretty-aui/wikilink`, `@pretty-aui/session`, `@pretty-aui/acp`, `pretty-aui`) into `.local/package/`, verifies identical versions and zero `workspace:*` specifiers, and runs `publint`, `attw`, and `scripts/check-dist.mjs`. CI installs and exercises the packed tarballs via `scripts/test-installed-package.sh` with both `npm` and `pnpm` on Ubuntu and Windows.
+`add` validates target roots and planned output paths without traversing unrelated host subdirectories; `vendor` combines directory validation and discovery in a single pass. Both commands skip byte-identical writes after a single read and replace changed files via sibling `.pretty-aui-<pid>-<uuid>.tmp` -> `rename` without lockfiles or hidden hash dotfiles. `pnpm check` verifies all six co-versioned tarballs (`@pretty-aui/design`, `@pretty-aui/core`, `@pretty-aui/wikilink`, `@pretty-aui/session`, `@pretty-aui/acp`, `pretty-aui`) with `publint`, `attw`, and `scripts/check-dist.mjs`.

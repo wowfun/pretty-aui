@@ -24,12 +24,13 @@ const version = rootPkg.version;
 const JITLESS_BANNER =
   "globalThis.__zod_globalConfig ??= {}; globalThis.__zod_globalConfig.jitless = true;";
 
-const registrySrcRoot = resolve(root, "packages/cli/registry/src");
+const registrySrcRoot = resolve(root, "packages/cli/registry/targets/web-dom");
 const cliDistRoot = resolve(root, "packages/cli/dist");
-const distRegistryRoot = resolve(cliDistRoot, "registry");
+const distRegistryTopRoot = resolve(cliDistRoot, "registry");
+const distRegistryRoot = resolve(distRegistryTopRoot, "targets", "web-dom");
 const distVendorRoot = resolve(cliDistRoot, "vendor");
 
-await rm(distRegistryRoot, { recursive: true, force: true });
+await rm(distRegistryTopRoot, { recursive: true, force: true });
 await rm(distVendorRoot, { recursive: true, force: true });
 await mkdir(resolve(distRegistryRoot, "ts"), { recursive: true });
 await mkdir(resolve(distRegistryRoot, "js"), { recursive: true });
@@ -40,14 +41,20 @@ const STYLES_ORDER = [
   "tokens.css",
   "base.css",
   "controls.css",
-  "dialog.css",
   "overlays.css",
-  "drawer.css",
   "navigation.css",
+  "dialog.css",
+  "drawer.css",
   "hover-preview.css",
   "relationship-graph.css",
-  "session.css",
+  "markdown.css",
+  "tool-blocks.css",
   "composer.css",
+  "interactions.css",
+  "session.css",
+  "segmented-control.css",
+  "trajectory.css",
+  "workbench.css",
 ];
 
 const RECIPES = {
@@ -59,12 +66,48 @@ const RECIPES = {
     styleDeps: ["tokens.css", "base.css"],
     packageDeps: [],
   },
+  icons: {
+    name: "icons",
+    uiFile: "icons",
+    derivedFrom: ["deepseek-harness"],
+    recipeDeps: [],
+    styleDeps: ["tokens.css", "base.css", "controls.css"],
+    packageDeps: [],
+  },
+  "state-dot": {
+    name: "state-dot",
+    uiFile: "state-dot",
+    recipeDeps: [],
+    styleDeps: ["tokens.css", "base.css", "tool-blocks.css"],
+    packageDeps: [],
+  },
+  "text-shimmer": {
+    name: "text-shimmer",
+    uiFile: "text-shimmer",
+    recipeDeps: [],
+    styleDeps: ["tokens.css", "base.css", "session.css"],
+    packageDeps: [],
+  },
+  "disclosure-row": {
+    name: "disclosure-row",
+    uiFile: "disclosure-row",
+    recipeDeps: ["icons"],
+    styleDeps: ["tokens.css", "base.css", "session.css"],
+    packageDeps: [],
+  },
+  "segmented-control": {
+    name: "segmented-control",
+    uiFile: "segmented-control",
+    recipeDeps: [],
+    styleDeps: ["tokens.css", "base.css", "segmented-control.css"],
+    packageDeps: ["core"],
+  },
   button: {
     name: "button",
     uiFile: "button",
     recipeDeps: [],
     styleDeps: ["tokens.css", "base.css", "controls.css"],
-    packageDeps: [],
+    packageDeps: ["core"],
   },
   badge: {
     name: "badge",
@@ -104,8 +147,8 @@ const RECIPES = {
   menu: {
     name: "menu",
     uiFile: "menu",
-    recipeDeps: [],
-    styleDeps: ["tokens.css", "base.css", "overlays.css"],
+    recipeDeps: ["icons"],
+    styleDeps: ["tokens.css", "base.css", "controls.css", "overlays.css"],
     packageDeps: ["core"],
   },
   drawer: {
@@ -132,13 +175,14 @@ const RECIPES = {
   "stream-scroller": {
     name: "stream-scroller",
     uiFile: "stream-scroller",
-    recipeDeps: [],
+    recipeDeps: ["icons"],
     styleDeps: ["tokens.css", "base.css", "controls.css"],
     packageDeps: ["core"],
   },
   outline: {
     name: "outline",
     uiFile: "outline",
+    derivedFrom: ["jekyll-obsidian"],
     recipeDeps: [],
     styleDeps: ["tokens.css", "base.css"],
     packageDeps: ["core", "wikilink"],
@@ -146,6 +190,7 @@ const RECIPES = {
   backlinks: {
     name: "backlinks",
     uiFile: "backlinks",
+    derivedFrom: ["jekyll-obsidian"],
     recipeDeps: [],
     styleDeps: ["tokens.css", "base.css", "navigation.css"],
     packageDeps: ["core", "wikilink"],
@@ -153,6 +198,7 @@ const RECIPES = {
   "hover-preview": {
     name: "hover-preview",
     uiFile: "hover-preview",
+    derivedFrom: ["jekyll-obsidian"],
     recipeDeps: [],
     styleDeps: ["tokens.css", "base.css", "hover-preview.css"],
     packageDeps: ["core", "wikilink"],
@@ -160,6 +206,7 @@ const RECIPES = {
   "relationship-graph": {
     name: "relationship-graph",
     uiFile: "relationship-graph",
+    derivedFrom: ["jekyll-obsidian"],
     recipeDeps: [],
     styleDeps: ["tokens.css", "base.css", "relationship-graph.css"],
     packageDeps: ["core", "wikilink"],
@@ -167,55 +214,230 @@ const RECIPES = {
   "code-block": {
     name: "code-block",
     uiFile: "code-block",
-    recipeDeps: [],
-    styleDeps: ["tokens.css", "base.css", "controls.css", "session.css"],
+    recipeDeps: ["button"],
+    styleDeps: ["tokens.css", "base.css", "controls.css", "markdown.css"],
+    packageDeps: ["core", "session"],
+  },
+  "tool-blocks": {
+    name: "tool-blocks",
+    uiFile: "tool-blocks",
+    recipeDeps: ["button"],
+    styleDeps: ["tokens.css", "base.css", "controls.css", "tool-blocks.css"],
     packageDeps: ["core", "session"],
   },
   "tool-card": {
     name: "tool-card",
     uiFile: "tool-card",
-    recipeDeps: [],
-    styleDeps: ["tokens.css", "base.css", "controls.css", "session.css"],
+    recipeDeps: ["icons", "state-dot", "tool-blocks"],
+    styleDeps: ["tokens.css", "base.css", "controls.css", "tool-blocks.css"],
     packageDeps: ["core", "session"],
+  },
+  "interaction-outcome": {
+    name: "interaction-outcome",
+    uiFile: "interaction-outcome",
+    recipeDeps: [],
+    styleDeps: [],
+    packageDeps: ["session"],
   },
   "interaction-card": {
     name: "interaction-card",
     uiFile: "interaction-card",
-    recipeDeps: [],
-    styleDeps: ["tokens.css", "base.css", "controls.css", "session.css"],
-    packageDeps: ["session"],
+    recipeDeps: ["code-block", "interaction-outcome"],
+    styleDeps: [
+      "tokens.css",
+      "base.css",
+      "controls.css",
+      "markdown.css",
+      "interactions.css",
+      "session.css",
+    ],
+    packageDeps: ["core", "session"],
   },
   composer: {
     name: "composer",
     uiFile: "composer",
-    recipeDeps: [],
+    recipeDeps: ["icons"],
     styleDeps: [
+      "overlays.css",
       "tokens.css",
       "base.css",
       "controls.css",
       "session.css",
       "composer.css",
+    ],
+    packageDeps: ["core", "session"],
+  },
+  "turn-navigator": {
+    name: "turn-navigator",
+    uiFile: "turn-navigator",
+    recipeDeps: [],
+    styleDeps: ["tokens.css", "base.css", "session.css"],
+    packageDeps: ["core", "session"],
+  },
+  "trajectory-view": {
+    name: "trajectory-view",
+    uiFile: "trajectory-view",
+    recipeDeps: ["segmented-control", "state-dot", "interaction-outcome"],
+    styleDeps: [
+      "tokens.css",
+      "base.css",
+      "controls.css",
+      "tool-blocks.css",
+      "composer.css",
+      "session.css",
+      "trajectory.css",
     ],
     packageDeps: ["core", "session"],
   },
   "session-card": {
     name: "session-card",
     uiFile: "session-card",
-    recipeDeps: ["code-block", "tool-card", "interaction-card"],
-    styleDeps: ["tokens.css", "base.css", "controls.css", "session.css"],
+    recipeDeps: [
+      "code-block",
+      "tool-card",
+      "interaction-card",
+      "state-dot",
+      "text-shimmer",
+    ],
+    styleDeps: [
+      "tokens.css",
+      "base.css",
+      "controls.css",
+      "markdown.css",
+      "tool-blocks.css",
+      "interactions.css",
+      "session.css",
+    ],
+    packageDeps: ["core", "session"],
+  },
+  "model-picker": {
+    name: "model-picker",
+    uiFile: "model-picker",
+    recipeDeps: ["icons"],
+    styleDeps: [
+      "tokens.css",
+      "base.css",
+      "controls.css",
+      "overlays.css",
+      "composer.css",
+    ],
+    packageDeps: ["core", "session"],
+  },
+  "session-organizer": {
+    name: "session-organizer",
+    uiFile: "session-organizer",
+    derivedFrom: ["psycheval", "deepseek-harness"],
+    recipeDeps: ["button", "icons", "state-dot", "menu", "dialog"],
+    styleDeps: [
+      "tokens.css",
+      "base.css",
+      "controls.css",
+      "overlays.css",
+      "dialog.css",
+      "session.css",
+      "workbench.css",
+    ],
+    packageDeps: ["core", "session"],
+  },
+  "workspace-picker": {
+    name: "workspace-picker",
+    uiFile: "workspace-picker",
+    derivedFrom: ["deepseek-harness"],
+    recipeDeps: ["icons"],
+    styleDeps: [
+      "tokens.css",
+      "base.css",
+      "controls.css",
+      "overlays.css",
+      "composer.css",
+      "workbench.css",
+    ],
+    packageDeps: ["core"],
+  },
+  "directory-picker": {
+    name: "directory-picker",
+    uiFile: "directory-picker",
+    derivedFrom: ["deepseek-harness"],
+    recipeDeps: ["icons", "dialog"],
+    styleDeps: [
+      "tokens.css",
+      "base.css",
+      "controls.css",
+      "overlays.css",
+      "dialog.css",
+      "composer.css",
+      "session.css",
+      "workbench.css",
+    ],
+    packageDeps: ["core"],
+  },
+  "settings-dialog": {
+    name: "settings-dialog",
+    uiFile: "settings-dialog",
+    derivedFrom: ["deepseek-harness"],
+    recipeDeps: ["icons", "dialog", "choice-grid", "model-picker"],
+    styleDeps: [
+      "tokens.css",
+      "base.css",
+      "controls.css",
+      "overlays.css",
+      "navigation.css",
+      "dialog.css",
+      "composer.css",
+      "session.css",
+      "workbench.css",
+    ],
+    packageDeps: ["core", "session"],
+  },
+  "workbench-shell": {
+    name: "workbench-shell",
+    uiFile: "workbench-shell",
+    derivedFrom: ["deepseek-harness"],
+    recipeDeps: [],
+    styleDeps: ["tokens.css", "base.css", "controls.css", "workbench.css"],
+    packageDeps: ["core"],
+  },
+  "chat-activity": {
+    name: "chat-activity",
+    uiFile: "chat-activity",
+    recipeDeps: ["icons"],
+    styleDeps: [],
+    packageDeps: ["session"],
+  },
+  "chat-panel": {
+    name: "chat-panel",
+    uiFile: "chat-panel",
+    recipeDeps: [
+      "button",
+      "icons",
+      "chat-activity",
+      "model-picker",
+      "code-block",
+      "tool-card",
+      "interaction-card",
+      "composer",
+      "state-dot",
+      "stream-scroller",
+      "text-shimmer",
+      "turn-navigator",
+    ],
+    styleDeps: [
+      "tokens.css",
+      "base.css",
+      "controls.css",
+      "markdown.css",
+      "tool-blocks.css",
+      "interactions.css",
+      "session.css",
+      "composer.css",
+    ],
     packageDeps: ["core", "session"],
   },
   "session-panel": {
     name: "session-panel",
     uiFile: "session-panel",
-    recipeDeps: ["code-block", "tool-card", "interaction-card", "composer"],
-    styleDeps: [
-      "tokens.css",
-      "base.css",
-      "controls.css",
-      "session.css",
-      "composer.css",
-    ],
+    recipeDeps: ["chat-panel", "segmented-control", "trajectory-view"],
+    styleDeps: [],
     packageDeps: ["core", "session"],
   },
 };
@@ -259,7 +481,7 @@ await writeFile(
         noEmit: true,
         paths: sharedPaths,
       },
-      include: ["../../packages/cli/registry/src/ui/**/*.ts"],
+      include: ["../../packages/cli/registry/targets/web-dom/ui/**/*.ts"],
     },
     null,
     2,
@@ -268,9 +490,6 @@ await writeFile(
 );
 
 const tscBin = resolve(root, "node_modules/typescript/bin/tsc");
-execFileSync(process.execPath, [tscBin, "-p", tsRecipeConfigPath], {
-  stdio: "inherit",
-});
 
 const tsApi = new API({ cwd: root });
 let checker;
@@ -345,13 +564,14 @@ try {
       const membersText = node.members
         .map((m) => sanitizeJsdocType(m.getText(sf)))
         .join(" ");
-      const bodyExpr = membersText
-        ? `{ ${membersText} }`
-        : "Record<string, never>";
       const fullType =
         heritageTypes.length > 0
-          ? `${heritageTypes.join(" & ")} & ${bodyExpr}`
-          : bodyExpr;
+          ? membersText
+            ? `${heritageTypes.join(" & ")} & { ${membersText} }`
+            : heritageTypes.join(" & ")
+          : membersText
+            ? `{ ${membersText} }`
+            : "Record<string, never>";
       return `/**\n${tpl} * @typedef {${fullType}} ${name}\n */`;
     };
 
@@ -700,12 +920,29 @@ try {
       visitExpr(stmt);
     }
 
-    // Apply edits from end to start (for equal start, apply insertions in reverse so earlier edits stay before later ones)
-    edits.sort((a, b) => b.start - a.start || b.end - a.end);
-    let out = src;
-    for (const edit of edits) {
-      out = out.slice(0, edit.start) + edit.text + out.slice(edit.end);
+    // Single-pass O(fileSize) forward assembly (preserving original insertion order for equal start offsets)
+    const indexedEdits = edits.map((edit, idx) => ({ edit, idx }));
+    indexedEdits.sort(
+      (a, b) =>
+        a.edit.start - b.edit.start || a.edit.end - b.edit.end || a.idx - b.idx,
+    );
+    const outChunks = [];
+    let srcCursor = 0;
+    for (const { edit } of indexedEdits) {
+      if (edit.start > srcCursor) {
+        outChunks.push(src.slice(srcCursor, edit.start));
+      }
+      if (edit.text) {
+        outChunks.push(edit.text);
+      }
+      if (edit.end > srcCursor) {
+        srcCursor = edit.end;
+      }
     }
+    if (srcCursor < src.length) {
+      outChunks.push(src.slice(srcCursor));
+    }
+    const out = outChunks.join("");
 
     const headerParts = ["// @ts-check"];
     if (importedTypeTypedefs.length > 0) {
@@ -741,7 +978,7 @@ try {
   tsApi.close();
 }
 
-// Self-verify all 21 generated JSDoc .js recipes with `tsc --allowJs --checkJs --strict --noEmit`
+// Self-verify all generated JSDoc .js recipes with `tsc --allowJs --checkJs --strict --noEmit`
 await writeFile(
   jsRecipeConfigPath,
   JSON.stringify(
@@ -754,9 +991,9 @@ await writeFile(
         noEmit: true,
         paths: sharedPaths,
       },
-      include: ["../../packages/cli/dist/registry/js/**/*.js"],
+      include: ["../../packages/cli/dist/registry/targets/web-dom/js/**/*.js"],
       exclude: [
-        "../../packages/cli/dist/registry/js/color-scheme-bootstrap.js",
+        "../../packages/cli/dist/registry/targets/web-dom/js/color-scheme-bootstrap.js",
       ],
     },
     null,
@@ -821,6 +1058,12 @@ const VENDOR_ENTRIES = {
     specifier: "@pretty-aui/core/scrollbar",
     pkgGroup: "core",
   },
+  "core/native-dialog": {
+    file: "packages/core/dist/native-dialog.js",
+    dts: "packages/core/dist/native-dialog.d.ts",
+    specifier: "@pretty-aui/core/native-dialog",
+    pkgGroup: "core",
+  },
   "core/overlays": {
     file: "packages/core/dist/overlays.js",
     dts: "packages/core/dist/overlays.d.ts",
@@ -837,6 +1080,16 @@ const VENDOR_ENTRIES = {
     file: "packages/core/dist/scroll.js",
     dts: "packages/core/dist/scroll.d.ts",
     specifier: "@pretty-aui/core/scroll",
+    pkgGroup: "core",
+  },
+  "core/dom-base": {
+    file: "packages/core/dist/dom-base.js",
+    dts: "packages/core/dist/dom-base.d.ts",
+    pkgGroup: "core",
+  },
+  "core/portal-theme": {
+    file: "packages/core/dist/portal-theme.js",
+    dts: "packages/core/dist/portal-theme.d.ts",
     pkgGroup: "core",
   },
   wikilink: {
@@ -887,6 +1140,12 @@ const VENDOR_ENTRIES = {
     specifier: "@pretty-aui/session/buffer",
     pkgGroup: "session",
   },
+  "session/ansi": {
+    file: "packages/session/dist/ansi.js",
+    dts: "packages/session/dist/ansi.d.ts",
+    specifier: "@pretty-aui/session/ansi",
+    pkgGroup: "session",
+  },
   "session/tools": {
     file: "packages/session/dist/tools.js",
     dts: "packages/session/dist/tools.d.ts",
@@ -911,10 +1170,42 @@ const VENDOR_ENTRIES = {
     specifier: "@pretty-aui/session/composer",
     pkgGroup: "session",
   },
+  "session/errors": {
+    file: "packages/session/dist/errors.js",
+    dts: "packages/session/dist/errors.d.ts",
+    pkgGroup: "session",
+  },
+  "session/transcript-state": {
+    file: "packages/session/dist/transcript-state.js",
+    dts: "packages/session/dist/transcript-state.d.ts",
+    pkgGroup: "session",
+  },
+  "session/notices": {
+    file: "packages/session/dist/notices.js",
+    dts: "packages/session/dist/notices.d.ts",
+    pkgGroup: "session",
+  },
+  "session/scheduler": {
+    file: "packages/session/dist/scheduler.js",
+    dts: "packages/session/dist/scheduler.d.ts",
+    pkgGroup: "session",
+  },
   "session/store": {
     file: "packages/session/dist/store.js",
     dts: "packages/session/dist/store.d.ts",
     specifier: "@pretty-aui/session/store",
+    pkgGroup: "session",
+  },
+  "session/process-groups": {
+    file: "packages/session/dist/process-groups.js",
+    dts: "packages/session/dist/process-groups.d.ts",
+    specifier: "@pretty-aui/session/process-groups",
+    pkgGroup: "session",
+  },
+  "session/trajectory": {
+    file: "packages/session/dist/trajectory.js",
+    dts: "packages/session/dist/trajectory.d.ts",
+    specifier: "@pretty-aui/session/trajectory",
     pkgGroup: "session",
   },
   "session/polling": {
@@ -1053,6 +1344,10 @@ function rewriteDtsImports(dtsText, outKey) {
         (_m, pre, spec, post) => `${pre}${mapSpec(spec)}${post}`,
       )
       .replace(
+        /(\bimport\s+["'])(@pretty-aui\/[^"']+)(["'])/g,
+        (_m, pre, spec, post) => `${pre}${mapSpec(spec)}${post}`,
+      )
+      .replace(
         /(\bimport\(\s*["'])(@pretty-aui\/[^"']+)(["']\s*\))/g,
         (_m, pre, spec, post) => `${pre}${mapSpec(spec)}${post}`,
       )
@@ -1080,14 +1375,19 @@ function rewriteDtsImports(dtsText, outKey) {
   );
 }
 
+const emittedDtsByPath = new Map();
 for (const [outKey, info] of Object.entries(VENDOR_ENTRIES)) {
-  const dtsTarget = resolve(distVendorRoot, `${outKey}.d.ts`);
+  const relDtsPath = `${outKey}.d.ts`;
+  const dtsTarget = resolve(distVendorRoot, relDtsPath);
   await mkdir(dirname(dtsTarget), { recursive: true });
   if (info.dtsContent) {
+    emittedDtsByPath.set(relDtsPath, info.dtsContent);
     await writeFile(dtsTarget, info.dtsContent, "utf8");
   } else if (info.dts) {
     const rawDts = await readFile(resolve(root, info.dts), "utf8");
-    await writeFile(dtsTarget, rewriteDtsImports(rawDts, outKey), "utf8");
+    const rewrittenDts = rewriteDtsImports(rawDts, outKey);
+    emittedDtsByPath.set(relDtsPath, rewrittenDts);
+    await writeFile(dtsTarget, rewrittenDts, "utf8");
   }
 }
 
@@ -1137,15 +1437,29 @@ await writeFile(
 
 // Compute exact transitive file closures per package group from esbuild metafile
 const metaOutputs = vendorResult.metafile.outputs;
-function collectJsClosureForOutput(relFromRoot, seen = new Set()) {
-  if (seen.has(relFromRoot)) return seen;
-  seen.add(relFromRoot);
-  const meta = metaOutputs[relFromRoot];
-  if (!meta) return seen;
-  for (const imp of meta.imports) {
-    if (!imp.external) collectJsClosureForOutput(imp.path, seen);
+const memoizedJsClosures = new Map();
+function collectJsClosureForOutput(relFromRoot) {
+  const cached = memoizedJsClosures.get(relFromRoot);
+  if (cached) return new Set(cached);
+  const seen = new Set();
+  const stack = [relFromRoot];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur || seen.has(cur)) continue;
+    seen.add(cur);
+    const subCached = memoizedJsClosures.get(cur);
+    if (subCached) {
+      for (const item of subCached) seen.add(item);
+      continue;
+    }
+    const meta = metaOutputs[cur];
+    if (!meta) continue;
+    for (const imp of meta.imports) {
+      if (!imp.external) stack.push(imp.path);
+    }
   }
-  return seen;
+  memoizedJsClosures.set(relFromRoot, seen);
+  return new Set(seen);
 }
 
 const vendorClosures = {
@@ -1156,24 +1470,50 @@ const vendorClosures = {
   all: [],
 };
 
-for (const group of ["core", "wikilink", "session", "acp"]) {
-  const fileSet = new Set(["LICENSE", "THIRD_PARTY_LICENSES.txt"]);
-  for (const [outKey, info] of Object.entries(VENDOR_ENTRIES)) {
-    if (info.pkgGroup !== group) continue;
-    const outRelToRoot = relative(root, resolve(distVendorRoot, `${outKey}.js`))
+// A type-only import needs its declarations, without pulling in the JS barrel.
+const declarationImports = new Map();
+for (const outKey of Object.keys(VENDOR_ENTRIES)) {
+  const path = `${outKey}.d.ts`;
+  const content =
+    emittedDtsByPath.get(path) ??
+    (await readFile(resolve(distVendorRoot, path), "utf8"));
+  const imports = content.matchAll(
+    /(?:\bfrom\s*|\bimport\s*\(?\s*)["'](\.{1,2}\/[^"']+)\.js["']/g,
+  );
+  declarationImports.set(
+    path,
+    Array.from(imports, ([, spec]) =>
+      posix.join(posix.dirname(path), `${spec}.d.ts`),
+    ),
+  );
+}
+function addDeclarations(path, files) {
+  if (files.has(path)) return;
+  files.add(path);
+  const deps = declarationImports.get(path);
+  assert(deps, `Missing declaration ${path}`);
+  for (const dep of deps) addDeclarations(dep, files);
+}
+
+const vendorEntryClosures = {};
+for (const [outKey, info] of Object.entries(VENDOR_ENTRIES)) {
+  const files = new Set(["LICENSE", "THIRD_PARTY_LICENSES.txt"]);
+  const js = relative(root, resolve(distVendorRoot, `${outKey}.js`))
+    .split("\\")
+    .join("/");
+  for (const output of collectJsClosureForOutput(js)) {
+    const path = relative(distVendorRoot, resolve(root, output))
       .split("\\")
       .join("/");
-    for (const jsOut of collectJsClosureForOutput(outRelToRoot)) {
-      const vendRel = relative(distVendorRoot, resolve(root, jsOut))
-        .split("\\")
-        .join("/");
-      fileSet.add(vendRel);
-      fileSet.add(`${vendRel}.map`);
-    }
-    fileSet.add(`${outKey}.d.ts`);
+    files.add(path);
+    files.add(`${path}.map`);
   }
-  vendorClosures[group] = [...fileSet].sort();
+  addDeclarations(`${outKey}.d.ts`, files);
+  if (info.specifier) vendorEntryClosures[info.specifier] = [...files].sort();
+  if (info.pkgGroup !== "all") vendorClosures[info.pkgGroup].push(...files);
 }
+for (const group of Object.keys(vendorClosures))
+  vendorClosures[group] = [...new Set(vendorClosures[group])].sort();
 
 const allVendorFiles = (await collectAllFiles(distVendorRoot))
   .map((f) => relative(distVendorRoot, f).split("\\").join("/"))
@@ -1213,13 +1553,185 @@ try {
   await rm(vendorDtsCheckDir, { recursive: true, force: true });
 }
 
+// Bidirectional vendor-map invariant across all browser-vendorable packages
+const VENDORABLE_PACKAGES = ["core", "wikilink", "session", "acp"];
+const declaredSpecifiers = new Set(Object.keys(vendorSpecifierMap));
+const expectedSpecifiers = new Set();
+for (const slug of VENDORABLE_PACKAGES) {
+  const pkgJson = JSON.parse(
+    await readFile(resolve(root, "packages", slug, "package.json"), "utf8"),
+  );
+  for (const expKey of Object.keys(pkgJson.exports ?? {})) {
+    if (expKey === "./package.json") continue;
+    const spec =
+      expKey === "."
+        ? `@pretty-aui/${slug}`
+        : `@pretty-aui/${slug}/${expKey.slice(2)}`;
+    expectedSpecifiers.add(spec);
+    assert(
+      declaredSpecifiers.has(spec),
+      `Export "${spec}" in packages/${slug}/package.json is missing from VENDOR_ENTRIES in scripts/build-cli-artifacts.mjs`,
+    );
+  }
+}
+for (const spec of declaredSpecifiers) {
+  assert(
+    expectedSpecifiers.has(spec),
+    `VENDOR_ENTRIES specifier "${spec}" is missing from its owning package.json "exports"`,
+  );
+}
+
+await copyFile(
+  resolve(root, "THIRD_PARTY_NOTICES.md"),
+  resolve(distRegistryTopRoot, "THIRD_PARTY_NOTICES.md"),
+);
+
+const normalizedTokens = JSON.parse(
+  await readFile(
+    resolve(root, "packages/design/dist/normalized-tokens.json"),
+    "utf8",
+  ),
+);
+
+const targetsIndex = {
+  schemaVersion: 1,
+  version,
+  defaultTarget: "web-dom",
+  targets: {
+    "web-dom": {
+      schemaVersion: 1,
+      id: "web-dom",
+      tokenContractVersion: normalizedTokens.tokenContractVersion,
+      languages: ["ts", "js"],
+      importModes: ["package", "vendor"],
+      assetKinds: ["tokens", "styles", "recipes", "vendor-esm"],
+      supportedCommands: ["init", "add", "diff", "vendor"],
+      manifestPath: "targets/web-dom/manifest.json",
+    },
+  },
+};
+
+await writeFile(
+  resolve(distRegistryTopRoot, "targets.json"),
+  `${JSON.stringify(targetsIndex, null, 2)}\n`,
+  "utf8",
+);
+
+const DONOR_COPYRIGHTS = {
+  "deepseek-harness": "Copyright (c) 2026 DeepSeek",
+  "jekyll-obsidian": "Copyright (c) 2026 jekyll-obsidian contributors",
+  psycheval: "Copyright (c) 2026 Psycheval contributors",
+};
+
+// Verify every derivedFrom donor slug has an authoritative DONOR_COPYRIGHTS entry
+// and every .aui-* CSS class referenced in any standalone recipe closure is covered by its styleDeps closure.
+const cssClassOwners = new Map();
+for (const styleName of STYLES_ORDER) {
+  const cssText = await readFile(
+    resolve(registrySrcRoot, "styles", styleName),
+    "utf8",
+  );
+  for (const match of cssText.matchAll(/\.(aui-[a-z0-9_-]+)/g)) {
+    const cls = match[1];
+    let owners = cssClassOwners.get(cls);
+    if (!owners) {
+      owners = new Set();
+      cssClassOwners.set(cls, owners);
+    }
+    owners.add(styleName);
+  }
+}
+
+const recipeSourceCache = new Map();
+const recipeByUiFile = new Map(
+  Object.values(RECIPES).map((r) => [r.uiFile, r.name]),
+);
+for (const rec of Object.values(RECIPES)) {
+  for (const donor of rec.derivedFrom ?? []) {
+    assert(
+      Object.hasOwn(DONOR_COPYRIGHTS, donor),
+      `Recipe "${rec.name}" references unknown derivedFrom donor "${donor}"`,
+    );
+  }
+  const srcText = await readFile(
+    resolve(registrySrcRoot, "ui", `${rec.uiFile}.ts`),
+    "utf8",
+  );
+  recipeSourceCache.set(rec.name, srcText);
+
+  const declaredRecipeDeps = new Set(rec.recipeDeps);
+  const declaredPkgDeps = new Set(rec.packageDeps);
+  for (const m of srcText.matchAll(
+    /\b(?:from|import)\s*\(?\s*["']([^"']+)["']/g,
+  )) {
+    const spec = m[1];
+    if (spec.startsWith("./") && spec.endsWith(".js")) {
+      const targetUiFile = spec.slice(2, -3);
+      const depRecipeName = recipeByUiFile.get(targetUiFile);
+      assert(
+        depRecipeName,
+        `Recipe "${rec.name}" imports unknown local module "${spec}"`,
+      );
+      assert(
+        declaredRecipeDeps.has(depRecipeName),
+        `Recipe "${rec.name}" imports "${spec}" ("${depRecipeName}") without declaring it in RECIPES["${rec.name}"].recipeDeps`,
+      );
+    } else if (spec.startsWith("@pretty-aui/")) {
+      const pkgParts = spec.split("/");
+      const pkgSlug = pkgParts[1];
+      const pkgRoot = `${pkgParts[0]}/${pkgSlug}`;
+      assert(
+        declaredPkgDeps.has(pkgSlug) || declaredPkgDeps.has(pkgRoot),
+        `Recipe "${rec.name}" imports "${spec}" without declaring "${pkgSlug}" in RECIPES["${rec.name}"].packageDeps`,
+      );
+    }
+  }
+}
+
+const collectClosure = (
+  recipeName,
+  recVisited = new Set(),
+  styleVisited = new Set(),
+) => {
+  if (recVisited.has(recipeName)) return { recVisited, styleVisited };
+  const entry = RECIPES[recipeName];
+  assert(entry, `Unknown recipe dependency "${recipeName}"`);
+  recVisited.add(recipeName);
+  for (const dep of entry.recipeDeps) {
+    collectClosure(dep, recVisited, styleVisited);
+  }
+  for (const css of entry.styleDeps) {
+    styleVisited.add(css);
+  }
+  return { recVisited, styleVisited };
+};
+
+for (const recipeName of Object.keys(RECIPES)) {
+  const { recVisited, styleVisited } = collectClosure(recipeName);
+  for (const member of recVisited) {
+    const srcText = recipeSourceCache.get(member) ?? "";
+    for (const match of srcText.matchAll(/\b(aui-[a-z0-9_-]+)\b/g)) {
+      const cls = match[1];
+      const owners = cssClassOwners.get(cls);
+      if (owners && ![...owners].some((owner) => styleVisited.has(owner))) {
+        assert.fail(
+          `Standalone recipe "${recipeName}" (via "${member}") references CSS class ".${cls}" defined in [${[...owners].join(", ")}], which is missing from its styleDeps closure`,
+        );
+      }
+    }
+  }
+}
+
 const manifest = {
   schemaVersion: 1,
+  target: "web-dom",
   version,
   recipes: RECIPES,
   styles: STYLES_ORDER,
+  donorCopyrights: DONOR_COPYRIGHTS,
   vendorSpecifierMap,
   vendorClosures,
+  vendorEntryClosures,
   allVendorFiles,
 };
 

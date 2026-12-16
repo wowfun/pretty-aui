@@ -1,7 +1,6 @@
 import {
   DisposeBag,
   getOwnerDocument,
-  prefersReducedMotion,
   type Destroyable,
 } from "@pretty-aui/core/dom";
 
@@ -40,6 +39,14 @@ export const GLOBAL_GRAPH_MAX_NODES = 250;
 export const GLOBAL_GRAPH_MAX_EDGES = 1_000;
 export const MAX_CELL_COMPARISONS = 24;
 export const MAX_SIMULATION_TICKS = 180;
+export const GRAPH_HIT_PADDING_PX = 4;
+
+export function computeGraphScreenRadius(
+  worldRadius: number,
+  scale: number,
+): number {
+  return worldRadius * Math.sqrt(scale);
+}
 
 const GRID_DIM = 16;
 const GRID_CELLS = GRID_DIM * GRID_DIM;
@@ -104,10 +111,16 @@ export function validateGraphPayload(
     if (!n.id || !n.title || !n.url || indexById.has(n.id)) {
       throw new TypeError("Invalid or duplicate graph node");
     }
+    if (
+      n.degree !== undefined &&
+      (!Number.isSafeInteger(n.degree) || n.degree < 0)
+    ) {
+      throw new TypeError("Invalid graph node degree");
+    }
     indexById.set(n.id, i);
   }
 
-  const computedDegrees = new Uint16Array(payload.nodes.length);
+  const neighbors = payload.nodes.map(() => new Set<number>());
   const edges: GraphEdgeRecord[] = [];
   for (const e of payload.edges) {
     const srcIdx = indexById.get(e.source);
@@ -124,8 +137,8 @@ export function validateGraphPayload(
       throw new TypeError("Invalid graph edge count");
     }
     if (srcIdx !== dstIdx) {
-      computedDegrees[srcIdx] = (computedDegrees[srcIdx] ?? 0) + 1;
-      computedDegrees[dstIdx] = (computedDegrees[dstIdx] ?? 0) + 1;
+      neighbors[srcIdx]!.add(dstIdx);
+      neighbors[dstIdx]!.add(srcIdx);
     }
     edges.push({
       sourceIndex: srcIdx,
@@ -145,7 +158,7 @@ export function validateGraphPayload(
     id: n.id,
     title: n.title,
     url: n.url,
-    degree: n.degree ?? computedDegrees[idx] ?? 0,
+    degree: n.degree ?? neighbors[idx]!.size,
   }));
 
   return {
@@ -226,12 +239,6 @@ export function parseLocalGraphTemplate(
     }
     const rawDeg = el.dataset["nodeDegree"];
     const parsedDeg = rawDeg !== undefined ? Number(rawDeg) : undefined;
-    if (
-      parsedDeg !== undefined &&
-      (!Number.isSafeInteger(parsedDeg) || parsedDeg < 0)
-    ) {
-      throw new TypeError("Invalid local graph node degree");
-    }
     const item: GraphNodeInput =
       parsedDeg !== undefined
         ? { id, title, url, degree: parsedDeg }
@@ -261,9 +268,13 @@ export function computeGraphNodeRadius(
   degree: number,
   mode: GraphMode,
 ): number {
-  const minR = mode === "compact" ? 5 : 7;
-  const step = mode === "compact" ? 28 : 56;
-  return Math.sqrt(minR * minR + Math.log2(degree + 1) * step);
+  const minRadius = mode === "compact" ? 3.5 : 5;
+  const maxRadius = mode === "compact" ? 17 : 28;
+  // Interpolate area. Twenty distinct neighbors gets half the available area increase.
+  const fraction = degree / (degree + 20);
+  return Math.sqrt(
+    minRadius ** 2 + fraction * (maxRadius ** 2 - minRadius ** 2),
+  );
 }
 
 export interface ForceGraphEngineOptions {
@@ -302,6 +313,8 @@ export interface ForceGraphEngine {
   readonly alpha: number;
   width: number;
   height: number;
+  setLabelMetrics(widths: readonly number[], height?: number): void;
+  resetLayout(nextWidth: number, nextHeight: number): void;
   step(): boolean;
   settleStatic(maxSteps?: number): void;
   reheat(targetAlpha?: number): void;
@@ -350,34 +363,51 @@ export function createForceGraphEngine(
   const fy = new Float32Array(nCount);
   const radius = new Float32Array(nCount);
   const labelSide = new Int8Array(nCount);
+  const labelWidths = new Float32Array(nCount);
+  const labelOrder = Uint16Array.from(nodes, (_, i) => i);
+  const labelShiftX = new Float32Array(nCount);
+  const labelShiftY = new Float32Array(nCount);
+  let hasLabelWidths = false;
+  let labelHeight = 14;
 
   fx.fill(Number.NaN);
   fy.fill(Number.NaN);
 
   const ringCount = Math.max(1, nCount - (currentIndex !== -1 ? 1 : 0));
-  const ringRadius = Math.max(
+  let ringRadius = Math.max(
     58,
     Math.min(width, height) * (mode === "compact" ? 0.31 : 0.36),
   );
 
-  for (let i = 0; i < nCount; i += 1) {
-    const node = nodes[i]!;
-    radius[i] = computeGraphNodeRadius(node.degree, mode);
-    if (i === currentIndex) {
-      x[i] = centerX;
-      y[i] = centerY;
-      fx[i] = centerX;
-      fy[i] = centerY;
-      labelSide[i] = 0;
-    } else {
-      const offset = currentIndex !== -1 && currentIndex < i ? i - 1 : i;
-      const angle = (offset / ringCount) * Math.PI * 2 - Math.PI / 2;
-      const cosA = Math.cos(angle);
-      x[i] = centerX + cosA * ringRadius;
-      y[i] = centerY + Math.sin(angle) * ringRadius;
-      labelSide[i] = Math.abs(cosA) < 0.1 ? 0 : cosA < 0 ? -1 : 1;
+  const initRingPositions = (): void => {
+    ringRadius = Math.max(
+      58,
+      Math.min(width, height) * (mode === "compact" ? 0.31 : 0.36),
+    );
+    fx.fill(Number.NaN);
+    fy.fill(Number.NaN);
+    vx.fill(0);
+    vy.fill(0);
+    for (let i = 0; i < nCount; i += 1) {
+      const node = nodes[i]!;
+      radius[i] = computeGraphNodeRadius(node.degree, mode);
+      if (i === currentIndex) {
+        x[i] = centerX;
+        y[i] = centerY;
+        fx[i] = centerX;
+        fy[i] = centerY;
+        labelSide[i] = 0;
+      } else {
+        const offset = currentIndex !== -1 && currentIndex < i ? i - 1 : i;
+        const angle = (offset / ringCount) * Math.PI * 2 - Math.PI / 2;
+        const cosA = Math.cos(angle);
+        x[i] = centerX + cosA * ringRadius;
+        y[i] = centerY + Math.sin(angle) * ringRadius;
+        labelSide[i] = Math.abs(cosA) < 0.1 ? 0 : cosA < 0 ? -1 : 1;
+      }
     }
-  }
+  };
+  initRingPositions();
 
   const edgeSrc = new Uint16Array(eCount);
   const edgeDst = new Uint16Array(eCount);
@@ -390,14 +420,6 @@ export function createForceGraphEngine(
     edgeSrc[e] = edge.sourceIndex;
     edgeDst[e] = edge.targetIndex;
     edgeKind[e] = edge.kind === "embed" ? 1 : 0;
-    edgeRestLen[e] =
-      edge.kind === "embed"
-        ? mode === "compact"
-          ? 56
-          : 82
-        : mode === "compact"
-          ? 72
-          : 110;
     edgeStrokeWidth[e] = Math.min(1 + Math.log2(edge.count), 4);
   }
 
@@ -436,10 +458,23 @@ export function createForceGraphEngine(
   const nodeCellX = new Int16Array(nCount);
   const nodeCellY = new Int16Array(nCount);
 
-  const chargeStrength = mode === "compact" ? 115 : 220;
-  const collisionPad = mode === "compact" ? 12 : 20;
-  const repulsionCutoff = mode === "compact" ? 160 : 240;
-  const cellSize = Math.max(48, repulsionCutoff * 0.65);
+  const collisionPad = mode === "compact" ? 12 : 24;
+  let chargeStrength = 115;
+  let repulsionCutoff = 160;
+  let cellSize = 104;
+  const updateForceConstants = (): void => {
+    const span = Math.min(width, height);
+    const embedRest = mode === "compact" ? 56 : Math.max(82, span * 0.14);
+    const linkRest = mode === "compact" ? 72 : Math.max(110, span * 0.19);
+    for (let e = 0; e < eCount; e += 1) {
+      edgeRestLen[e] = edgeKind[e] === 1 ? embedRest : linkRest;
+    }
+    chargeStrength = mode === "compact" ? 115 : Math.max(240, span * 0.55);
+    repulsionCutoff = mode === "compact" ? 160 : Math.max(260, span * 0.52);
+    cellSize = Math.max(48, repulsionCutoff * 0.65);
+    ringRadius = Math.max(58, span * (mode === "compact" ? 0.31 : 0.36));
+  };
+  updateForceConstants();
   const alphaMin = 0.005;
   const alphaDecay = 1 - Math.pow(alphaMin, 1 / MAX_SIMULATION_TICKS);
   const velocityDecay = 0.6;
@@ -447,6 +482,96 @@ export function createForceGraphEngine(
   let alpha = 1;
   let tickCount = 0;
   const transform: GraphTransform = { x: 0, y: 0, scale: 1 };
+
+  const applyLayoutBounds = (start = 0, end = nCount): void => {
+    if (mode !== "compact" && !hasLabelWidths) return;
+    // Keep space for a centered title without forcing long names onto a single axis.
+    const maxReserve = width * 0.42;
+    for (let i = start; i < end; i += 1) {
+      const pinned = !Number.isNaN(fx[i]!);
+      if (pinned && mode !== "compact") continue;
+      const curX = x[i]!;
+      const curY = y[i]!;
+      if (Math.abs(curX - centerX) > 6) {
+        labelSide[i] = curX < centerX ? -1 : 1;
+      }
+      const r = radius[i]!;
+      const padX = Math.max(
+        r + 4,
+        Math.min(maxReserve, labelWidths[i]! / 2 + 4),
+      );
+      const padY = r + labelHeight + 6;
+      const bx =
+        padX <= centerX
+          ? Math.max(padX, Math.min(width - padX, curX))
+          : centerX;
+      const by =
+        padY <= centerY
+          ? Math.max(padY, Math.min(height - padY, curY))
+          : centerY;
+      if (bx !== curX) vx[i] = 0;
+      if (by !== curY) vy[i] = 0;
+      x[i] = bx;
+      y[i] = by;
+      if (pinned) {
+        fx[i] = bx;
+        fy[i] = by;
+      }
+    }
+  };
+
+  // Sweep by the bottom of each disc. Only the upper title can run into
+  // the lower disc, so stagger names when there isn't room side by side.
+  const labelTop = (i: number) => y[i]! + radius[i]! + 3;
+  const compareTitles = (i: number, j: number) =>
+    labelTop(i) - labelTop(j) || i - j;
+  const separateTitles = (passes = 12, maxShift = 4): void => {
+    if (!hasLabelWidths || nCount < 2) return;
+    for (let pass = 0; pass < passes; pass++) {
+      let moved = false;
+      labelShiftX.fill(0);
+      labelShiftY.fill(0);
+      labelOrder.sort(compareTitles);
+      for (let a = 0; a < nCount; a++) {
+        const i = labelOrder[a]!;
+        const fixedI = !Number.isNaN(fx[i]!);
+        const halfI = labelWidths[i]! / 2;
+        for (let b = a + 1; b < nCount && b <= a + MAX_CELL_COMPARISONS; b++) {
+          const j = labelOrder[b]!;
+          const fixedJ = !Number.isNaN(fx[j]!);
+          if (fixedI && fixedJ) continue;
+          const dy = labelTop(j) - labelTop(i);
+          const discGap = labelHeight + 2 * radius[j]! + 5;
+          if (dy >= discGap) continue;
+          const dx = Math.abs(x[j]! - x[i]!);
+          const titleGap = labelHeight + 1;
+          const discWidth = Math.max(halfI, radius[i]!) + radius[j]! + 3;
+          const titleWidth = halfI + labelWidths[j]! / 2 + 5;
+          const pushX =
+            (dy < titleGap ? Math.max(titleWidth, discWidth) : discWidth) - dx;
+          const pushY = (dx < discWidth ? discGap : titleGap) - dy;
+          if (pushX < 0.1 || pushY < 0.1) continue;
+          const share = fixedI || fixedJ ? 1 : 0.5;
+          if (pushX < pushY) {
+            const delta = (x[i]! < x[j]! ? 1 : -1) * pushX * share;
+            if (!fixedI) labelShiftX[i] = labelShiftX[i]! - delta;
+            if (!fixedJ) labelShiftX[j] = labelShiftX[j]! + delta;
+          } else {
+            if (!fixedI) labelShiftY[i] = labelShiftY[i]! - pushY * share;
+            if (!fixedJ) labelShiftY[j] = labelShiftY[j]! + pushY * share;
+          }
+          moved = true;
+        }
+      }
+      if (!moved) break;
+      // Bound the total correction, even if many names compete for the same space.
+      for (let i = 0; i < nCount; i++) {
+        x[i] = x[i]! + Math.max(-maxShift, Math.min(maxShift, labelShiftX[i]!));
+        y[i] = y[i]! + Math.max(-maxShift, Math.min(maxShift, labelShiftY[i]!));
+      }
+      applyLayoutBounds();
+    }
+  };
 
   const step = (): boolean => {
     if (nCount === 0 || tickCount >= MAX_SIMULATION_TICKS || alpha < alphaMin) {
@@ -549,7 +674,13 @@ export function createForceGraphEngine(
       vy[v] = vy[v]! - fyLink;
     }
 
-    // 4. Gentle centering gravity + position integration + compact bounds
+    // 4. Velocity integration + soft outer halo + centroid centering + layout bounds
+    const maxOuterR = Math.max(
+      ringRadius * 1.12,
+      Math.min(width, height) * 0.41,
+    );
+    let sumX = 0;
+    let sumY = 0;
     for (let i = 0; i < nCount; i += 1) {
       const pinnedX = fx[i]!;
       const pinnedY = fy[i]!;
@@ -558,36 +689,44 @@ export function createForceGraphEngine(
         y[i] = pinnedY;
         vx[i] = 0;
         vy[i] = 0;
+        sumX += pinnedX;
+        sumY += pinnedY;
         continue;
       }
 
-      vx[i] = (vx[i]! + (centerX - x[i]!) * 0.03 * alpha) * velocityDecay;
-      vy[i] = (vy[i]! + (centerY - y[i]!) * 0.03 * alpha) * velocityDecay;
+      vx[i] = vx[i]! * velocityDecay;
+      vy[i] = vy[i]! * velocityDecay;
       let nextX = x[i]! + vx[i]!;
       let nextY = y[i]! + vy[i]!;
 
-      if (mode === "compact") {
-        const padX = radius[i]! + 8;
-        const padY = radius[i]! + 16;
-        if (nextX < padX) {
-          nextX = padX;
-          vx[i] = 0;
-        } else if (nextX > width - padX) {
-          nextX = width - padX;
-          vx[i] = 0;
-        }
-        if (nextY < padY) {
-          nextY = padY;
-          vy[i] = 0;
-        } else if (nextY > height - padY) {
-          nextY = height - padY;
-          vy[i] = 0;
-        }
+      // Soft outer halo for all unpinned nodes (contains disconnected islands without compressing interior)
+      const dxC = nextX - centerX;
+      const dyC = nextY - centerY;
+      const distC = Math.hypot(dxC, dyC);
+      if (distC > maxOuterR) {
+        const pull = ((distC - maxOuterR) / distC) * 0.18 * alpha;
+        nextX -= dxC * pull;
+        nextY -= dyC * pull;
       }
 
       x[i] = nextX;
       y[i] = nextY;
+      sumX += nextX;
+      sumY += nextY;
     }
+
+    if (nCount > 1) {
+      const shiftX = (centerX - sumX / nCount) * 0.12 * alpha;
+      const shiftY = (centerY - sumY / nCount) * 0.12 * alpha;
+      for (let i = 0; i < nCount; i += 1) {
+        if (!Number.isNaN(fx[i]!) && !Number.isNaN(fy[i]!)) continue;
+        x[i] = x[i]! + shiftX;
+        y[i] = y[i]! + shiftY;
+      }
+    }
+
+    applyLayoutBounds();
+    separateTitles(1, 4 * Math.sqrt(alpha));
 
     alpha += (0 - alpha) * alphaDecay;
     return tickCount < MAX_SIMULATION_TICKS && alpha >= alphaMin;
@@ -603,6 +742,7 @@ export function createForceGraphEngine(
 
   if (options.reducedMotion) {
     settleStatic(90);
+    applyLayoutBounds();
   }
 
   const worldToScreenX = (wx: number): number =>
@@ -642,6 +782,7 @@ export function createForceGraphEngine(
     set width(w: number) {
       width = Math.max(64, w);
       centerX = width / 2;
+      updateForceConstants();
     },
     get height() {
       return height;
@@ -649,6 +790,41 @@ export function createForceGraphEngine(
     set height(h: number) {
       height = Math.max(64, h);
       centerY = height / 2;
+      updateForceConstants();
+    },
+    setLabelMetrics: (widths: readonly number[], height?: number) => {
+      let anyWidth = false;
+      let changed = false;
+      for (let i = 0; i < nCount; i += 1) {
+        const w = Math.fround(widths[i] ?? 0);
+        if (labelWidths[i] !== w) changed = true;
+        labelWidths[i] = w;
+        if (w > 0) anyWidth = true;
+      }
+      hasLabelWidths = anyWidth;
+      if (height !== undefined && height > 0 && labelHeight !== height) {
+        changed = true;
+        labelHeight = height;
+      }
+      if (!changed) return;
+      applyLayoutBounds();
+      separateTitles();
+    },
+    resetLayout: (nextWidth: number, nextHeight: number) => {
+      if (nextWidth <= 0 || nextHeight <= 0) return;
+      width = Math.max(64, nextWidth);
+      height = Math.max(64, nextHeight);
+      centerX = width / 2;
+      centerY = height / 2;
+      updateForceConstants();
+      initRingPositions();
+      applyLayoutBounds();
+      tickCount = 0;
+      alpha = 1;
+      if (options.reducedMotion) {
+        settleStatic(90);
+        applyLayoutBounds();
+      }
     },
     step,
     settleStatic,
@@ -660,31 +836,39 @@ export function createForceGraphEngine(
     },
     resize: (nextWidth: number, nextHeight: number) => {
       if (nextWidth <= 0 || nextHeight <= 0) return;
-      const dx = (nextWidth - width) / 2;
-      const dy = (nextHeight - height) / 2;
+      const clampedW = Math.max(64, nextWidth);
+      const clampedH = Math.max(64, nextHeight);
+      const dx = (clampedW - width) / 2;
+      const dy = (clampedH - height) / 2;
       for (let i = 0; i < nCount; i += 1) {
         x[i] = x[i]! + dx;
         y[i] = y[i]! + dy;
         if (!Number.isNaN(fx[i]!)) fx[i] = fx[i]! + dx;
         if (!Number.isNaN(fy[i]!)) fy[i] = fy[i]! + dy;
       }
-      width = nextWidth;
-      height = nextHeight;
+      width = clampedW;
+      height = clampedH;
       centerX = width / 2;
       centerY = height / 2;
+      updateForceConstants();
+      applyLayoutBounds();
+      separateTitles();
     },
-    hitTest: (screenX: number, screenY: number, extraRadius = 4) => {
-      const wx = screenToWorldX(screenX);
-      const wy = screenToWorldY(screenY);
-      const worldPad = extraRadius / transform.scale;
+    hitTest: (
+      screenX: number,
+      screenY: number,
+      extraRadius = GRAPH_HIT_PADDING_PX,
+    ) => {
+      const scale = transform.scale;
+      const pad = Math.max(0, extraRadius);
       let bestIdx = -1;
       let bestDistSq = Number.POSITIVE_INFINITY;
       for (let i = nCount - 1; i >= 0; i -= 1) {
-        const dx = wx - x[i]!;
-        const dy = wy - y[i]!;
-        const r = radius[i]! + worldPad;
+        const dx = screenX - worldToScreenX(x[i]!);
+        const dy = screenY - worldToScreenY(y[i]!);
+        const hitR = computeGraphScreenRadius(radius[i]!, scale) + pad;
         const dSq = dx * dx + dy * dy;
-        if (dSq <= r * r && dSq < bestDistSq) {
+        if (dSq <= hitR * hitR && dSq < bestDistSq) {
           bestDistSq = dSq;
           bestIdx = i;
         }
@@ -722,6 +906,7 @@ export function createForceGraphEngine(
       fy[index] = worldY;
       vx[index] = 0;
       vy[index] = 0;
+      applyLayoutBounds(index, index + 1);
     },
     unpinNode: (index: number) => {
       if (index < 0 || index >= nCount || index === currentIndex) return;
@@ -746,7 +931,8 @@ export function createForceGraphEngine(
 export interface GraphActivityObserverOptions {
   container: HTMLElement;
   mode?: GraphMode;
-  onStateChange: (paused: boolean) => void;
+  reducedMotion?: boolean;
+  onStateChange: (paused: boolean, reducedMotion: boolean) => void;
 }
 
 export function observeGraphActivity(
@@ -755,14 +941,18 @@ export function observeGraphActivity(
   const { container } = options;
   const doc = getOwnerDocument(container);
   const bag = new DisposeBag();
+  const motionPreference =
+    options.reducedMotion === undefined
+      ? doc.defaultView?.matchMedia?.("(prefers-reduced-motion: reduce)")
+      : undefined;
   let inView =
     options.mode !== "compact" || typeof IntersectionObserver === "undefined";
 
   const evaluate = (): void => {
-    const paused =
-      bag.isDestroyed || prefersReducedMotion(doc) || doc.hidden || !inView;
+    const reduced = options.reducedMotion ?? motionPreference?.matches ?? false;
+    const paused = bag.isDestroyed || reduced || doc.hidden || !inView;
     container.dataset["graphPaused"] = String(paused);
-    options.onStateChange(paused);
+    options.onStateChange(paused, reduced);
   };
 
   if (typeof IntersectionObserver !== "undefined") {
@@ -774,6 +964,8 @@ export function observeGraphActivity(
     bag.add(() => io.disconnect());
   }
 
+  if (motionPreference?.addEventListener)
+    bag.listen(motionPreference, "change", evaluate);
   bag.listen(doc, "visibilitychange", evaluate);
   evaluate();
 

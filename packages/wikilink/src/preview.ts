@@ -3,6 +3,7 @@ import {
   getOwnerDocument,
   getOwnerWindow,
   isComposingKeyEvent,
+  syncPortalTheme,
   type Destroyable,
   type DisposeBag,
 } from "@pretty-aui/core/dom";
@@ -15,7 +16,7 @@ export interface PreviewCatalogEntry {
   readonly title: string;
   readonly url: string;
   readonly preview: string;
-  readonly description?: string;
+  readonly description?: string | null;
   readonly tags?: readonly string[];
 }
 
@@ -119,66 +120,66 @@ export function sanitizePreviewFragment(
 
   let nodeCount = 0;
   let truncated = false;
+  let sameOrigin = true;
+  try {
+    sameOrigin = new URL(baseUrl).origin === new URL(catalogBaseUrl).origin;
+  } catch {
+    sameOrigin = false;
+  }
 
-  const walkChildren = (from: Node, into: Node) => {
+  const MAX_PREVIEW_DOM_DEPTH = 128;
+
+  const walkChildren = (from: Node, into: Node, depth: number): void => {
     for (let c = from.firstChild; c; c = c.nextSibling) {
       if (nodeCount >= maxNodes) {
         truncated = true;
         break;
       }
-      const clean = walk(c);
-      if (clean) into.appendChild(clean);
+      appendSanitized(c, into, depth);
     }
   };
 
-  const walk = (node: Node): Node | null => {
-    if (nodeCount >= maxNodes) {
+  const appendSanitized = (node: Node, into: Node, depth: number): void => {
+    if (nodeCount >= maxNodes || depth > MAX_PREVIEW_DOM_DEPTH) {
       truncated = true;
-      return null;
+      return;
     }
     if (node.nodeType === 3) {
       const t = node.textContent ?? "";
-      if (!t) return null;
+      if (!t) return;
       nodeCount += 1;
-      return doc.createTextNode(t);
+      into.appendChild(doc.createTextNode(t));
+      return;
     }
-    if (node.nodeType !== 1) return null;
+    if (node.nodeType !== 1) return;
     const el = node as Element;
     const tag = el.tagName.toUpperCase();
-    if (BLOCKED_TAGS.has(tag)) return null;
+    if (BLOCKED_TAGS.has(tag)) return;
 
     if (tag === "A") {
       const id = el.getAttribute("data-note-id");
       const href = el.getAttribute("href");
       const entry = id ? lookupCatalog(options.catalog, id) : undefined;
-      if (entry && href) {
+      if (entry && href && sameOrigin) {
         const fp = normPath(href, baseUrl);
-        let sameOrigin = true;
-        try {
-          sameOrigin =
-            new URL(baseUrl).origin === new URL(catalogBaseUrl).origin;
-        } catch {
-          sameOrigin = false;
-        }
-        if (sameOrigin && fp && fp === normPath(entry.url, catalogBaseUrl)) {
+        if (fp && fp === normPath(entry.url, catalogBaseUrl)) {
           nodeCount += 1;
           const a = doc.createElement("a");
           a.className = "website-link";
           a.setAttribute("data-note-id", entry.id);
           a.setAttribute("href", entry.url);
-          walkChildren(el, a);
-          return a;
+          walkChildren(el, a, depth + 1);
+          into.appendChild(a);
+          return;
         }
       }
-      const frag = doc.createDocumentFragment();
-      walkChildren(el, frag);
-      return frag;
+      walkChildren(el, into, depth + 1);
+      return;
     }
 
     if (!ALLOWED_TAGS.has(tag)) {
-      const frag = doc.createDocumentFragment();
-      walkChildren(el, frag);
-      return frag;
+      walkChildren(el, into, depth + 1);
+      return;
     }
 
     nodeCount += 1;
@@ -198,12 +199,12 @@ export function sanitizePreviewFragment(
         }
       }
     }
-    walkChildren(el, out);
-    return out;
+    walkChildren(el, out, depth + 1);
+    into.appendChild(out);
   };
 
   const fragment = doc.createDocumentFragment();
-  walkChildren(src, fragment);
+  walkChildren(src, fragment, 0);
   return { fragment, nodeCount, truncated };
 }
 
@@ -294,7 +295,7 @@ export interface PreviewCardMountContext {
 export interface MountedPreviewCard {
   readonly surface: HTMLElement;
   readonly scrollBody?: HTMLElement | null;
-  setBodyFragment(fragment: DocumentFragment): void;
+  setBodyFragment(fragment: DocumentFragment, truncated: boolean): void;
   setBodyError(): void;
   focusFirstControl?(): void;
   destroy?(): void;
@@ -358,11 +359,11 @@ export function createHoverPreviewController(
     options.maxResponseBytes ?? DEFAULT_PREVIEW_MAX_RESPONSE_BYTES;
   const maxNodes = options.maxPreviewNodes ?? DEFAULT_PREVIEW_MAX_NODES;
   const maxEntries = Math.max(
-    1,
+    0,
     options.cacheMaxEntries ?? DEFAULT_PREVIEW_CACHE_MAX_ENTRIES,
   );
   const maxTotalNodes = Math.max(
-    maxNodes,
+    0,
     options.cacheMaxTotalNodes ?? DEFAULT_PREVIEW_CACHE_MAX_TOTAL_NODES,
   );
 
@@ -371,7 +372,7 @@ export function createHoverPreviewController(
   bag.add(() => lifeAbort.abort());
 
   let catPromise: Promise<PreviewCatalog> | null = null;
-  const cache = new Map<string, { frag: DocumentFragment; nodes: number }>();
+  const cache = new Map<string, SanitizedPreviewResult>();
   let cachedNodes = 0;
   const stack: StackItem[] = [];
   let pendingAnchor: HTMLElement | null = null;
@@ -452,17 +453,20 @@ export function createHoverPreviewController(
     item.abort = ac;
     try {
       let hit = cache.get(entry.url);
+      let isSharedCacheEntry = false;
       if (hit) {
         cache.delete(entry.url);
         cache.set(entry.url, hit);
+        isSharedCacheEntry = true;
       } else {
         const candidateBase = options.baseUrl ?? doc.baseURI;
         const hostBaseUrl =
           candidateBase && /^https?:\/\//i.test(candidateBase)
             ? candidateBase
             : (win.location?.href ?? "https://localhost/");
+        const hostOrigin = new URL(hostBaseUrl).origin;
         const requestedUrl = new URL(entry.url, hostBaseUrl);
-        if (requestedUrl.origin !== new URL(hostBaseUrl).origin) {
+        if (requestedUrl.origin !== hostOrigin) {
           throw new Error("Cross-origin preview URL");
         }
         const res = await (options.fetchHtml
@@ -482,10 +486,10 @@ export function createHoverPreviewController(
           res.url || requestedUrl.href,
           hostBaseUrl,
         );
-        if (verifiedDocUrl.origin !== new URL(hostBaseUrl).origin) {
+        if (verifiedDocUrl.origin !== hostOrigin) {
           throw new Error("Cross-origin redirect");
         }
-        const san = sanitizePreviewFragment(html, {
+        hit = sanitizePreviewFragment(html, {
           doc,
           catalog: cat,
           baseUrl: verifiedDocUrl.href,
@@ -495,23 +499,30 @@ export function createHoverPreviewController(
             ? { contentSelector: options.contentSelector }
             : {}),
         });
-        hit = { frag: san.fragment, nodes: san.nodeCount };
-        if (hit.nodes <= maxTotalNodes) {
+        if (
+          maxEntries > 0 &&
+          maxTotalNodes > 0 &&
+          hit.nodeCount <= maxTotalNodes
+        ) {
           while (
             cache.size >= maxEntries ||
-            cachedNodes + hit.nodes > maxTotalNodes
+            cachedNodes + hit.nodeCount > maxTotalNodes
           ) {
             const k = cache.keys().next().value;
             if (k === undefined) break;
-            cachedNodes -= cache.get(k)?.nodes ?? 0;
+            cachedNodes -= cache.get(k)?.nodeCount ?? 0;
             cache.delete(k);
           }
           cache.set(entry.url, hit);
-          cachedNodes += hit.nodes;
+          cachedNodes += hit.nodeCount;
+          isSharedCacheEntry = true;
         }
       }
       if (ac.signal.aborted || stack[item.depth] !== item) return;
-      item.card.setBodyFragment(hit.frag.cloneNode(true) as DocumentFragment);
+      const fragmentToMount = isSharedCacheEntry
+        ? (hit.fragment.cloneNode(true) as DocumentFragment)
+        : hit.fragment;
+      item.card.setBodyFragment(fragmentToMount, hit.truncated);
       item.pos.updateNow();
       if (focusIn) item.card.focusFirstControl?.();
     } catch {
@@ -563,6 +574,7 @@ export function createHoverPreviewController(
 
     const card = options.mountCard({ entry, depth: targetDepth, anchor });
     const itemBag = createDisposeBag();
+    itemBag.add(syncPortalTheme(anchor, card.surface));
     if (card.scrollBody)
       itemBag.add(bindWheelBoundaryContainment(card.scrollBody));
 
@@ -573,6 +585,7 @@ export function createHoverPreviewController(
       align: "start",
       sideOffset: 10,
       collisionPadding: 12,
+      observeMutations: false,
     });
     itemBag.add(pos);
 
@@ -584,9 +597,9 @@ export function createHoverPreviewController(
       onDismiss: (r) => {
         const restore =
           r === "escape" && card.surface.contains(doc.activeElement);
-        closeFromDepth(targetDepth);
         if (restore && anchor.isConnected)
           anchor.focus({ preventScroll: true });
+        closeFromDepth(targetDepth);
       },
     });
     itemBag.add(layer);
@@ -685,8 +698,16 @@ export function createHoverPreviewController(
     }
   });
 
+  const destroy = () => {
+    closeFromDepth(0);
+    cache.clear();
+    cachedNodes = 0;
+    catPromise = null;
+    bag.destroy();
+  };
+
   bag.listen(win, "pagehide", (e: PageTransitionEvent) => {
-    if (!e.persisted) closeFromDepth(0);
+    if (!e.persisted) destroy();
   });
 
   return {
@@ -699,11 +720,6 @@ export function createHoverPreviewController(
       cache.clear();
       cachedNodes = 0;
     },
-    destroy() {
-      closeFromDepth(0);
-      cache.clear();
-      cachedNodes = 0;
-      bag.destroy();
-    },
+    destroy,
   };
 }

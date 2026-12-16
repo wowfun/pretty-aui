@@ -1,11 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  GRAPH_HIT_PADDING_PX,
   MAX_CELL_COMPARISONS,
   MAX_SIMULATION_TICKS,
   bindHeadingOutline,
+  computeGraphNodeRadius,
+  computeGraphScreenRadius,
   createForceGraphEngine,
   createHoverPreviewController,
   groupBacklinks,
+  observeGraphActivity,
   parseLocalGraphTemplate,
   parseWikilinkTarget,
   readBoundedHtmlResponse,
@@ -15,6 +19,7 @@ import {
   type MountedPreviewCard,
   type PreviewCatalogEntry,
 } from "@pretty-aui/wikilink";
+import { mountRelationshipGraph } from "../../packages/cli/registry/targets/web-dom/ui/relationship-graph.js";
 
 describe("@pretty-aui/wikilink OFM syntax scanner conformance", () => {
   it("matches JekyllObsidian::OfmScanner across wikilinks, embeds, blockquotes, lists, code, comments, escapes, raw HTML, tags, and block IDs", () => {
@@ -213,6 +218,50 @@ describe("@pretty-aui/wikilink preview sanitizer, stream limits & nested stack",
     ).rejects.toThrow(/Cross-origin/);
   });
 
+  it.each([
+    [1, 2],
+    [4, 1],
+  ])(
+    "renders truncated previews with cache budget %i",
+    async (budget, fetches) => {
+      const anchor = document.createElement("a");
+      anchor.dataset["noteId"] = "note-a";
+      document.body.append(anchor);
+      const fetchHtml = vi.fn(
+        async () =>
+          new Response(
+            '<div class="note-content"><p>First</p><p>Second</p></div>',
+          ),
+      );
+      const setBodyFragment = vi.fn();
+      const controller = createHoverPreviewController({
+        loadCatalog: async () => catalog,
+        fetchHtml,
+        maxPreviewNodes: 2,
+        cacheMaxTotalNodes: budget,
+        mountCard: () => ({
+          surface: document.createElement("aside"),
+          setBodyFragment,
+          setBodyError: vi.fn(),
+        }),
+      });
+      try {
+        for (let i = 0; i < 2; i++) {
+          await controller.openForAnchor(anchor);
+          expect(setBodyFragment).toHaveBeenLastCalledWith(
+            expect.any(DocumentFragment),
+            true,
+          );
+          controller.closeFromDepth(0);
+        }
+        expect(fetchHtml).toHaveBeenCalledTimes(fetches);
+      } finally {
+        controller.destroy();
+        anchor.remove();
+      }
+    },
+  );
+
   it("supports nested previews up to maxStackDepth and clones cached fragments so LRU eviction never detaches open parent cards", async () => {
     const rootLink = document.createElement("a");
     rootLink.className = "website-link";
@@ -285,6 +334,19 @@ describe("@pretty-aui/wikilink preview sanitizer, stream limits & nested stack",
     await controller.openForAnchor(nestedAnchorToC, { expandBody: true });
     expect(controller.depth).toBe(2);
 
+    cardB.tabIndex = -1;
+    cardB.focus();
+    cardB.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    expect(controller.depth).toBe(1);
+    expect(document.activeElement).toBe(nestedAnchorToB);
+    nestedAnchorToB.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    await Promise.resolve();
+    expect(controller.depth).toBe(0);
+    expect(document.activeElement).toBe(rootLink);
     controller.destroy();
     expect(controller.depth).toBe(0);
     rootLink.remove();
@@ -359,7 +421,10 @@ describe("@pretty-aui/wikilink preview sanitizer, stream limits & nested stack",
     expect(ctrlA.depth).toBe(0);
 
     // Expand body on linkB and verify relative `sibling.html` resolved against `/subpath/notes/b/` (NOT `/subpath/index.html`)
+    colB.dataset["auiTheme"] = "light";
     await ctrlB.openForAnchor(linkB, { expandBody: true });
+    const cardAside = document.body.querySelector("aside");
+    expect(cardAside?.getAttribute("data-aui-resolved-theme")).toBe("light");
     const preservedRelative = document.body.querySelector(
       "aside a[data-note-id='sibling']",
     );
@@ -372,9 +437,210 @@ describe("@pretty-aui/wikilink preview sanitizer, stream limits & nested stack",
     colA.remove();
     colB.remove();
   });
+
+  it("accepts null catalog descriptions and aborts pending catalog requests on non-persisted pagehide", async () => {
+    let abortSignal: AbortSignal | undefined;
+    const link = document.createElement("a");
+    link.className = "website-link";
+    link.dataset["noteId"] = "n-null";
+    link.href = "/n-null/";
+    document.body.appendChild(link);
+    const nullDescEntry: PreviewCatalogEntry = {
+      id: "n-null",
+      title: "Null desc",
+      url: "/n-null/",
+      preview: "Summary",
+      description: null,
+    };
+    expect(nullDescEntry.description).toBeNull();
+
+    const ctrl = createHoverPreviewController({
+      loadCatalog: (signal) => {
+        abortSignal = signal;
+        return new Promise(() => {});
+      },
+      mountCard: () => ({
+        surface: document.createElement("aside"),
+        setBodyFragment: () => {},
+        setBodyError: () => {},
+      }),
+    });
+    void ctrl.openForAnchor(link, { expandBody: false });
+    await vi.waitFor(() => expect(abortSignal).toBeDefined());
+    expect(abortSignal!.aborted).toBe(false);
+    const hide = new Event("pagehide");
+    Object.defineProperty(hide, "persisted", { value: false });
+    window.dispatchEvent(hide);
+    expect(abortSignal!.aborted).toBe(true);
+    ctrl.destroy();
+    link.remove();
+  });
+
+  it("flattens skipped wrapper elements without extra fragments and avoids cloneNode when previews are uncached", async () => {
+    const createFragSpy = vi.spyOn(document, "createDocumentFragment");
+    try {
+      const sanitized = sanitizePreviewFragment(
+        '<article class="note-content"><div><p><span><a href="https://example.test">Wrapped</a></span></p></div></article>',
+        { doc: document, baseUrl: "https://docs.example/n/" },
+      );
+      expect(createFragSpy).toHaveBeenCalledTimes(1);
+      const out = document.createElement("div");
+      out.appendChild(sanitized.fragment);
+      expect(out.innerHTML).toBe("<p>Wrapped</p>");
+    } finally {
+      createFragSpy.mockRestore();
+    }
+
+    const anchor = document.createElement("a");
+    anchor.dataset["noteId"] = "note-a";
+    document.body.appendChild(anchor);
+
+    const cloneSpy = vi.spyOn(DocumentFragment.prototype, "cloneNode");
+    const runWithCacheLimits = async (
+      cacheMaxEntries: number,
+      cacheMaxTotalNodes: number,
+      opens: number,
+    ) => {
+      cloneSpy.mockClear();
+      let fetches = 0;
+      const bodies: string[] = [];
+      const ctrl = createHoverPreviewController({
+        loadCatalog: async () => catalog,
+        cacheMaxEntries,
+        cacheMaxTotalNodes,
+        fetchHtml: async () => {
+          fetches += 1;
+          return new Response(
+            '<div class="note-content"><p>First <strong>bold</strong></p></div>',
+          );
+        },
+        mountCard: () => {
+          const surface = document.createElement("aside");
+          const body = document.createElement("div");
+          surface.appendChild(body);
+          document.body.appendChild(surface);
+          return {
+            surface,
+            scrollBody: body,
+            setBodyFragment(frag) {
+              body.replaceChildren(frag);
+              bodies.push(body.textContent ?? "");
+            },
+            setBodyError: () => undefined,
+            destroy: () => surface.remove(),
+          };
+        },
+      });
+      try {
+        for (let i = 0; i < opens; i += 1) {
+          await ctrl.openForAnchor(anchor, { expandBody: true });
+          ctrl.closeFromDepth(0);
+        }
+        return { clones: cloneSpy.mock.calls.length, fetches, bodies };
+      } finally {
+        ctrl.destroy();
+      }
+    };
+
+    try {
+      // 1. Cache disabled via cacheMaxTotalNodes: 0 -> 0 clones, direct fragment transfer
+      const zeroBudget = await runWithCacheLimits(20, 0, 2);
+      expect(zeroBudget.clones).toBe(0);
+      expect(zeroBudget.fetches).toBe(2);
+      expect(zeroBudget.bodies).toEqual(["First bold", "First bold"]);
+
+      // 2. Cache disabled via cacheMaxEntries: 0 -> 0 clones
+      const zeroEntries = await runWithCacheLimits(0, 100, 1);
+      expect(zeroEntries.clones).toBe(0);
+      expect(zeroEntries.fetches).toBe(1);
+
+      // 3. Oversized preview exceeding cacheMaxTotalNodes (nodeCount=4 > 2) -> 0 clones
+      const oversized = await runWithCacheLimits(20, 2, 2);
+      expect(oversized.clones).toBe(0);
+      expect(oversized.fetches).toBe(2);
+      expect(oversized.bodies).toEqual(["First bold", "First bold"]);
+
+      // 4. Cached preview -> 1 fetch, cloned on store + hit so cached fragment stays reusable
+      const cached = await runWithCacheLimits(20, 100, 2);
+      expect(cached.fetches).toBe(1);
+      expect(cached.clones).toBe(2);
+      expect(cached.bodies).toEqual(["First bold", "First bold"]);
+    } finally {
+      cloneSpy.mockRestore();
+      anchor.remove();
+    }
+  });
 });
 
 describe("@pretty-aui/wikilink force graph solver, outline & backlinks", () => {
+  it("follows motion preference changes and still pauses an opted-in graph in a hidden tab", () => {
+    const media = Object.assign(new EventTarget(), { matches: true });
+    vi.stubGlobal("matchMedia", () => media);
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    const system = vi.fn();
+    const playback = vi.fn();
+    const container = document.createElement("div");
+    const auto = observeGraphActivity({
+      container,
+      mode: "global",
+      onStateChange: system,
+    });
+    const manual = observeGraphActivity({
+      container: document.createElement("div"),
+      mode: "global",
+      reducedMotion: false,
+      onStateChange: playback,
+    });
+    try {
+      expect(system).toHaveBeenLastCalledWith(true, true);
+      expect(playback).toHaveBeenLastCalledWith(false, false);
+      media.matches = false;
+      media.dispatchEvent(new Event("change"));
+      expect(system).toHaveBeenLastCalledWith(false, false);
+      hidden.mockReturnValue(true);
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(playback).toHaveBeenLastCalledWith(true, false);
+    } finally {
+      auto.destroy();
+      manual.destroy();
+      hidden.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("sizes discs by distinct neighboring notes and keeps hubs bounded", () => {
+    const nodes = ["a", "b", "c"].map((id) => ({
+      id,
+      title: id,
+      url: "/" + id,
+    }));
+    const graph = validateGraphPayload(
+      {
+        nodes,
+        edges: [
+          { source: "a", target: "b", kind: "link", count: 9 },
+          { source: "b", target: "a", kind: "embed" },
+          { source: "a", target: "a", kind: "link" },
+          { source: "c", target: "b", kind: "link" },
+        ],
+      },
+      "global",
+    );
+    expect(
+      graph.status === "ready" && graph.nodes.map((n) => n.degree),
+    ).toEqual([1, 2, 1]);
+    for (const mode of ["compact", "expanded", "global"] as const) {
+      const radius = (degree: number) => computeGraphNodeRadius(degree, mode);
+      expect(radius(0)).toBeGreaterThan(0);
+      expect(radius(1)).toBeGreaterThan(radius(0));
+      expect(radius(16)).toBeGreaterThan(2 * radius(1));
+      expect(radius(250)).toBeGreaterThan(radius(16));
+      expect(radius(Number.MAX_SAFE_INTEGER)).toBeLessThanOrEqual(
+        mode === "compact" ? 17 : 28,
+      );
+    }
+  });
+
   it("caps spatial-cell pairwise comparisons on a 250-node single-cell crowd and halts at MAX_SIMULATION_TICKS", () => {
     const nodes = Array.from({ length: 250 }, (_, i) => ({
       id: `n-${i}`,
@@ -439,6 +705,198 @@ describe("@pretty-aui/wikilink force graph solver, outline & backlinks", () => {
     expect(engine.shouldConsumeWheel({ ctrlKey: false, metaKey: false })).toBe(
       true,
     );
+
+    // Large global graph stays spread across the canvas and resetLayout matches fresh sizing (M1)
+    const spreadNodes = Array.from({ length: 23 }, (_, i) => ({
+      index: i,
+      id: `g-${i}`,
+      title: `Note ${i}`,
+      url: `/g-${i}/`,
+      degree: i === 0 ? 12 : 4,
+    }));
+    const spreadEdges = Array.from({ length: 40 }, (_, i) => ({
+      sourceIndex: i % 23,
+      targetIndex: (i * 5 + 3) % 23,
+      kind: (i % 7 === 0 ? "embed" : "link") as "link" | "embed",
+      count: 1,
+    }));
+    const spreadEngine = createForceGraphEngine({
+      nodes: spreadNodes,
+      edges: spreadEdges,
+      currentId: "g-0",
+      mode: "global",
+      width: 1370,
+      height: 830,
+    });
+    spreadEngine.settleStatic(120);
+    const directSpread =
+      Math.max(...spreadEngine.x) - Math.min(...spreadEngine.x);
+    expect(directSpread).toBeGreaterThan(600);
+
+    const hiddenEngine = createForceGraphEngine({
+      nodes: spreadNodes,
+      edges: spreadEdges,
+      currentId: "g-0",
+      mode: "global",
+      width: 640,
+      height: 440,
+    });
+    hiddenEngine.resetLayout(1370, 830);
+    hiddenEngine.settleStatic(120);
+    const resetSpread =
+      Math.max(...hiddenEngine.x) - Math.min(...hiddenEngine.x);
+    expect(Math.abs(resetSpread - directSpread)).toBeLessThan(1);
+
+    // Disconnected multi-node island stays contained inside the global canvas (M2)
+    const islandNodes = Array.from({ length: 14 }, (_, i) => ({
+      index: i,
+      id: `isl-${i}`,
+      title: `Island ${i}`,
+      url: `/isl-${i}/`,
+      degree: 2,
+    }));
+    const islandEdges = [
+      ...Array.from({ length: 9 }, (_, i) => ({
+        sourceIndex: 0,
+        targetIndex: i + 1,
+        kind: "link" as const,
+        count: 1,
+      })),
+      { sourceIndex: 10, targetIndex: 11, kind: "link" as const, count: 1 },
+      { sourceIndex: 11, targetIndex: 12, kind: "link" as const, count: 1 },
+      { sourceIndex: 12, targetIndex: 13, kind: "link" as const, count: 1 },
+      { sourceIndex: 13, targetIndex: 10, kind: "link" as const, count: 1 },
+    ];
+    const islandEngine = createForceGraphEngine({
+      nodes: islandNodes,
+      edges: islandEdges,
+      currentId: "isl-0",
+      mode: "global",
+      width: 900,
+      height: 600,
+    });
+    islandEngine.settleStatic(160);
+    for (let i = 10; i < 14; i += 1) {
+      expect(islandEngine.x[i]!).toBeGreaterThan(30);
+      expect(islandEngine.x[i]!).toBeLessThan(870);
+      expect(islandEngine.y[i]!).toBeGreaterThan(30);
+      expect(islandEngine.y[i]!).toBeLessThan(570);
+    }
+
+    // Compact mode reserves horizontal clearance for labels without collapsing wide labels onto centerX (H3, L3)
+    const compactLabelEngine = createForceGraphEngine({
+      nodes: spreadNodes.slice(0, 6),
+      edges: [],
+      currentId: "g-0",
+      mode: "compact",
+      width: 240,
+      height: 210,
+      reducedMotion: true,
+    });
+    compactLabelEngine.setLabelMetrics([60, 260, 260, 260, 260, 260], 14);
+    expect(compactLabelEngine.x[0]).toBe(120);
+    expect(compactLabelEngine.y[0]).toBe(105);
+    for (let i = 1; i < 6; i += 1) {
+      if (compactLabelEngine.labelSide[i] === -1) {
+        expect(compactLabelEngine.x[i]!).toBeLessThan(118);
+      } else if (compactLabelEngine.labelSide[i] === 1) {
+        expect(compactLabelEngine.x[i]!).toBeGreaterThan(122);
+      }
+    }
+
+    // Shrinking a compact graph via resize clamps nodes inside the new bounds (L3)
+    const shrinkEngine = createForceGraphEngine({
+      nodes: spreadNodes.slice(0, 6),
+      edges: [],
+      currentId: "g-0",
+      mode: "compact",
+      width: 400,
+      height: 300,
+      reducedMotion: true,
+    });
+    shrinkEngine.resize(240, 210);
+    for (let i = 0; i < 6; i += 1) {
+      expect(shrinkEngine.x[i]!).toBeGreaterThanOrEqual(0);
+      expect(shrinkEngine.x[i]!).toBeLessThanOrEqual(240);
+      expect(shrinkEngine.y[i]!).toBeGreaterThanOrEqual(0);
+      expect(shrinkEngine.y[i]!).toBeLessThanOrEqual(210);
+    }
+  });
+
+  it.each(["compact", "expanded", "global"] as const)(
+    "reserves both halves of a centered title in the %s layout",
+    (mode) => {
+      const graph = createForceGraphEngine({
+        nodes: [{ index: 0, id: "a", title: "Note", url: "/a/", degree: 0 }],
+        edges: [],
+        mode,
+        width: 300,
+        height: 240,
+        reducedMotion: true,
+      });
+      graph.x[0] = 12;
+      graph.setLabelMetrics([100]);
+      expect(graph.x[0]).toBe(54);
+      graph.x[0] = 288;
+      graph.resize(240, 240);
+      expect(graph.x[0]).toBe(186);
+      if (mode !== "compact") {
+        graph.pinNode(0, 230, 90);
+        graph.step();
+        expect(graph.x[0]).toBe(230);
+      }
+    },
+  );
+
+  it.each(["compact", "expanded", "global"] as const)(
+    "separates measured titles in %s without moving pinned notes or drifting on font readiness",
+    (mode) => {
+      const graph = createForceGraphEngine({
+        nodes: ["current", "peer", "pinned"].map((id, index) => ({
+          index,
+          id,
+          title: id,
+          url: `/${id}/`,
+          degree: 3,
+        })),
+        edges: [],
+        currentId: "current",
+        mode,
+        width: 360,
+        height: 240,
+        reducedMotion: true,
+      });
+      graph.pinNode(2, 60, 60);
+      graph.x[1] = 245;
+      graph.y[1] = 120;
+      graph.setLabelMetrics([90.4, 90.4, 80], 14);
+      expect([graph.x[0], graph.y[0], graph.x[2], graph.y[2]]).toEqual([
+        180, 120, 60, 60,
+      ]);
+      expect(Math.abs(graph.y[1]! - graph.y[0]!)).toBeGreaterThanOrEqual(14);
+      const positions = [...graph.x, ...graph.y];
+      graph.setLabelMetrics([90.4, 90.4, 80], 14);
+      expect([...graph.x, ...graph.y]).toEqual(positions);
+    },
+  );
+
+  it("keeps the dragged current note anchored within the compact viewport", () => {
+    const graph = createForceGraphEngine({
+      nodes: [{ index: 0, id: "a", title: "A", url: "/a/", degree: 0 }],
+      edges: [],
+      currentId: "a",
+      mode: "compact",
+      width: 220,
+      height: 180,
+    });
+    expect([graph.x[0], graph.y[0]]).toEqual([110, 90]);
+    graph.pinNode(0, 150, 120);
+    graph.unpinNode(0);
+    graph.step();
+    expect([graph.x[0], graph.y[0]]).toEqual([150, 120]);
+    graph.pinNode(0, -100, 300);
+    expect(graph.x[0]).toBeGreaterThanOrEqual(graph.radius[0]!);
+    expect(graph.y[0]).toBeLessThanOrEqual(graph.height - graph.radius[0]!);
   });
 
   it("surfaces truncated summary counts cleanly when nodes and edges are omitted", () => {
@@ -559,5 +1017,173 @@ describe("@pretty-aui/wikilink force graph solver, outline & backlinks", () => {
     expect(grouped.totalCount).toBe(3);
     expect(grouped.linked.map((x) => x.sourceId)).toEqual(["a", "b"]);
     expect(grouped.embeds.map((x) => x.sourceId)).toEqual(["e"]);
+
+    // Deeply nested HTML (> 128 levels) truncates safely without stack overflow
+    const deepHtml = `<article class="note-content">${"<div>".repeat(160)}leaf${"</div>".repeat(160)}</article>`;
+    const deepSanitized = sanitizePreviewFragment(deepHtml, {
+      baseUrl: "https://docs.example/n/",
+      maxNodes: 1_000,
+    });
+    expect(deepSanitized?.truncated).toBe(true);
+  });
+
+  it("unifies screen-space disc, overlay, and hit-test radii across zoom levels and culls offscreen canvas painting", () => {
+    const engine = createForceGraphEngine({
+      nodes: [
+        { index: 0, id: "hub", title: "Hub", url: "/hub/", degree: 6 },
+        { index: 1, id: "peer", title: "Peer", url: "/peer/", degree: 1 },
+      ],
+      edges: [{ sourceIndex: 0, targetIndex: 1, kind: "link", count: 1 }],
+      currentId: "hub",
+      mode: "expanded",
+      width: 400,
+      height: 300,
+      reducedMotion: true,
+    });
+    engine.x[0] = 200;
+    engine.y[0] = 150;
+    engine.radius[0] = 10;
+    engine.x[1] = 340;
+    engine.y[1] = 150;
+
+    for (const targetScale of [0.45, 1, 3]) {
+      engine.resetTransform();
+      engine.zoomAt(200, 150, targetScale);
+      expect(engine.transform.scale).toBeCloseTo(targetScale, 5);
+      const sx = engine.worldToScreenX(engine.x[0]!);
+      const sy = engine.worldToScreenY(engine.y[0]!);
+      const expectedHitR =
+        computeGraphScreenRadius(10, targetScale) + GRAPH_HIT_PADDING_PX;
+
+      expect(engine.hitTest(sx + expectedHitR - 0.25, sy)).toBe(0);
+      expect(engine.hitTest(sx + expectedHitR + 0.5, sy)).toBe(-1);
+    }
+    // Specifically at zoom 3 and radius 10: painted ~17.32, hit ~21.32, so 24px (well inside old 34px bug) misses!
+    expect(engine.hitTest(200 + 24, 150)).toBe(-1);
+
+    // Mount relationship graph with an instrumented 2D canvas context to verify overlay sizing and offscreen culling
+    const host = document.body.appendChild(document.createElement("div"));
+    let arcsDrawn = 0;
+    let textsDrawn = 0;
+    let linesDrawn = 0;
+    const fakeCtx = {
+      setTransform: () => undefined,
+      clearRect: () => undefined,
+      save: () => undefined,
+      restore: () => undefined,
+      beginPath: () => undefined,
+      moveTo: () => undefined,
+      lineTo: () => {
+        linesDrawn += 1;
+      },
+      stroke: () => undefined,
+      setLineDash: () => undefined,
+      arc: () => {
+        arcsDrawn += 1;
+      },
+      fill: () => undefined,
+      fillText: () => {
+        textsDrawn += 1;
+      },
+      strokeText: () => undefined,
+      strokeStyle: "",
+      fillStyle: "",
+      font: "",
+      textBaseline: "top",
+      textAlign: "center",
+      lineJoin: "round",
+      globalAlpha: 1,
+      lineWidth: 1,
+    } as unknown as CanvasRenderingContext2D;
+
+    const getCtxSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, "getContext")
+      .mockImplementation(((contextId: string) =>
+        contextId === "2d"
+          ? fakeCtx
+          : null) as typeof HTMLCanvasElement.prototype.getContext);
+
+    const mounted = mountRelationshipGraph({
+      container: host,
+      mode: "expanded",
+      reducedMotion: true,
+      payload: {
+        currentId: "hub",
+        nodes: [
+          { id: "hub", title: "Hub Note", url: "/hub/" },
+          { id: "peer", title: "Peer Note", url: "/peer/" },
+        ],
+        edges: [{ source: "hub", target: "peer", kind: "link" }],
+      },
+    });
+
+    try {
+      expect(mounted.status).toBe("ready");
+      expect(arcsDrawn).toBe(2);
+      expect(textsDrawn).toBe(2);
+      expect(linesDrawn).toBe(1);
+
+      const stage = host.querySelector<HTMLElement>("[data-graph-stage]")!;
+      const peerLink = host.querySelector<HTMLAnchorElement>(
+        "a.aui-graph__node-link",
+      )!;
+      expect(peerLink.tabIndex).toBe(0);
+
+      // Zoom in to 3x via double-click on empty space (0, 0) twice
+      stage.dispatchEvent(
+        new MouseEvent("dblclick", { bubbles: true, clientX: 0, clientY: 0 }),
+      );
+      stage.dispatchEvent(
+        new MouseEvent("dblclick", { bubbles: true, clientX: 0, clientY: 0 }),
+      );
+      expect(mounted.scale).toBe(3);
+      mounted.redraw();
+
+      const peerWorldR = computeGraphNodeRadius(1, "expanded");
+      const expectedOverlayDiameter = Math.round(
+        (computeGraphScreenRadius(peerWorldR, 3) + GRAPH_HIT_PADDING_PX) * 2,
+      );
+      expect(peerLink.style.width).toBe(`${expectedOverlayDiameter}px`);
+      expect(peerLink.style.height).toBe(`${expectedOverlayDiameter}px`);
+
+      // Pan far away so all nodes/edges/titles are offscreen -> redraw paints 0 arcs, 0 edges, 0 titles
+      stage.dispatchEvent(
+        new MouseEvent("pointerdown", {
+          bubbles: true,
+          button: 0,
+          clientX: 10,
+          clientY: 10,
+        }),
+      );
+      stage.dispatchEvent(
+        new MouseEvent("pointermove", {
+          bubbles: true,
+          clientX: 5000,
+          clientY: 5000,
+        }),
+      );
+      stage.dispatchEvent(
+        new MouseEvent("pointerup", {
+          bubbles: true,
+          clientX: 5000,
+          clientY: 5000,
+        }),
+      );
+
+      arcsDrawn = 0;
+      textsDrawn = 0;
+      linesDrawn = 0;
+      mounted.redraw();
+      expect(arcsDrawn).toBe(0);
+      expect(textsDrawn).toBe(0);
+      expect(linesDrawn).toBe(0);
+      // Native link remains mounted and keyboard-focusable even while panned offscreen
+      expect(peerLink.isConnected).toBe(true);
+      expect(peerLink.tabIndex).toBe(0);
+    } finally {
+      mounted.destroy();
+      getCtxSpy.mockRestore();
+      host.remove();
+    }
   });
 });

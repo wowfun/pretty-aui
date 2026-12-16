@@ -1,56 +1,68 @@
 # pretty-aui
 
-[简体中文](./README.zh-CN.md) | [Architecture](./docs/architecture.md) | [Third-Party Notices](./THIRD_PARTY_NOTICES.md)
+[简体中文](./README.zh-CN.md) | [Design System](./DESIGN.md) | [Architecture](./docs/architecture.md) | [Third-Party Notices](./THIRD_PARTY_NOTICES.md)
 
-Zero-framework, native-DOM behavioral runtimes and a source-copy UI registry built for strict Content Security Policies, `O(1)` streaming updates, and bounded memory retention.
+Language- and platform-agnostic semantic design system, zero-dependency headless behavioral/projection engines, and an on-demand native UI recipe registry built for strict Content Security Policies, incremental streaming updates, and bounded memory retention.
 
 ## Packages
 
-| Package                                                 | Role                                                                                                                                                                                                       | External Dependencies                                    |
-| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
-| [`@pretty-aui/core`](./packages/core/README.md)         | Headless DOM lifecycle, dismissal layer stack, viewport geometry, focus roving/traps, scrollbar compensation, native `<dialog>`/`popover`/drawer/tabs/menu state, and bottom-pinned stream scrolling       | `0`                                                      |
-| [`@pretty-aui/wikilink`](./packages/wikilink/README.md) | Obsidian-Flavored Markdown syntax parsing, bounded allowlist hover previews, spatial-grid `<canvas>` relationship graph engine, heading outline tracking, and backlinks                                    | `@pretty-aui/core`                                       |
-| [`@pretty-aui/session`](./packages/session/README.md)   | Protocol-neutral streaming session store, surrogate-safe character-window buffers, incremental CommonMark/GFM parser, tool call & interaction models, composer attachments, and polling transcript adapter | `@pretty-aui/core`                                       |
-| [`@pretty-aui/acp`](./packages/acp/README.md)           | Agent Client Protocol (ACP v1 & v2) controller, WebSocket & Streamable HTTP connectors, and CSP-safe `jitless` Zod initialization                                                                          | `@pretty-aui/session`, `@agentclientprotocol/sdk`, `zod` |
-| [`pretty-aui`](./packages/cli/README.md)                | Zero-dependency source-copy CLI (`init`, `add`, `diff`, `vendor`) owning canonical DOM recipes, `@layer aui.*` stylesheets, `// @ts-check` JSDoc `.js` output, and bundler-free browser ESM artifacts      | `0`                                                      |
+| Package                                                 | Role                                                                                                                                                                                                                                                                                  | External Dependencies                                    |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| [`@pretty-aui/design`](./packages/design/README.md)     | Portable W3C DTCG `2025.10` (`light` / `dark` / `resolver`) & normalized semantic design tokens (`tokenContractVersion: "1.0.0"`), strict `DESIGN.md` compiler, and WCAG 2.2 contrast-rail validator                                                                                  | `0`                                                      |
+| [`@pretty-aui/core`](./packages/core/README.md)         | Headless DOM lifecycle, dismissal layer stack, viewport geometry, input-modality & portal-theme inheritance (`syncPortalTheme`), focus roving/traps, native `<dialog>`/overlay state, and anchor-preserving stream scrolling                                                          | `0`                                                      |
+| [`@pretty-aui/wikilink`](./packages/wikilink/README.md) | Obsidian-Flavored Markdown syntax parsing, bounded allowlist hover previews, spatial-grid `<canvas>` relationship graph engine, heading outline tracking, and backlinks                                                                                                               | `@pretty-aui/core`                                       |
+| [`@pretty-aui/session`](./packages/session/README.md)   | Protocol-neutral streaming session store, unified tree retention, structural turn & process-group projections, single-pass ANSI terminal replay, incremental CommonMark/GFM/math tokenizer, single-owner interaction settlement, composer preflight, and transcript trajectory ledger | `@pretty-aui/core`                                       |
+| [`@pretty-aui/acp`](./packages/acp/README.md)           | Agent Client Protocol (ACP v1 & v2) controller, live-vs-replay telemetry provenance, WebSocket & Streamable HTTP connectors, and CSP-safe `jitless` Zod initialization                                                                                                                | `@pretty-aui/session`, `@agentclientprotocol/sdk`, `zod` |
+| [`pretty-aui`](./packages/cli/README.md)                | Zero-dependency multi-target source-copy CLI (`init`, `add`, `diff`, `vendor`) owning canonical `web-dom` recipes, `@layer aui.*` stylesheets, `// @ts-check` JSDoc `.js` output, and bundler-free browser ESM artifacts                                                              | `0`                                                      |
 
 ## Quick Start
 
-### Bundled TypeScript Projects
+> Prerelease candidates publish under the `next` dist-tag (`@pretty-aui/core@next`, `pretty-aui@next`) until promoted to `latest`.
+
+### Bundled TypeScript Projects (`target: "web-dom"`)
 
 ```bash
-pnpm add @pretty-aui/core @pretty-aui/session @pretty-aui/acp
-pnpm add -D pretty-aui
+pnpm add @pretty-aui/core@next @pretty-aui/session@next @pretty-aui/acp@next
+pnpm add -D pretty-aui@next
 
-pnpm exec pretty-aui init --lang ts --import-mode package
+pnpm exec pretty-aui init --target web-dom --lang ts --import-mode package
 pnpm exec pretty-aui add dialog drawer session-panel
+```
+
+### Portable Design Tokens (Any Language or Platform)
+
+```bash
+pnpm add @pretty-aui/design@next
+# Consume @pretty-aui/design/tokens.light.dtcg.json, tokens.dark.dtcg.json,
+# tokens.resolver.json, or normalized-tokens.json directly in Rust, Python, Ruby, or Android builds.
 ```
 
 ### Bundler-Free / Static / Strict-CSP Hosts
 
 ```bash
-npx pretty-aui vendor public/assets/vendor --packages core,wikilink
-npx pretty-aui init --lang js --import-mode vendor \
+npx pretty-aui@next vendor public/assets/vendor --packages core,wikilink
+npx pretty-aui@next init --target web-dom --lang js --import-mode vendor \
   --vendor-dir public/assets/vendor \
   --ui-dir public/assets/ui \
   --css-dir public/assets/styles
-npx pretty-aui add color-scheme-bootstrap hover-preview relationship-graph
+npx pretty-aui@next add color-scheme-bootstrap hover-preview relationship-graph
 ```
 
 Track local edits safely across upgrades:
 
 ```bash
-npx pretty-aui diff --check
+npx pretty-aui@next diff --check
 ```
 
 ## Workbenches & Verification
 
-See [Host Workbenches](./examples/workbench/README.md) for the four browser surfaces (`/subpath/notes.html`, `/card.html`, `/panel.html`, `/workspace.html`).
+See [Host Workbenches](./examples/workbench/README.md) for the browser surfaces (`/subpath/notes.html`, `/card.html`, `/panel.html`, `/workspace.html`, `/parity.html`).
 
 ```bash
-pnpm dev          # Start local HTTP + WebSocket workbench server
-pnpm check        # Format, types, unit/complexity tests, docs, and tarball checks
-pnpm test:e2e     # Chromium end-to-end & strict-CSP verification
+pnpm dev            # Start local HTTP + WebSocket workbench server
+pnpm check:design   # Read-only DESIGN.md, contrast-rail, freshness & CSS hygiene check
+pnpm check          # Format, design, docs, build, types, unit tests, and 6-tarball verification
+pnpm test:e2e       # Opt-in local Chromium end-to-end, modality, forced-colors & strict-CSP checks
 ```
 
 ## License

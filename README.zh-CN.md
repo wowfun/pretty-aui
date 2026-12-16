@@ -1,56 +1,68 @@
 # pretty-aui
 
-[English](./README.md) | [架构契约](./docs/architecture.md) | [第三方声明](./THIRD_PARTY_NOTICES.md)
+[English](./README.md) | [设计系统](./DESIGN.md) | [架构契约](./docs/architecture.md) | [第三方声明](./THIRD_PARTY_NOTICES.md)
 
-零框架、原生 DOM 行为运行时与源码复制（Source-Copy）UI 注册表，面向严格 CSP 环境、`O(1)` 流式增量更新与有界内存留存设计。
+语言与平台无关的语义设计系统、零依赖无头行为/投影引擎，以及按需注册的原生源码复制（Source-Copy）UI 注册表，面向严格 CSP 环境、流式增量更新与有界内存留存设计。
 
 ## 包结构
 
-| 包名                                                    | 职责                                                                                                                                                            | 外部运行时依赖                                           |
-| ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
-| [`@pretty-aui/core`](./packages/core/README.md)         | 无头 DOM 生命周期、顶层关闭栈、视口几何定位、焦点漫游与焦点陷阱、滚动条宽度补偿、原生 `<dialog>`/`popover`/抽屉/标签页/菜单状态与流式贴底滚动                   | `0`                                                      |
-| [`@pretty-aui/wikilink`](./packages/wikilink/README.md) | Obsidian 风格双向链接语法解析、白名单悬停预览栈、空间网格加速的 `<canvas>` 关系图谱引擎、标题大纲联动与反向链接分组                                             | `@pretty-aui/core`                                       |
-| [`@pretty-aui/session`](./packages/session/README.md)   | 协议无关的流式会话状态机、代理对安全的滑动字符窗口缓冲区、增量 CommonMark/GFM 解析器、工具调用与交互审批模型、输入框附件管理与轮询适配器                        | `@pretty-aui/core`                                       |
-| [`@pretty-aui/acp`](./packages/acp/README.md)           | Agent Client Protocol（ACP v1 与 v2）控制器、WebSocket 与 Streamable HTTP 传输层，以及兼容严格 CSP 的 Zod `jitless` 初始化                                      | `@pretty-aui/session`, `@agentclientprotocol/sdk`, `zod` |
-| [`pretty-aui`](./packages/cli/README.md)                | 零运行时依赖 CLI（`init`、`add`、`diff`、`vendor`），提供标准 DOM 组件配方、`@layer aui.*` 级联样式、`// @ts-check` JSDoc `.js` 源码与免打包浏览器原生 ESM 产物 | `0`                                                      |
+| 包名                                                    | 职责                                                                                                                                                                             | 外部运行时依赖                                           |
+| ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| [`@pretty-aui/design`](./packages/design/README.md)     | 可移植 W3C DTCG `2025.10`（`light` / `dark` / `resolver`）与规范化语义 Token（`tokenContractVersion: "1.0.0"`）、严格 `DESIGN.md` 编译器及 WCAG 2.2 对比度护栏校验器             | `0`                                                      |
+| [`@pretty-aui/core`](./packages/core/README.md)         | 无头 DOM 生命周期、顶层关闭栈、视口几何定位、输入模态与 Portal 主题继承（`syncPortalTheme`）、焦点漫游与陷阱、原生 `<dialog>`/浮层状态及锚点保持流式滚动                         | `0`                                                      |
+| [`@pretty-aui/wikilink`](./packages/wikilink/README.md) | Obsidian 风格双向链接语法解析、白名单悬停预览栈、空间网格加速的 `<canvas>` 关系图谱引擎、标题大纲联动与反向链接分组                                                              | `@pretty-aui/core`                                       |
+| [`@pretty-aui/session`](./packages/session/README.md)   | 协议无关的流式会话存储、统一调用树留存控制、结构化 Turn 与 ProcessGroup 投影、单遍 ANSI 终端回放、增量 CommonMark/GFM/数学公式分词器、单一归属交互结算、输入框预检与轨迹台账投影 | `@pretty-aui/core`                                       |
+| [`@pretty-aui/acp`](./packages/acp/README.md)           | Agent Client Protocol（ACP v1 与 v2）控制器、实时与回放遥测溯源、WebSocket 与 Streamable HTTP 传输层，以及兼容严格 CSP 的 Zod `jitless` 初始化                                   | `@pretty-aui/session`, `@agentclientprotocol/sdk`, `zod` |
+| [`pretty-aui`](./packages/cli/README.md)                | 零运行时依赖多 Target CLI（`init`、`add`、`diff`、`vendor`），提供 `web-dom` 标准组件配方、`@layer aui.*` 级联样式、`// @ts-check` JSDoc `.js` 源码与免打包浏览器原生 ESM 产物   | `0`                                                      |
 
 ## 快速上手
 
-### TypeScript + 打包器宿主
+> 预发布候选版本发布在 `next` dist-tag 下（`@pretty-aui/core@next`、`pretty-aui@next`），转正后提升至 `latest`。
+
+### TypeScript + 打包器宿主（`target: "web-dom"`）
 
 ```bash
-pnpm add @pretty-aui/core @pretty-aui/session @pretty-aui/acp
-pnpm add -D pretty-aui
+pnpm add @pretty-aui/core@next @pretty-aui/session@next @pretty-aui/acp@next
+pnpm add -D pretty-aui@next
 
-pnpm exec pretty-aui init --lang ts --import-mode package
+pnpm exec pretty-aui init --target web-dom --lang ts --import-mode package
 pnpm exec pretty-aui add dialog drawer session-panel
+```
+
+### 跨语言 / 跨平台可移植语义 Token
+
+```bash
+pnpm add @pretty-aui/design@next
+# Rust、Python、Ruby 或 Android 构建可直接消费 @pretty-aui/design/tokens.light.dtcg.json、
+# tokens.dark.dtcg.json、tokens.resolver.json 或 normalized-tokens.json。
 ```
 
 ### 免打包 / 静态站点 / 严格 CSP 宿主
 
 ```bash
-npx pretty-aui vendor public/assets/vendor --packages core,wikilink
-npx pretty-aui init --lang js --import-mode vendor \
+npx pretty-aui@next vendor public/assets/vendor --packages core,wikilink
+npx pretty-aui@next init --target web-dom --lang js --import-mode vendor \
   --vendor-dir public/assets/vendor \
   --ui-dir public/assets/ui \
   --css-dir public/assets/styles
-npx pretty-aui add color-scheme-bootstrap hover-preview relationship-graph
+npx pretty-aui@next add color-scheme-bootstrap hover-preview relationship-graph
 ```
 
 在升级时安全比对本地定制与上游更新：
 
 ```bash
-npx pretty-aui diff --check
+npx pretty-aui@next diff --check
 ```
 
 ## 工作台与验证
 
-四套宿主验证工作台（`/subpath/notes.html`、`/card.html`、`/panel.html`、`/workspace.html`）详见 [Host Workbenches](./examples/workbench/README.md)。
+宿主验证工作台（`/subpath/notes.html`、`/card.html`、`/panel.html`、`/workspace.html`、`/parity.html`）详见 [Host Workbenches](./examples/workbench/README.md)。
 
 ```bash
-pnpm dev          # 启动本地 HTTP + WebSocket 工作台服务
-pnpm check        # 格式、类型、单测/复杂度门禁、文档链接与五包发布产物校验
-pnpm test:e2e     # Chromium 端到端与严格 CSP 浏览器验证
+pnpm dev            # 启动本地 HTTP + WebSocket 工作台服务
+pnpm check:design   # 只读校验 DESIGN.md、对比度护栏、产物新鲜度与组件 CSS 卫生规则
+pnpm check          # 格式、设计门禁、文档链接、构建、类型、单测与六包发布产物校验
+pnpm test:e2e       # 本地按需 Chromium 端到端、输入模态、强制高对比度与严格 CSP 浏览器验证
 ```
 
 ## 许可证

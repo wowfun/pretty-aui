@@ -1,4 +1,5 @@
 - Read [the architecture](docs/architecture.md) before changing repository structure or ownership boundaries, and follow the nearest AGENTS.md within each subtree. Keep architecture and trust rules with their owning subtree; the root owns only repository-wide organization and governance.
+- Follow [DESIGN.md](DESIGN.md) and [docs/design/](docs/design/tokens-and-theming.md) for overall and cross-module semantic design, and the nearest `<subtree>/DESIGN.md` (with optional `<subtree>/docs/design/`) for module-level UI/UX contracts.
 - Pre-release with no compatibility guarantees. Prefer the correct foundation over compatibility shims, and update all affected paths, code, tests, and docs together.
 - Keep DRY and avoid restating anything that is already self-explanatory. Give each current contract—not its change history—one authoritative home and link to it; **update contracts before implementation**; do not maintain indexes or inventories for navigation.
 - Avoid unnecessary secondary labels and descriptions. Let the layout do the explaining.

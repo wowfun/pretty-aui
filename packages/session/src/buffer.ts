@@ -2,24 +2,14 @@ export const DEFAULT_MAX_ITEM_CHARS = 262_144;
 export const DEFAULT_MAX_TOOL_OUTPUT_CHARS = 262_144;
 export const DEFAULT_MAX_TOOL_LIFETIME_CHARS = 1_048_576;
 
-function isHighSurrogate(code: number): boolean {
-  return code >= 0xd800 && code <= 0xdbff;
-}
-
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff;
-}
+const isHigh = (c: number) => c >= 0xd800 && c <= 0xdbff;
+const isLow = (c: number) => c >= 0xdc00 && c <= 0xdfff;
 
 export function sliceSurrogatePrefix(text: string, maxChars: number): string {
-  if (maxChars <= 0 || text.length === 0) return "";
+  if (maxChars <= 0 || !text) return "";
   if (text.length <= maxChars) return text;
   let end = maxChars;
-  if (
-    isHighSurrogate(text.charCodeAt(end - 1)) &&
-    isLowSurrogate(text.charCodeAt(end))
-  ) {
-    end -= 1;
-  }
+  if (isHigh(text.charCodeAt(end - 1)) && isLow(text.charCodeAt(end))) end -= 1;
   return end <= 0 ? "" : text.slice(0, end);
 }
 
@@ -27,17 +17,13 @@ export function sliceSurrogateTail(
   text: string,
   maxChars: number,
 ): { text: string; truncated: boolean } {
-  if (maxChars <= 0) {
-    return { text: "", truncated: text.length > 0 };
-  }
-  if (text.length <= maxChars) {
-    return { text, truncated: false };
-  }
+  if (maxChars <= 0) return { text: "", truncated: text.length > 0 };
+  if (text.length <= maxChars) return { text, truncated: false };
   let start = text.length - maxChars;
   if (
     start > 0 &&
-    isLowSurrogate(text.charCodeAt(start)) &&
-    isHighSurrogate(text.charCodeAt(start - 1))
+    isLow(text.charCodeAt(start)) &&
+    isHigh(text.charCodeAt(start - 1))
   ) {
     start += 1;
   }
@@ -55,6 +41,8 @@ export interface TailBuffer {
   readonly length: number;
   readonly lifetimeChars: number;
   readonly droppedChars: number;
+  readonly epoch: number;
+  readonly streamOffset: number;
   readonly truncated: boolean;
   readonly lifetimeCapped: boolean;
   append(delta: string): number;
@@ -73,238 +61,218 @@ export function createTailBuffer(options: TailBufferOptions = {}): TailBuffer {
     options.maxLifetimeChars !== undefined
       ? Math.max(maxRetainedChars, options.maxLifetimeChars)
       : null;
-  const chunkTargetChars = Math.min(
-    4_096,
-    Math.max(16, maxRetainedChars >>> 4),
-  );
+  const chunkSize = Math.min(4_096, Math.max(16, maxRetainedChars >>> 4));
 
   let chunks: string[] = [];
-  let headIndex = 0;
-  let tailParts: string[] = [];
-  let tailLength = 0;
-  let retainedLength = 0;
-  let lifetimeLength = 0;
-  let droppedLength = 0;
-  let lifetimeCapped = false;
-  let cachedText: string | null = "";
-  let trailingHighSurrogate = false;
+  let head = 0;
+  let tail = "";
+  let retained = 0;
+  let lifetime = 0;
+  let dropped = 0;
+  let epoch = 1;
+  let streamOffset = 0;
+  let capped = false;
+  let cached: string | null = "";
+  let trailingHigh = false;
 
-  const sealTailChunk = () => {
-    if (tailParts.length === 0) return;
-    const joined = tailParts.length === 1 ? tailParts[0]! : tailParts.join("");
-    chunks.push(joined);
-    tailParts = [];
-    tailLength = 0;
+  const seal = () => {
+    if (!tail) return;
+    chunks.push(tail);
+    tail = "";
   };
 
-  const splitIntoChunks = (text: string) => {
-    let cursor = 0;
-    while (cursor < text.length) {
-      let end = Math.min(text.length, cursor + chunkTargetChars);
-      if (end < text.length && isHighSurrogate(text.charCodeAt(end - 1))) {
-        end += 1;
-      }
-      const slice =
-        cursor === 0 && end === text.length ? text : text.slice(cursor, end);
-      chunks.push(slice);
-      retainedLength += slice.length;
-      cursor = end;
-    }
-  };
-
-  const loadBoundedTail = (text: string) => {
-    if (text.length > maxRetainedChars) {
-      const clamped = sliceSurrogateTail(text, maxRetainedChars);
-      droppedLength += text.length - clamped.text.length;
-      splitIntoChunks(clamped.text);
-    } else {
-      splitIntoChunks(text);
+  const pushSplit = (text: string) => {
+    const clamped =
+      text.length > maxRetainedChars
+        ? sliceSurrogateTail(text, maxRetainedChars)
+        : { text, truncated: false };
+    if (clamped.truncated) dropped += text.length - clamped.text.length;
+    const s = clamped.text;
+    for (let cur = 0; cur < s.length;) {
+      let end = Math.min(s.length, cur + chunkSize);
+      if (end < s.length && isHigh(s.charCodeAt(end - 1))) end += 1;
+      const part = cur === 0 && end === s.length ? s : s.slice(cur, end);
+      chunks.push(part);
+      retained += part.length;
+      cur = end;
     }
   };
 
   const trimToChars = (targetMaxChars: number): number => {
     const cap = Math.max(0, Math.min(targetMaxChars, maxRetainedChars));
-    if (retainedLength <= cap) return 0;
-    if (tailLength > 0) sealTailChunk();
-    const before = retainedLength;
-
+    if (retained <= cap) return 0;
+    seal();
+    const before = retained;
     if (cap === 0) {
-      droppedLength += retainedLength;
+      dropped += retained;
       chunks = [];
-      headIndex = 0;
-      retainedLength = 0;
-      cachedText = "";
-      trailingHighSurrogate = false;
+      head = retained = 0;
+      cached = "";
+      trailingHigh = false;
       return before;
     }
-
-    const floor = Math.max(0, cap - chunkTargetChars);
-    while (headIndex < chunks.length && retainedLength > cap) {
-      const headChunkLen = chunks[headIndex]!.length;
+    const floor = Math.max(0, cap - chunkSize);
+    while (head < chunks.length && retained > cap) {
+      const len = chunks[head]!.length;
       if (
-        (retainedLength - headChunkLen >= floor &&
-          chunks.length - headIndex > 1) ||
-        headChunkLen <= retainedLength - cap
+        (retained - len >= floor && chunks.length - head > 1) ||
+        len <= retained - cap
       ) {
-        retainedLength -= headChunkLen;
-        droppedLength += headChunkLen;
-        chunks[headIndex] = "";
-        headIndex += 1;
+        retained -= len;
+        dropped += len;
+        chunks[head++] = "";
+      } else break;
+    }
+    if (retained > cap && head < chunks.length) {
+      const cur = chunks[head]!;
+      const trimmed = sliceSurrogateTail(
+        cur,
+        Math.max(0, cur.length - (retained - cap)),
+      ).text;
+      const rem = cur.length - trimmed.length;
+      dropped += rem;
+      retained -= rem;
+      if (!trimmed) chunks[head++] = "";
+      else chunks[head] = trimmed;
+    }
+    while (head < chunks.length && chunks[head]!.length === 0) {
+      head += 1;
+    }
+    if (head < chunks.length && isLow(chunks[head]!.charCodeAt(0))) {
+      const cur = chunks[head]!;
+      dropped += 1;
+      retained -= 1;
+      if (cur.length === 1) {
+        chunks[head++] = "";
       } else {
-        break;
+        chunks[head] = cur.slice(1);
       }
     }
-
-    if (retainedLength > cap && headIndex < chunks.length) {
-      const headChunk = chunks[headIndex]!;
-      const keepChars = Math.max(0, headChunk.length - (retainedLength - cap));
-      const trimmed = sliceSurrogateTail(headChunk, keepChars).text;
-      const removed = headChunk.length - trimmed.length;
-      droppedLength += removed;
-      retainedLength -= removed;
-      if (trimmed.length === 0) {
-        chunks[headIndex] = "";
-        headIndex += 1;
-      } else {
-        chunks[headIndex] = trimmed;
-      }
+    if (head >= 64 && head * 2 >= chunks.length) {
+      chunks = chunks.slice(head);
+      head = 0;
     }
-
-    if (headIndex >= 64 && headIndex * 2 >= chunks.length) {
-      chunks = chunks.slice(headIndex);
-      headIndex = 0;
-    }
-
-    cachedText = null;
-    return before - retainedLength;
+    cached = null;
+    return before - retained;
   };
 
   return {
     maxRetainedChars,
     maxLifetimeChars,
     get length() {
-      return retainedLength;
+      return retained;
     },
     get lifetimeChars() {
-      return lifetimeLength;
+      return lifetime;
     },
     get droppedChars() {
-      return droppedLength;
+      return dropped;
+    },
+    get epoch() {
+      return epoch;
+    },
+    get streamOffset() {
+      return streamOffset;
     },
     get truncated() {
-      return droppedLength > 0 || lifetimeCapped;
+      return dropped > 0 || capped;
     },
     get lifetimeCapped() {
-      return lifetimeCapped;
+      return capped;
     },
-    append(delta: string): number {
-      if (delta.length === 0 || lifetimeCapped) return 0;
+    append(delta) {
+      if (!delta || capped) return 0;
       let admitted = delta;
-
       if (maxLifetimeChars !== null) {
-        const remaining = maxLifetimeChars - lifetimeLength;
-        if (remaining <= 0) {
-          lifetimeCapped = true;
+        const rem = maxLifetimeChars - lifetime;
+        if (rem <= 0) {
+          capped = true;
           return 0;
         }
-        if (admitted.length > remaining) {
-          const stitchLow =
-            trailingHighSurrogate && isLowSurrogate(admitted.charCodeAt(0));
-          admitted = stitchLow
-            ? admitted[0]! +
-              sliceSurrogatePrefix(admitted.slice(1), remaining - 1)
-            : sliceSurrogatePrefix(admitted, remaining);
-          lifetimeCapped = true;
-          if (admitted.length === 0) return 0;
+        if (admitted.length > rem) {
+          admitted =
+            trailingHigh && isLow(admitted.charCodeAt(0))
+              ? admitted[0]! + sliceSurrogatePrefix(admitted.slice(1), rem - 1)
+              : sliceSurrogatePrefix(admitted, rem);
+          capped = true;
+          if (!admitted) return 0;
         }
       }
-
-      lifetimeLength += admitted.length;
-      cachedText = null;
-      trailingHighSurrogate = isHighSurrogate(
-        admitted.charCodeAt(admitted.length - 1),
-      );
-
-      if (
-        !trailingHighSurrogate &&
-        admitted.length >= chunkTargetChars &&
-        tailLength === 0
-      ) {
-        loadBoundedTail(admitted);
+      const prevDropped = dropped;
+      lifetime += admitted.length;
+      streamOffset += admitted.length;
+      trailingHigh = isHigh(admitted.charCodeAt(admitted.length - 1));
+      if (!trailingHigh && admitted.length >= chunkSize && !tail) {
+        pushSplit(admitted);
       } else {
-        tailParts.push(admitted);
-        tailLength += admitted.length;
-        retainedLength += admitted.length;
-        if (tailLength >= chunkTargetChars && !trailingHighSurrogate) {
-          sealTailChunk();
-        }
+        tail += admitted;
+        retained += admitted.length;
+        if (tail.length >= chunkSize && !trailingHigh) seal();
       }
-
-      if (retainedLength > maxRetainedChars) {
+      if (retained > maxRetainedChars) {
         trimToChars(maxRetainedChars);
+      } else if (dropped === prevDropped && cached !== null) {
+        cached += admitted;
+      } else {
+        cached = null;
       }
       return admitted.length;
     },
-    replace(nextText: string) {
-      const previousLifetime = lifetimeLength;
+    replace(nextText) {
+      epoch += 1;
       chunks = [];
-      headIndex = 0;
-      tailParts = [];
-      tailLength = 0;
-      retainedLength = 0;
-      droppedLength = 0;
-      trailingHighSurrogate = false;
-      cachedText = nextText.length > 0 ? null : "";
-      if (nextText.length === 0) return;
-
-      if (
-        maxLifetimeChars !== null &&
-        previousLifetime + nextText.length > maxLifetimeChars
-      ) {
-        const prefix = sliceSurrogatePrefix(
-          nextText,
-          Math.max(0, maxLifetimeChars - previousLifetime),
-        );
-        lifetimeLength = previousLifetime + prefix.length;
-        lifetimeCapped = true;
-        loadBoundedTail(prefix);
-      } else {
-        lifetimeLength = previousLifetime + nextText.length;
-        loadBoundedTail(nextText);
+      head = retained = dropped = 0;
+      tail = "";
+      trailingHigh = false;
+      cached = null;
+      if (!nextText) {
+        lifetime = 0;
+        capped = false;
+        streamOffset = 0;
+        cached = "";
+        return;
       }
+      if (maxLifetimeChars !== null && nextText.length > maxLifetimeChars) {
+        const prefix = sliceSurrogatePrefix(nextText, maxLifetimeChars);
+        lifetime = prefix.length;
+        capped = true;
+        trailingHigh =
+          prefix.length > 0 && isHigh(prefix.charCodeAt(prefix.length - 1));
+        pushSplit(prefix);
+        if (retained <= maxRetainedChars && dropped === 0) {
+          cached = prefix;
+        }
+      } else {
+        lifetime = nextText.length;
+        capped = false;
+        trailingHigh = isHigh(nextText.charCodeAt(nextText.length - 1));
+        pushSplit(nextText);
+        if (retained <= maxRetainedChars && dropped === 0) {
+          cached = nextText;
+        }
+      }
+      streamOffset = retained;
     },
     trimToChars,
     clear() {
+      epoch += 1;
       chunks = [];
-      headIndex = 0;
-      tailParts = [];
-      tailLength = 0;
-      retainedLength = 0;
-      lifetimeLength = 0;
-      droppedLength = 0;
-      lifetimeCapped = false;
-      trailingHighSurrogate = false;
-      cachedText = "";
+      head = retained = lifetime = dropped = streamOffset = 0;
+      tail = "";
+      capped = trailingHigh = false;
+      cached = "";
     },
-    toString(): string {
-      if (cachedText !== null) return cachedText;
-      const activeChunks = headIndex === 0 ? chunks : chunks.slice(headIndex);
-      if (tailParts.length === 0) {
-        cachedText =
-          activeChunks.length === 0
-            ? ""
-            : activeChunks.length === 1
-              ? activeChunks[0]!
-              : activeChunks.join("");
-        return cachedText;
-      }
-      const tailString =
-        tailParts.length === 1 ? tailParts[0]! : tailParts.join("");
-      cachedText =
-        activeChunks.length === 0
-          ? tailString
-          : [...activeChunks, tailString].join("");
-      return cachedText;
+    toString() {
+      if (cached !== null) return cached;
+      const active = head === 0 ? chunks : chunks.slice(head);
+      cached = !tail
+        ? active.length === 1
+          ? active[0]!
+          : active.join("")
+        : active.length === 0
+          ? tail
+          : active.join("") + tail;
+      return cached;
     },
   };
 }

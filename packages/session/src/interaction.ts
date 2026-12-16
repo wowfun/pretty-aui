@@ -1,7 +1,13 @@
+import { sliceSurrogatePrefix } from "./buffer.js";
+
+export const REDACTED_SECRET_PLACEHOLDER = "[REDACTED]";
+
 export interface PermissionOptionItem {
   readonly id: string;
   readonly name: string;
   readonly kind: string;
+  readonly description?: string;
+  readonly durationLabel?: string;
 }
 
 export type PermissionResolution =
@@ -21,16 +27,25 @@ export type ElicitationResolution =
   | { readonly action: "decline" }
   | { readonly action: "cancel" };
 
+export type PlanReviewResolution =
+  | { readonly action: "approve"; readonly feedback?: string }
+  | { readonly action: "revise"; readonly feedback: string }
+  | { readonly action: "cancel" };
+
+export interface UserInputQuestionOption {
+  readonly label: string;
+  readonly description?: string;
+}
+
 export interface UserInputQuestionItem {
   readonly id: string;
   readonly header?: string;
   readonly question: string;
+  readonly multiSelect?: boolean;
   readonly isSecret?: boolean;
   readonly isOther?: boolean;
-  readonly options?: readonly {
-    readonly label: string;
-    readonly description?: string;
-  }[];
+  readonly placeholder?: string;
+  readonly options?: readonly UserInputQuestionOption[];
 }
 
 export type InteractionResolution =
@@ -39,21 +54,39 @@ export type InteractionResolution =
   | {
       readonly type: "user_input";
       readonly answers: Readonly<Record<string, ElicitationFieldValue>>;
-    };
+    }
+  | { readonly type: "plan_review"; readonly decision: PlanReviewResolution };
+
+export const DEFAULT_INTERACTION_SUBMIT_TIMEOUT_MS = 30_000;
+
+export interface InteractionTimerFields {
+  readonly deadlineAtMs?: number;
+  readonly pausedRemainingMs?: number;
+  readonly holdIndefinitely?: boolean;
+  readonly timeoutPolicy?: "cancel" | "recommended";
+}
+
+export interface InteractionSubmissionFields {
+  readonly registrationId?: string;
+  readonly submitting?: boolean;
+  readonly submitError?: string;
+}
 
 export type PendingInteraction =
-  | {
+  | ({
       readonly id: string;
       readonly sessionId: string;
       readonly turnId?: string;
       readonly type: "permission";
       readonly title: string;
       readonly description?: string;
+      readonly commandPreview?: string;
       readonly locations?: readonly string[];
       readonly requiresExplicitSelection?: boolean;
       readonly options: readonly PermissionOptionItem[];
-    }
-  | {
+    } & InteractionTimerFields &
+      InteractionSubmissionFields)
+  | ({
       readonly id: string;
       readonly sessionId: string;
       readonly turnId?: string;
@@ -63,15 +96,192 @@ export type PendingInteraction =
       readonly message: string;
       readonly url?: string;
       readonly requestedSchema?: Readonly<Record<string, unknown>>;
-    }
-  | {
+    } & InteractionTimerFields &
+      InteractionSubmissionFields)
+  | ({
       readonly id: string;
       readonly sessionId: string;
       readonly turnId?: string;
       readonly type: "user_input";
       readonly title: string;
       readonly questions: readonly UserInputQuestionItem[];
-    };
+    } & InteractionTimerFields &
+      InteractionSubmissionFields)
+  | ({
+      readonly id: string;
+      readonly sessionId: string;
+      readonly turnId?: string;
+      readonly type: "plan_review";
+      readonly title: string;
+      readonly summary?: string;
+      readonly planMarkdown: string;
+      readonly entries?: readonly {
+        readonly content: string;
+        readonly status: string;
+      }[];
+    } & InteractionTimerFields &
+      InteractionSubmissionFields);
+
+export interface ParsedRecommendedLabel {
+  readonly displayLabel: string;
+  readonly submitValue: string;
+  readonly isRecommended: boolean;
+}
+
+const RECOMMENDED_PREFIX = /^(?:\(recommended\)|（推荐）)\s*/i;
+const RECOMMENDED_SUFFIX = /\s*(?:\(recommended\)|（推荐）)$/i;
+
+export function parseRecommendedLabel(
+  rawLabel: string,
+): ParsedRecommendedLabel {
+  const trimmed = rawLabel.trim();
+  const withoutMarker = trimmed
+    .replace(RECOMMENDED_PREFIX, "")
+    .replace(RECOMMENDED_SUFFIX, "")
+    .trim();
+  const clean = withoutMarker || trimmed;
+  return {
+    displayLabel: clean,
+    submitValue: clean,
+    isRecommended: withoutMarker !== trimmed,
+  };
+}
+
+export function buildRecommendedUserInputDraft(
+  questions: readonly UserInputQuestionItem[],
+): Record<string, ElicitationFieldValue> {
+  const draft: Record<string, ElicitationFieldValue> = {};
+  for (const q of questions) {
+    if (q.isSecret || !q.options?.length) continue;
+    const recommended = q.options
+      .map((o) => parseRecommendedLabel(o.label))
+      .filter((p) => p.isRecommended)
+      .map((p) => p.submitValue);
+    if (recommended.length)
+      draft[q.id] = q.multiSelect ? recommended : recommended[0]!;
+  }
+  return draft;
+}
+
+export function prepareUserInputSubmission(
+  questions: readonly UserInputQuestionItem[],
+  rawAnswers: Readonly<Record<string, ElicitationFieldValue>>,
+): Readonly<Record<string, ElicitationFieldValue>> {
+  const questionsById = new Map(questions.map((q) => [q.id, q]));
+  const out: Record<string, ElicitationFieldValue> = {};
+  for (const [id, val] of Object.entries(rawAnswers)) {
+    const q = questionsById.get(id);
+    if (!q || q.isSecret || !q.options?.length) {
+      out[id] = Array.isArray(val) ? [...val] : val;
+      continue;
+    }
+    const map = new Map<string, string>();
+    for (const option of q.options) {
+      const p = parseRecommendedLabel(option.label);
+      map.set(option.label, p.submitValue);
+      map.set(p.displayLabel, p.submitValue);
+    }
+    out[id] =
+      typeof val === "string"
+        ? (map.get(val) ?? val)
+        : Array.isArray(val)
+          ? val.map((x) =>
+              typeof x === "string" ? (map.get(x) ?? x) : String(x),
+            )
+          : val;
+  }
+  return out;
+}
+
+export interface SettledQuestionAnswerRecord {
+  readonly questionId: string;
+  readonly header?: string;
+  readonly question: string;
+  readonly redacted: boolean;
+  readonly displayValue?: string;
+}
+
+export type InteractionOutcome =
+  | "selected"
+  | "allowed"
+  | "allowed_for_session"
+  | "denied"
+  | "cancelled"
+  | "expired"
+  | "answered"
+  | "skipped"
+  | "approved_plan"
+  | "requested_changes"
+  | "submitted"
+  | "declined";
+
+export interface SettledInteractionItem {
+  readonly id: string;
+  readonly interactionId: string;
+  readonly registrationId?: string;
+  readonly turnId?: string;
+  readonly interactionType: PendingInteraction["type"];
+  readonly title: string;
+  readonly outcome: InteractionOutcome;
+  readonly selectedOption?: { readonly id: string; readonly name: string };
+  readonly cancelled: boolean;
+  readonly questionAnswers?: readonly SettledQuestionAnswerRecord[];
+  readonly feedback?: string;
+  readonly settledAt?: number;
+}
+
+export function summarizeSettledUserInput(
+  questions: readonly UserInputQuestionItem[],
+  answers: Readonly<Record<string, ElicitationFieldValue>>,
+): readonly SettledQuestionAnswerRecord[] {
+  const out: SettledQuestionAnswerRecord[] = [];
+  for (const q of questions) {
+    if (q.isSecret) {
+      out.push({
+        questionId: q.id,
+        ...(q.header !== undefined
+          ? { header: sliceSurrogatePrefix(q.header, 512) }
+          : {}),
+        question: sliceSurrogatePrefix(q.question, 4_096),
+        redacted: true,
+      });
+      continue;
+    }
+    const raw = Object.hasOwn(answers, q.id) ? answers[q.id] : undefined;
+    if (raw === undefined || raw === "") continue;
+    const rawDisplay = Array.isArray(raw)
+      ? raw.map((x) => parseRecommendedLabel(String(x)).submitValue).join(", ")
+      : typeof raw === "string"
+        ? parseRecommendedLabel(raw).submitValue
+        : String(raw);
+    const displayValue = sliceSurrogatePrefix(rawDisplay, 16_384);
+    if (displayValue) {
+      out.push({
+        questionId: q.id,
+        ...(q.header !== undefined
+          ? { header: sliceSurrogatePrefix(q.header, 512) }
+          : {}),
+        question: sliceSurrogatePrefix(q.question, 4_096),
+        redacted: false,
+        displayValue,
+      });
+    }
+  }
+  return out;
+}
+
+export function getInteractionRemainingMs(
+  interaction: PendingInteraction,
+  nowMs = Date.now(),
+): number | null {
+  return interaction.holdIndefinitely
+    ? null
+    : interaction.pausedRemainingMs !== undefined
+      ? Math.max(0, interaction.pausedRemainingMs)
+      : interaction.deadlineAtMs !== undefined
+        ? Math.max(0, interaction.deadlineAtMs - nowMs)
+        : null;
+}
 
 export type ElicitationFieldType =
   "string" | "number" | "integer" | "boolean" | "string_array";
@@ -82,6 +292,7 @@ export interface NormalizedFormField {
   readonly title: string;
   readonly description?: string;
   readonly required: boolean;
+  readonly isSecret?: boolean;
   readonly enumValues?: readonly string[];
   readonly defaultValue?: ElicitationFieldValue;
 }
@@ -98,47 +309,37 @@ export interface ElicitationFormModel {
   };
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function toStringArray(value: unknown): string[] | undefined {
-  return Array.isArray(value)
-    ? value.filter((entry): entry is string => typeof entry === "string")
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+const asStringArray = (v: unknown): string[] | undefined =>
+  Array.isArray(v)
+    ? v.filter((x): x is string => typeof x === "string")
     : undefined;
-}
 
 export function extractSchemaFields(
   schema: Readonly<Record<string, unknown>> | undefined,
 ): NormalizedFormField[] {
-  if (!schema || !isPlainRecord(schema["properties"])) return [];
-  const requiredSet = new Set(toStringArray(schema["required"]) ?? []);
+  if (!schema || !isRecord(schema["properties"])) return [];
+  const requiredFields = new Set(asStringArray(schema["required"]) ?? []);
   const fields: NormalizedFormField[] = [];
-
-  for (const [id, definition] of Object.entries(schema["properties"])) {
+  for (const [id, d] of Object.entries(schema["properties"])) {
     if (fields.length >= 64) break;
-    if (!isPlainRecord(definition)) continue;
-    const {
-      type: rawType,
-      title,
-      description,
-      default: rawDefault,
-      enum: rawEnum,
-      items,
-    } = definition;
+    if (!isRecord(d)) continue;
+    const rawType = d["type"];
     const type: ElicitationFieldType =
       rawType === "boolean" || rawType === "integer" || rawType === "number"
         ? rawType
         : rawType === "array"
           ? "string_array"
           : "string";
+    const rawDefault = d["default"];
     const enumValues =
       type === "string_array"
-        ? isPlainRecord(items)
-          ? toStringArray(items["enum"])
+        ? isRecord(d["items"])
+          ? asStringArray(d["items"]["enum"])
           : undefined
         : type === "string"
-          ? toStringArray(rawEnum)
+          ? asStringArray(d["enum"])
           : undefined;
     const defaultValue: ElicitationFieldValue | undefined =
       typeof rawDefault === "string" ||
@@ -146,16 +347,22 @@ export function extractSchemaFields(
       typeof rawDefault === "boolean"
         ? rawDefault
         : Array.isArray(rawDefault) &&
-            rawDefault.every((entry) => typeof entry === "string")
+            rawDefault.every((x) => typeof x === "string")
           ? [...rawDefault]
           : undefined;
-
     fields.push({
       id,
       type,
-      title: typeof title === "string" && title ? title : id,
-      required: requiredSet.has(id),
-      ...(typeof description === "string" ? { description } : {}),
+      title: typeof d["title"] === "string" && d["title"] ? d["title"] : id,
+      required: requiredFields.has(id),
+      ...(d["writeOnly"] === true ||
+      d["format"] === "password" ||
+      d["isSecret"] === true
+        ? { isSecret: true }
+        : {}),
+      ...(typeof d["description"] === "string"
+        ? { description: d["description"] }
+        : {}),
       ...(enumValues ? { enumValues } : {}),
       ...(defaultValue !== undefined ? { defaultValue } : {}),
     });
@@ -168,77 +375,58 @@ export function createElicitationFormModel(
 ): ElicitationFormModel {
   const fields = extractSchemaFields(schema);
   const values = new Map<string, ElicitationFieldValue>();
-  for (const field of fields) {
-    if (field.defaultValue !== undefined) {
-      values.set(field.id, field.defaultValue);
-    } else if (field.type === "boolean") {
-      values.set(field.id, false);
-    } else if (field.type === "string_array") {
-      values.set(field.id, []);
-    }
+  for (const f of fields) {
+    if (f.defaultValue !== undefined) values.set(f.id, f.defaultValue);
+    else if (f.type === "boolean") values.set(f.id, false);
+    else if (f.type === "string_array") values.set(f.id, []);
   }
 
   return {
     fields,
     getValues: () => Object.fromEntries(values),
-    setValue(fieldId, rawValue) {
-      values.set(fieldId, Array.isArray(rawValue) ? [...rawValue] : rawValue);
+    setValue(id, v) {
+      values.set(id, Array.isArray(v) ? [...v] : v);
     },
     validate() {
       const missingFields: string[] = [];
       const invalidFields: string[] = [];
       const content: Record<string, ElicitationFieldValue> = {};
-
-      for (const field of fields) {
-        const value = values.get(field.id);
-        const markInvalid = () => invalidFields.push(field.id);
-        const markMissing = () => {
-          if (field.required) missingFields.push(field.id);
-        };
-
-        if (value === undefined || value === "") {
-          markMissing();
+      for (const f of fields) {
+        const v = values.get(f.id);
+        if (v === undefined || v === "") {
+          if (f.required) missingFields.push(f.id);
           continue;
         }
-        if (field.type === "boolean") {
-          if (typeof value !== "boolean") markInvalid();
-          else content[field.id] = value;
-        } else if (field.type === "number" || field.type === "integer") {
-          const parsed = typeof value === "number" ? value : Number(value);
+        if (f.type === "boolean") {
+          if (typeof v !== "boolean") invalidFields.push(f.id);
+          else content[f.id] = v;
+        } else if (f.type === "number" || f.type === "integer") {
+          const n = typeof v === "number" ? v : Number(v);
           if (
-            !Number.isFinite(parsed) ||
-            (field.type === "integer" && !Number.isInteger(parsed))
-          ) {
-            markInvalid();
-          } else {
-            content[field.id] = parsed;
-          }
-        } else if (field.type === "string_array") {
-          if (!Array.isArray(value)) {
-            markInvalid();
-          } else if (field.required && value.length === 0) {
-            markMissing();
-          } else if (
-            field.enumValues &&
-            value.some((entry) => !field.enumValues!.includes(String(entry)))
-          ) {
-            markInvalid();
-          } else {
-            content[field.id] = [...value];
-          }
+            !Number.isFinite(n) ||
+            (f.type === "integer" && !Number.isInteger(n))
+          )
+            invalidFields.push(f.id);
+          else content[f.id] = n;
+        } else if (f.type === "string_array") {
+          if (!Array.isArray(v)) invalidFields.push(f.id);
+          else if (f.required && !v.length) missingFields.push(f.id);
+          else if (
+            f.enumValues &&
+            v.some((x) => !f.enumValues!.includes(String(x)))
+          )
+            invalidFields.push(f.id);
+          else content[f.id] = [...v];
         } else {
-          const text = String(value);
-          if (field.required && !text.trim()) {
-            markMissing();
-          } else if (field.enumValues && !field.enumValues.includes(text)) {
-            markInvalid();
-          } else {
-            content[field.id] = text;
-          }
+          const s = String(v);
+          if (f.required && !s.trim()) missingFields.push(f.id);
+          else if (f.enumValues && !f.enumValues.includes(s))
+            invalidFields.push(f.id);
+          else content[f.id] = s;
         }
       }
       return {
-        valid: missingFields.length === 0 && invalidFields.length === 0,
+        valid: !missingFields.length && !invalidFields.length,
         missingFields,
         invalidFields,
         content,
@@ -250,25 +438,46 @@ export function createElicitationFormModel(
 export function createNeutralInteractionResolution(
   interaction: PendingInteraction,
 ): InteractionResolution {
-  if (interaction.type === "permission") {
-    return { type: "permission", decision: { outcome: "cancelled" } };
+  return interaction.type === "permission"
+    ? { type: "permission", decision: { outcome: "cancelled" } }
+    : interaction.type === "elicitation"
+      ? { type: "elicitation", decision: { action: "cancel" } }
+      : interaction.type === "plan_review"
+        ? { type: "plan_review", decision: { action: "cancel" } }
+        : { type: "user_input", answers: {} };
+}
+
+export function createRecommendedTimeoutResolution(
+  interaction: PendingInteraction,
+): InteractionResolution | null {
+  if (
+    interaction.type !== "user_input" ||
+    interaction.timeoutPolicy !== "recommended"
+  ) {
+    return null;
   }
-  if (interaction.type === "elicitation") {
-    return { type: "elicitation", decision: { action: "cancel" } };
-  }
-  return { type: "user_input", answers: {} };
+  const answers = buildRecommendedUserInputDraft(interaction.questions);
+  return Object.keys(answers).length > 0
+    ? { type: "user_input", answers }
+    : null;
+}
+
+export function createTimeoutInteractionResolution(
+  interaction: PendingInteraction,
+): InteractionResolution {
+  return (
+    createRecommendedTimeoutResolution(interaction) ??
+    createNeutralInteractionResolution(interaction)
+  );
 }
 
 export function findMatchingApprovalOption(
   options: readonly PermissionOptionItem[],
   rememberForSession: boolean | undefined,
 ): PermissionOptionItem | undefined {
-  if (rememberForSession) {
-    return options.find((option) => option.kind === "allow_always");
-  }
-  return options.find(
-    (option) => option.kind === "allow_once" || option.kind === "allow",
-  );
+  return rememberForSession
+    ? options.find((o) => o.kind === "allow_always")
+    : options.find((o) => o.kind === "allow_once" || o.kind === "allow");
 }
 
 export function validatePermissionResolution(
@@ -276,20 +485,19 @@ export function validatePermissionResolution(
   decision: PermissionResolution,
 ): boolean {
   if (decision.outcome === "approved") {
-    if (interaction.requiresExplicitSelection) return false;
-    if (
-      interaction.options.length > 0 &&
-      !findMatchingApprovalOption(
-        interaction.options,
-        decision.rememberForSession,
-      )
-    ) {
-      return false;
-    }
-    return true;
+    return (
+      !interaction.requiresExplicitSelection &&
+      (!interaction.options.length ||
+        Boolean(
+          findMatchingApprovalOption(
+            interaction.options,
+            decision.rememberForSession,
+          ),
+        ))
+    );
   }
   return (
     decision.outcome !== "selected" ||
-    interaction.options.some((option) => option.id === decision.optionId)
+    interaction.options.some((o) => o.id === decision.optionId)
   );
 }

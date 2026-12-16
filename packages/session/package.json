@@ -1,6 +1,6 @@
 {
   "name": "@pretty-aui/session",
-  "version": "0.2.0-rc.1",
+  "version": "0.3.0-rc.1",
   "description": "Zero-DOM conversation store, sliding retention buffers, Harness cursor reconciliation, protocol-neutral tool models, O(N) streaming Markdown tokenizer, and composer/interaction models.",
   "repository": {
     "type": "git",
@@ -17,7 +17,8 @@
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
   ],
   "main": "./dist/index.js",
   "module": "./dist/index.js",
@@ -35,9 +36,21 @@
       "types": "./dist/buffer.d.ts",
       "import": "./dist/buffer.js"
     },
+    "./ansi": {
+      "types": "./dist/ansi.d.ts",
+      "import": "./dist/ansi.js"
+    },
     "./polling": {
       "types": "./dist/polling.d.ts",
       "import": "./dist/polling.js"
+    },
+    "./process-groups": {
+      "types": "./dist/process-groups.d.ts",
+      "import": "./dist/process-groups.js"
+    },
+    "./trajectory": {
+      "types": "./dist/trajectory.d.ts",
+      "import": "./dist/trajectory.js"
     },
     "./tools": {
       "types": "./dist/tools.d.ts",
@@ -62,6 +75,6 @@
   },
   "publishConfig": {
     "access": "public",
-    "tag": "rc"
+    "tag": "next"
   }
 }

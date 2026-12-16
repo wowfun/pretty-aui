@@ -1,39 +1,49 @@
 import { DEFAULT_MAX_ITEM_CHARS, sliceSurrogateTail } from "./buffer.js";
-import type { SessionKey } from "./composer.js";
+import type { ComposerAttachment, SessionKey } from "./composer.js";
+import { createStoreInternal } from "./transcript-state.js";
 import {
-  createNeutralInteractionResolution,
-  validatePermissionResolution,
+  type InteractionOutcome,
   type InteractionResolution,
   type PendingInteraction,
   type PermissionOptionItem,
   type UserInputQuestionItem,
 } from "./interaction.js";
-import {
-  defaultFrameScheduler,
-  type AttachedViewHandle,
-  type FrameScheduler,
-  type PendingInteractionInput,
-  type PlanEntryItem,
-  type SessionMessageItem,
-  type SessionPhase,
-  type SessionPlanItem,
-  type SessionSnapshot,
-  type TranscriptItem,
-  type ViewScope,
+import type { FrameScheduler } from "./scheduler.js";
+import type {
+  AttachedViewHandle,
+  ExternalInteractionSettlementInput,
+  OnRespondInteractionHandler,
+  PendingInteractionInput,
+  PlanEntryItem,
+  SessionCommandDescriptor,
+  SessionNoticeInput,
+  SessionPhase,
+  SessionSnapshot,
+  TruncatedTurnOutputInfo,
+  ViewScope,
 } from "./store.js";
 import type {
-  SessionToolItem,
   SessionToolUpdateInput,
+  ToolPresentation,
   ToolStatus,
 } from "./tools.js";
 
-const TURN_EVENT_STARTED = 1 << 0;
-const TURN_EVENT_COMPLETED = 1 << 1;
-const TURN_EVENT_TEXT_DELTA = 1 << 2;
+const MAX_RETAINED_ADAPTER_TURN_BODIES = 32;
+const sharedUtf8Encoder = new TextEncoder();
+
+function encodedUtf8Bytes(text: string): number {
+  return text.length === 0 ? 0 : sharedUtf8Encoder.encode(text).byteLength;
+}
 
 export type CardSessionSnapshot = Pick<
   SessionSnapshot,
-  "sessionKey" | "phase" | "items" | "pendingInteractions"
+  | "sessionKey"
+  | "phase"
+  | "items"
+  | "notices"
+  | "pendingInteractions"
+  | "turns"
+  | "truncatedTurnOutputs"
 >;
 
 export interface CardViewSink {
@@ -51,8 +61,26 @@ export interface CardViewStore {
     sessionKey: SessionKey;
     interactionId: string;
     expectedTurnId?: string;
+    expectedRegistrationId?: string;
     resolution: InteractionResolution;
   }): void;
+  pauseInteractionTimer(
+    sessionKey: SessionKey,
+    interactionId: string,
+    nowMs?: number,
+    expectedRegistrationId?: string,
+  ): boolean;
+  resumeInteractionTimer(
+    sessionKey: SessionKey,
+    interactionId: string,
+    nowMs?: number,
+    expectedRegistrationId?: string,
+  ): boolean;
+  holdInteractionTimer(
+    sessionKey: SessionKey,
+    interactionId: string,
+    expectedRegistrationId?: string,
+  ): boolean;
 }
 
 export interface HarnessStoreSink {
@@ -60,6 +88,8 @@ export interface HarnessStoreSink {
     sessionKey: SessionKey;
     turnId?: string;
     userText?: string;
+    attachments?: readonly ComposerAttachment[];
+    startedAt?: number;
   }): { turnId: string; userMessageId: string | null };
   appendMessageDelta(params: {
     sessionKey: SessionKey;
@@ -67,12 +97,64 @@ export interface HarnessStoreSink {
     delta: string;
     turnId?: string;
   }): string;
+  upsertMessageSegment?(params: {
+    sessionKey: SessionKey;
+    turnId: string;
+    segmentId: string;
+    role: "assistant" | "thought";
+    mode: "append" | "replace";
+    text: string;
+    streaming?: boolean;
+    isClosing?: boolean;
+    timestampMs?: number;
+    insertBeforeItemId?: string;
+  }): string | null;
+  updateTurnMetadata?(params: {
+    sessionKey: SessionKey;
+    turnId: string;
+    startedAt?: number;
+    completedAt?: number;
+    stopReason?: string;
+    diagnostic?: string;
+    deliveryUncertain?: boolean;
+    closingSegmentId?: string;
+  }): void;
+  setCommands?(
+    sessionKey: SessionKey,
+    commands: readonly SessionCommandDescriptor[],
+  ): void;
+  replaceTurnUserText?(params: {
+    sessionKey: SessionKey;
+    turnId: string;
+    text: string;
+  }): string;
   replaceTurnAssistantText(params: {
     sessionKey: SessionKey;
     turnId: string;
     text: string;
     streaming?: boolean;
   }): string;
+  appendTurnAssistantSlice?(params: {
+    sessionKey: SessionKey;
+    turnId: string;
+    slice: string;
+    streaming?: boolean;
+  }): string;
+  readTurnAssistantText?(
+    sessionKey: SessionKey,
+    turnId: string,
+  ): string | undefined;
+  readMessageSegmentText?(
+    sessionKey: SessionKey,
+    turnId: string,
+    segmentId: string,
+  ): string | undefined;
+  removeMessageSegment?(
+    sessionKey: SessionKey,
+    turnId: string,
+    segmentId: string,
+  ): boolean;
+  hasRetainedTurn?(sessionKey: SessionKey, turnId: string): boolean;
   upsertToolCall(
     sessionKey: SessionKey,
     update: SessionToolUpdateInput,
@@ -82,10 +164,7 @@ export interface HarnessStoreSink {
     entries: readonly PlanEntryItem[],
     turnId?: string,
   ): string;
-  addNotice(
-    sessionKey: SessionKey,
-    notice: { tone: "info" | "warn" | "error"; text: string; turnId?: string },
-  ): string;
+  addNotice(sessionKey: SessionKey, notice: SessionNoticeInput): string;
   recordGap(sessionKey: SessionKey, omittedEvents: number): void;
   settleTurn(params: {
     sessionKey: SessionKey;
@@ -93,16 +172,35 @@ export interface HarnessStoreSink {
     status: "completed" | "cancelled" | "failed";
     stopReason?: string;
     diagnostic?: string;
+    deliveryUncertain?: boolean;
+    closingSegmentId?: string;
+    startedAt?: number;
+    completedAt?: number;
   }): void;
   setSessionPhase(sessionKey: SessionKey, phase: SessionPhase): void;
+  setSessionCanSteer?(sessionKey: SessionKey, canSteer: boolean): void;
+  setTruncatedTurnOutput?(
+    sessionKey: SessionKey,
+    turnId: string,
+    info: TruncatedTurnOutputInfo | null,
+  ): void;
   registerInteraction(params: {
     sessionKey: SessionKey;
     interaction: PendingInteractionInput;
   }): {
     readonly accepted: boolean;
     readonly interactionId: string;
+    readonly registrationId?: string;
     readonly resolution: Promise<InteractionResolution>;
   };
+  getInteractionState?(
+    sessionKey: SessionKey,
+    interactionId: string,
+    registrationId?: string,
+  ): "pending" | "expired" | "settled" | "missing";
+  settleExternalInteraction?(
+    params: ExternalInteractionSettlementInput,
+  ): boolean;
   revokeInteraction(
     interactionId: string,
     wireCancelResolution?: InteractionResolution,
@@ -113,7 +211,7 @@ export interface HarnessStoreSink {
 
 export interface CardStore extends CardViewStore, HarnessStoreSink {
   readonly sessionKey: SessionKey;
-  getSessionSnapshot(): CardSessionSnapshot;
+  getSessionSnapshot(pinnedTurnId?: string): CardSessionSnapshot;
   clearSessionTranscript(sessionKey?: SessionKey): void;
   destroy(): void;
 }
@@ -122,507 +220,141 @@ export interface CreateCardStoreOptions {
   sessionKey?: SessionKey;
   maxItems?: number;
   maxItemChars?: number;
+  maxNotices?: number;
+  onMutate?: () => void;
+  interactionSubmitTimeoutMs?: number;
+  onRespondInteraction?: OnRespondInteractionHandler;
   onInteractionResolved?: (
     interactionId: string,
     resolution: InteractionResolution,
   ) => void;
 }
 
-interface PendingInteractionEntry {
-  readonly interaction: PendingInteraction;
-  readonly resolve: (resolution: InteractionResolution) => void;
-  readonly promise: Promise<InteractionResolution>;
-}
-
-interface CardViewSubscription {
-  scope: ViewScope;
-  readonly sink: CardViewSink;
-  readonly scheduler: FrameScheduler;
-  cancelScheduled: (() => void) | null;
-  detached: boolean;
-}
-
 export function createCardStore(
   options: CreateCardStoreOptions = {},
 ): CardStore {
-  const sessionKey = options.sessionKey ?? "sk_1";
-  const maxItems = Math.max(4, options.maxItems ?? 256);
-  const maxItemChars = Math.max(
-    256,
-    options.maxItemChars ?? DEFAULT_MAX_ITEM_CHARS,
-  );
-
-  let phase: SessionPhase = "idle";
-  let activeTurnId: string | null = null;
-  let omittedItems = 0;
-  let omittedEvents = 0;
-  let nextId = 1;
-  let items: TranscriptItem[] = [];
-  let lastMessageIdByRole: Record<string, string | null> = {};
-  const interactions = new Map<string, PendingInteractionEntry>();
-  const subscriptions = new Set<CardViewSubscription>();
-
-  const clampTextTail = (text: string) =>
-    sliceSurrogateTail(text, maxItemChars);
-
-  const revokeAllInteractions = () => {
-    for (const entry of interactions.values()) {
-      entry.resolve(createNeutralInteractionResolution(entry.interaction));
-    }
-    interactions.clear();
-  };
-
-  const buildSnapshot = (pinnedTurnId?: string): CardSessionSnapshot => {
-    const visibleItems: TranscriptItem[] = [];
-    if (!pinnedTurnId && (omittedItems > 0 || omittedEvents > 0)) {
-      visibleItems.push({
-        kind: "gap",
-        id: `gap_${sessionKey}`,
-        omittedItems,
-        omittedEvents,
-        evictedTools: [],
-      });
-    }
-    for (const item of items) {
-      if (
-        item.kind !== "gap" &&
-        (!pinnedTurnId || !item.turnId || item.turnId === pinnedTurnId)
-      ) {
-        visibleItems.push(item);
-      }
-    }
-    const pendingInteractions: PendingInteraction[] = [];
-    for (const entry of interactions.values()) {
-      if (
-        !pinnedTurnId ||
-        !entry.interaction.turnId ||
-        entry.interaction.turnId === pinnedTurnId
-      ) {
-        pendingInteractions.push(entry.interaction);
-      }
-    }
-    return {
-      sessionKey,
-      phase,
-      items: visibleItems,
-      pendingInteractions,
-    };
-  };
-
-  const snapshotForScope = (scope: ViewScope) =>
-    scope.kind === "pinned-turn"
-      ? buildSnapshot(scope.turnId)
-      : buildSnapshot();
-
-  const notifySubscribers = () => {
-    for (const subscription of subscriptions) {
-      if (subscription.detached || subscription.cancelScheduled) continue;
-      subscription.cancelScheduled = subscription.scheduler.schedule(() => {
-        subscription.cancelScheduled = null;
-        if (!subscription.detached) {
-          subscription.sink.onFlush({
-            session: snapshotForScope(subscription.scope),
-          });
-        }
-      });
-    }
-  };
-
-  const settleInteraction = (
-    interactionId: string,
-    entry: PendingInteractionEntry,
-    resolution: InteractionResolution,
-    notifyCallback: boolean,
-  ) => {
-    interactions.delete(interactionId);
-    entry.resolve(resolution);
-    if (notifyCallback) {
-      options.onInteractionResolved?.(interactionId, resolution);
-    }
-    if (interactions.size === 0 && phase === "requires_action") {
-      phase = activeTurnId ? "running" : "idle";
-    }
-    notifySubscribers();
-  };
-
-  const trimExcessItems = () => {
-    while (items.length > maxItems) {
-      const evictIndex = items.findIndex(
-        (item) =>
-          item.kind !== "gap" &&
-          (!activeTurnId || item.turnId !== activeTurnId),
-      );
-      if (evictIndex < 0) break;
-      items.splice(evictIndex, 1);
-      omittedItems += 1;
-    }
-  };
-
-  const appendItem = (item: TranscriptItem) => {
-    items.push(item);
-    trimExcessItems();
-    notifySubscribers();
-    return item.id;
-  };
-
-  const createMessageItem = (
-    role: "user" | "assistant" | "thought",
-    text: string,
-    turnId: string | undefined,
-    streaming: boolean,
-  ): SessionMessageItem => {
-    const clamped = clampTextTail(text);
-    return {
-      kind: "message",
-      id: `msg_${nextId++}`,
-      role,
-      ...(turnId !== undefined ? { turnId } : {}),
-      text: clamped.text,
-      contentRevision: 1,
-      truncated: clamped.truncated,
-      streaming,
-    };
-  };
-
-  const updateMessageItem = (
-    existing: SessionMessageItem,
-    nextText: string,
-    forceBumpRevision: boolean,
-    preserveTruncatedFlag: boolean,
-    streaming: boolean,
-  ): SessionMessageItem => {
-    const clamped = clampTextTail(nextText);
-    return {
-      ...existing,
-      text: clamped.text,
-      contentRevision:
-        existing.contentRevision +
-        (forceBumpRevision || clamped.truncated ? 1 : 0),
-      truncated:
-        (preserveTruncatedFlag && existing.truncated) || clamped.truncated,
-      streaming,
-    };
-  };
-
+  let initialized = false;
+  const { store } = createStoreInternal<null>({
+    ...options,
+    onMutate: () => {
+      if (initialized) options.onMutate?.();
+    },
+    singleSessionKey: options.sessionKey ?? "sk_1",
+    maxSessions: 1,
+    maxItemsPerSession: options.maxItems ?? 256,
+    ...(options.maxItemChars !== undefined
+      ? { maxToolOutputChars: options.maxItemChars }
+      : {}),
+    ...(options.maxNotices !== undefined
+      ? { maxNoticesPerSession: options.maxNotices }
+      : {}),
+  });
+  const sessionKey = store.createSession({
+    remoteSessionId: options.sessionKey ?? "harness",
+  });
+  initialized = true;
   return {
     sessionKey,
-    getSessionSnapshot: () => buildSnapshot(),
-    attachView({ scope, sink, scheduler }) {
-      const subscription: CardViewSubscription = {
-        scope: { ...scope },
-        sink,
-        scheduler: scheduler ?? defaultFrameScheduler,
-        cancelScheduled: null,
-        detached: false,
-      };
-      const clearPending = () => {
-        subscription.cancelScheduled?.();
-        subscription.cancelScheduled = null;
-      };
-      subscriptions.add(subscription);
-      sink.onHydrate(snapshotForScope(subscription.scope));
-      return {
-        get scope() {
-          return subscription.scope;
-        },
-        setScope(nextScope) {
-          if (subscription.detached) return;
-          clearPending();
-          subscription.scope = { ...nextScope };
-          sink.onHydrate(snapshotForScope(subscription.scope));
-        },
-        flushNow() {
-          if (subscription.detached) return;
-          clearPending();
-          sink.onFlush({ session: snapshotForScope(subscription.scope) });
-        },
-        detach() {
-          subscription.detached = true;
-          clearPending();
-          subscriptions.delete(subscription);
-        },
-      };
-    },
-    beginTurn(params) {
-      const turnId = params.turnId ?? `turn_${nextId++}`;
-      activeTurnId = turnId;
-      lastMessageIdByRole = {};
-      phase = "running";
-      const userMessageId = params.userText
-        ? appendItem(createMessageItem("user", params.userText, turnId, false))
-        : null;
-      if (!userMessageId) notifySubscribers();
-      return { turnId, userMessageId };
-    },
-    appendMessageDelta(params) {
-      const turnId = params.turnId ?? activeTurnId ?? undefined;
-      const existingId = lastMessageIdByRole[params.role];
-      const existingIndex = existingId
-        ? items.findIndex((item) => item.id === existingId)
-        : -1;
-      const existing =
-        existingIndex >= 0
-          ? (items[existingIndex] as SessionMessageItem)
-          : null;
-      if (
-        existing &&
-        existing.role === params.role &&
-        (!turnId || existing.turnId === turnId)
-      ) {
-        items[existingIndex] = updateMessageItem(
-          existing,
-          existing.text + params.delta,
-          false,
-          true,
-          true,
-        );
-        notifySubscribers();
-        return existing.id;
-      }
-      const message = createMessageItem(
-        params.role,
-        params.delta,
-        turnId,
-        true,
-      );
-      lastMessageIdByRole[params.role] = message.id;
-      if (params.role === "assistant") {
-        lastMessageIdByRole["thought"] = null;
-      }
-      return appendItem(message);
-    },
-    replaceTurnAssistantText(params) {
-      for (let i = items.length - 1; i >= 0; i -= 1) {
-        const item = items[i]!;
-        if (
-          item.kind === "message" &&
-          item.role === "assistant" &&
-          item.turnId === params.turnId
-        ) {
-          items[i] = updateMessageItem(
-            item,
-            params.text,
-            true,
-            false,
-            params.streaming ?? item.streaming,
-          );
-          notifySubscribers();
-          return item.id;
-        }
-      }
-      return appendItem(
-        createMessageItem(
-          "assistant",
-          params.text,
-          params.turnId,
-          params.streaming ?? false,
-        ),
-      );
-    },
-    upsertToolCall(_sessionKey, update) {
-      const existingIndex = items.findIndex(
-        (item) => item.kind === "tool" && item.toolCallId === update.toolCallId,
-      );
-      const previous =
-        existingIndex >= 0 ? (items[existingIndex] as SessionToolItem) : null;
-      const turnId =
-        update.turnId ?? previous?.turnId ?? activeTurnId ?? undefined;
-      const outputMode = update.outputMode ?? previous?.outputMode ?? "append";
-      const combinedOutput =
-        update.outputText !== undefined
-          ? outputMode === "replace" || !previous
-            ? update.outputText
-            : previous.outputText + update.outputText
-          : (previous?.outputText ?? "");
-      const clamped = clampTextTail(combinedOutput);
-      const presentation = update.presentation ??
-        previous?.presentation ?? { kind: "generic" as const };
-      const id = previous?.id ?? `tool_${nextId++}`;
-      const resolvedToolKind = update.toolKind ?? previous?.toolKind;
-      const nextTool: SessionToolItem = {
-        kind: "tool",
-        id,
-        toolCallId: update.toolCallId,
-        ...(turnId !== undefined ? { turnId } : {}),
-        title: update.title ?? previous?.title ?? update.toolCallId,
-        ...(resolvedToolKind !== undefined
-          ? { toolKind: resolvedToolKind }
-          : {}),
-        status: update.status ?? previous?.status ?? "in_progress",
-        locations: update.locations
-          ? [...update.locations]
-          : (previous?.locations ?? []),
-        outputMode,
-        outputText: clamped.text,
-        copyText:
-          clamped.text ||
-          (presentation.kind === "diff"
-            ? presentation.newText || presentation.oldText || ""
-            : ""),
-        outputTruncated: Boolean(
-          previous?.outputTruncated || clamped.truncated,
-        ),
-        outputLifetimeCapped: false,
-        presentation,
-        supplementary: update.supplementary
-          ? [...update.supplementary]
-          : (previous?.supplementary ?? []),
-      };
-      if (previous) {
-        items[existingIndex] = nextTool;
-      } else {
-        lastMessageIdByRole = {};
-        items.push(nextTool);
-        trimExcessItems();
-      }
-      notifySubscribers();
-      return id;
-    },
-    updatePlan(_sessionKey, entries, turnId) {
-      const resolvedTurnId = turnId ?? activeTurnId ?? undefined;
-      const existingIndex = items.findIndex(
-        (item) => item.kind === "plan" && item.turnId === resolvedTurnId,
-      );
-      const id =
-        existingIndex >= 0
-          ? (items[existingIndex] as SessionPlanItem).id
-          : `plan_${nextId++}`;
-      const plan: SessionPlanItem = {
-        kind: "plan",
-        id,
-        ...(resolvedTurnId !== undefined ? { turnId: resolvedTurnId } : {}),
-        entries: [...entries],
-      };
-      if (existingIndex >= 0) items[existingIndex] = plan;
-      else items.push(plan);
-      trimExcessItems();
-      notifySubscribers();
-      return id;
-    },
-    addNotice: () => `notice_${nextId++}`,
-    recordGap(_sessionKey, eventCount) {
-      if (eventCount > 0) {
-        omittedEvents += eventCount;
-        notifySubscribers();
-      }
-    },
-    settleTurn(params) {
-      items = items.map((item) =>
-        item.kind === "message" &&
-        item.streaming &&
-        (!item.turnId || item.turnId === params.turnId)
-          ? { ...item, streaming: false }
-          : item,
-      );
-      if (activeTurnId === params.turnId) activeTurnId = null;
-      phase = params.status === "failed" ? "error" : "idle";
-      notifySubscribers();
-    },
-    setSessionPhase(_sessionKey, nextPhase) {
-      if (phase !== nextPhase) {
-        phase = nextPhase;
-        notifySubscribers();
-      }
-    },
-    registerInteraction({ interaction: rawInteraction }) {
-      const id = rawInteraction.id ?? `int_${nextId++}`;
-      const existing = interactions.get(id);
-      if (existing) {
-        return {
-          accepted: true,
-          interactionId: id,
-          resolution: existing.promise,
-        };
-      }
-      const interaction = { ...rawInteraction, id } as PendingInteraction;
-      if (interactions.size >= 16) {
-        return {
-          accepted: false,
-          interactionId: id,
-          resolution: Promise.resolve(
-            createNeutralInteractionResolution(interaction),
-          ),
-        };
-      }
-      let resolve!: (resolution: InteractionResolution) => void;
-      const promise = new Promise<InteractionResolution>((res) => {
-        resolve = res;
-      });
-      interactions.set(id, { interaction, resolve, promise });
-      if (phase === "running" || phase === "idle") {
-        phase = "requires_action";
-      }
-      notifySubscribers();
-      return { accepted: true, interactionId: id, resolution: promise };
-    },
-    respondInteraction({ interactionId, expectedTurnId, resolution }) {
-      const entry = interactions.get(interactionId);
-      if (
-        !entry ||
-        (expectedTurnId &&
-          entry.interaction.turnId &&
-          entry.interaction.turnId !== expectedTurnId)
-      ) {
-        throw new Error("Stale interaction");
-      }
-      if (
-        entry.interaction.type === "permission" &&
-        resolution.type === "permission" &&
-        !validatePermissionResolution(entry.interaction, resolution.decision)
-      ) {
-        throw new Error("Invalid resolution");
-      }
-      settleInteraction(interactionId, entry, resolution, true);
-    },
-    revokeInteraction(interactionId, wireCancelResolution) {
-      const entry = interactions.get(interactionId);
-      if (!entry) return false;
-      settleInteraction(
-        interactionId,
-        entry,
-        wireCancelResolution ??
-          createNeutralInteractionResolution(entry.interaction),
-        false,
-      );
-      return true;
-    },
-    clearSessionTranscript() {
-      revokeAllInteractions();
-      items = [];
-      omittedItems = 0;
-      omittedEvents = 0;
-      activeTurnId = null;
-      lastMessageIdByRole = {};
-      phase = "idle";
-      notifySubscribers();
-    },
-    destroy() {
-      for (const subscription of subscriptions) {
-        subscription.detached = true;
-        subscription.cancelScheduled?.();
-      }
-      subscriptions.clear();
-      revokeAllInteractions();
-    },
+    getSessionSnapshot: (turnId) =>
+      store.getSessionSnapshot(sessionKey, turnId)!,
+    attachView: store.attachView,
+    beginTurn: store.beginTurn,
+    appendMessageDelta: store.appendMessageDelta,
+    upsertMessageSegment: store.upsertMessageSegment,
+    updateTurnMetadata: store.updateTurnMetadata,
+    setCommands: store.setCommands,
+    replaceTurnUserText: store.replaceTurnUserText,
+    replaceTurnAssistantText: store.replaceTurnAssistantText,
+    ...(store.appendTurnAssistantSlice
+      ? { appendTurnAssistantSlice: store.appendTurnAssistantSlice }
+      : {}),
+    ...(store.readTurnAssistantText
+      ? { readTurnAssistantText: store.readTurnAssistantText }
+      : {}),
+    ...(store.readMessageSegmentText
+      ? { readMessageSegmentText: store.readMessageSegmentText }
+      : {}),
+    ...(store.removeMessageSegment
+      ? { removeMessageSegment: store.removeMessageSegment }
+      : {}),
+    ...(store.hasRetainedTurn
+      ? { hasRetainedTurn: store.hasRetainedTurn }
+      : {}),
+    upsertToolCall: store.upsertToolCall,
+    updatePlan: store.updatePlan,
+    addNotice: store.addNotice,
+    recordGap: store.recordGap,
+    settleTurn: store.settleTurn,
+    setSessionPhase: store.setSessionPhase,
+    setSessionCanSteer: store.setSessionCanSteer,
+    setTruncatedTurnOutput: store.setTruncatedTurnOutput,
+    registerInteraction: store.registerInteraction,
+    respondInteraction: store.respondInteraction,
+    pauseInteractionTimer: store.pauseInteractionTimer,
+    resumeInteractionTimer: store.resumeInteractionTimer,
+    holdInteractionTimer: store.holdInteractionTimer,
+    ...(store.getInteractionState
+      ? { getInteractionState: store.getInteractionState }
+      : {}),
+    settleExternalInteraction: store.settleExternalInteraction,
+    revokeInteraction: store.revokeInteraction,
+    clearSessionTranscript: (key = sessionKey) =>
+      store.clearSessionTranscript(key),
+    destroy: store.destroy,
   };
+}
+
+export type HarnessTurnOrigin =
+  "parent" | "worker" | "user_resume" | "user_side" | "model_seeded";
+
+export interface HarnessTurnAttachmentSummary {
+  readonly kind: "image" | "file";
+  readonly name: string;
+  readonly mimeType: string;
+  readonly byteLength: number;
+}
+
+export interface HarnessTurnSegmentDescriptor {
+  readonly segmentId: string;
+  readonly firstSeq: number;
+  readonly charOffset: number;
+  readonly charLength: number;
+  readonly byteOffset: number;
+  readonly byteLength: number;
+  readonly afterTool?: boolean;
+  readonly isClosing?: boolean;
+}
+
+export interface HarnessTranscriptBaseline {
+  readonly epochId: string;
+  readonly scopeKey: string;
+  readonly turnsRevision: number;
 }
 
 export interface HarnessTurnRecord {
   readonly turnId: string;
   readonly turnNumber: number;
-  readonly origin: "parent" | "worker" | "user_resume";
+  readonly origin: HarnessTurnOrigin;
   readonly promptText: string;
+  readonly attachments?: readonly HarnessTurnAttachmentSummary[];
   readonly permissionTier?: string;
   readonly model?: string;
   readonly effort?: string;
-  readonly startedAt: number;
+  readonly startedAt?: number;
   readonly completedAt?: number;
+  readonly timingProvenance?: "measured" | "unmeasured";
   readonly stopReason?: string;
   readonly diagnostic?: string;
+  readonly deliveryUncertain?: boolean;
   readonly autoDeniedCount?: number;
+  readonly closingSegmentId?: string;
+  readonly segments?: readonly HarnessTurnSegmentDescriptor[];
+  readonly segmentsComplete?: boolean;
   readonly outputPreview?: string;
   readonly outputText?: string;
   readonly outputTotalChars?: number;
+  readonly outputByteLength?: number;
+  readonly outputNextByteOffset?: number;
   readonly outputTruncated?: boolean;
 }
 
@@ -630,14 +362,24 @@ export type HarnessEventPayload =
   | {
       readonly type: "turn_started";
       readonly turnId: string;
-      readonly origin?: "parent" | "worker" | "user_resume";
+      readonly origin?: HarnessTurnOrigin;
       readonly promptPreview?: string;
+      readonly startedAt?: number;
     }
   | {
       readonly type: "steer_injected";
       readonly turnId: string;
       readonly origin: "parent" | "ui";
       readonly messagePreview: string;
+    }
+  | {
+      readonly type: "message_segment";
+      readonly segmentId: string;
+      readonly role: "assistant" | "thought";
+      readonly mode: "append" | "replace";
+      readonly text: string;
+      readonly phase?: "commentary" | "partial_answer" | "final_answer";
+      readonly final?: boolean;
     }
   | { readonly type: "text_delta"; readonly text: string }
   | { readonly type: "thought_delta"; readonly text: string }
@@ -649,12 +391,15 @@ export type HarnessEventPayload =
   | {
       readonly type: "tool_call";
       readonly toolCallId: string;
+      readonly parentCallId?: string;
       readonly title: string;
       readonly kind?: string;
       readonly status: ToolStatus;
       readonly locations?: readonly string[];
+      readonly inputText?: string;
       readonly outputDelta?: string;
       readonly outputSnapshot?: string;
+      readonly presentation?: ToolPresentation;
     }
   | {
       readonly type: "plan_updated";
@@ -688,8 +433,13 @@ export type HarnessEventPayload =
       readonly type: "turn_completed";
       readonly turnId: string;
       readonly stopReason: string;
-      readonly finalText: string;
+      readonly finalText?: string;
+      readonly outputPreview?: string;
       readonly diagnostic?: string;
+      readonly deliveryUncertain?: boolean;
+      readonly closingSegmentId?: string;
+      readonly startedAt?: number;
+      readonly completedAt?: number;
     };
 
 export interface HarnessSessionEvent {
@@ -717,14 +467,26 @@ export interface HarnessPendingRequest {
   readonly requestedSchema?: Readonly<Record<string, unknown>>;
 }
 
+export interface HarnessResolvedInteraction {
+  readonly requestId: string;
+  readonly turnId?: string;
+  readonly outcome: string;
+  readonly selectedOptionId?: string;
+  readonly selectedOptionLabel?: string;
+}
+
 export interface HarnessTranscriptPage {
   readonly status: "live" | "retained" | "expired";
+  readonly epochId?: string;
+  readonly stateRevision?: number;
+  readonly waited?: boolean;
   readonly session?: {
     readonly sessionId: string;
     readonly state?: string;
     readonly title?: string;
     readonly cwd?: string;
     readonly activeTurnId?: string;
+    readonly canSteer?: boolean;
   };
   readonly cursor: number;
   readonly gapBeforeSeq?: number;
@@ -733,13 +495,48 @@ export interface HarnessTranscriptPage {
   readonly totalTurns?: number;
   readonly turnsHasMore?: boolean;
   readonly turnsVersion?: string;
+  readonly baseline?: HarnessTranscriptBaseline;
+  readonly turnsSnapshotSeq?: number;
   readonly turnsOmitted?: boolean;
+  readonly commands?: readonly SessionCommandDescriptor[];
+  readonly commandsOmitted?: boolean;
   readonly pendingRequests: readonly HarnessPendingRequest[];
+  readonly resolvedInteractions?: readonly HarnessResolvedInteraction[];
 }
 
 export type HarnessAdapterScope =
   | { readonly kind: "full" }
   | { readonly kind: "card"; readonly pinnedTurnId: string };
+
+export interface HarnessPollRequestOwner {
+  readonly sessionId?: string;
+  readonly scope?: HarnessAdapterScope;
+  readonly pinnedTurnId?: string;
+  readonly requestGeneration?: number;
+  readonly requestSeq?: number;
+  readonly afterSeq?: number;
+}
+
+export interface HarnessNextPollParams {
+  readonly sessionId: string;
+  readonly scope: HarnessAdapterScope;
+  readonly pinnedTurnId?: string;
+  readonly requestGeneration: number;
+  readonly requestSeq: number;
+  readonly afterSeq: number;
+  readonly knownTurnsVersion?: string;
+  readonly knownBaseline?: HarnessTranscriptBaseline;
+}
+
+export interface HarnessSliceFetchRequest {
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly scope: HarnessAdapterScope;
+  readonly pinnedTurnId?: string;
+  readonly requestGeneration: number;
+  readonly offset: number;
+  readonly nextByteOffset: number;
+}
 
 export interface HarnessTranscriptAdapterOptions {
   sessionId: string;
@@ -747,16 +544,28 @@ export interface HarnessTranscriptAdapterOptions {
   scope?: HarnessAdapterScope;
   store?: HarnessStoreSink;
   sessionKey?: SessionKey;
+  hydrateOutputPreview?: boolean;
   onActionRequired?: (request: HarnessPendingRequest) => void;
+  fetchPage?: (params: HarnessNextPollParams) => Promise<HarnessTranscriptPage>;
+  fetchTurnOutputSlice?: (
+    request: HarnessSliceFetchRequest,
+  ) => Promise<
+    Omit<
+      AppendTurnOutputSliceParams,
+      "turnId" | "sessionId" | "scope" | "pinnedTurnId" | "requestGeneration"
+    >
+  >;
 }
 
 export interface ApplyTranscriptPageResult {
   readonly status: "live" | "retained" | "expired";
+  readonly stale?: boolean;
   readonly resetTriggered: boolean;
   readonly needsReloadFromZero: boolean;
   readonly shouldContinuePolling: boolean;
   readonly nextAfterSeq: number;
   readonly knownTurnsVersion: string | undefined;
+  readonly knownBaseline?: HarnessTranscriptBaseline;
   readonly appliedEventsCount: number;
 }
 
@@ -765,139 +574,388 @@ export interface AppendTurnOutputSliceParams {
   readonly offset: number;
   readonly slice: string;
   readonly totalChars?: number;
+  readonly totalBytes?: number;
+  readonly nextByteOffset?: number;
   readonly truncated?: boolean;
+  readonly sessionId?: string;
+  readonly scope?: HarnessAdapterScope;
+  readonly pinnedTurnId?: string;
+  readonly requestGeneration?: number;
 }
 
 export interface HarnessAdapterSnapshot {
   readonly sessionId: string;
   readonly viewToken?: string;
   readonly scope: HarnessAdapterScope;
+  readonly requestGeneration: number;
   readonly status: "live" | "retained" | "expired";
+  readonly epochId?: string;
+  readonly stateRevision?: number;
   readonly cursor: number;
   readonly knownTurnsVersion?: string;
+  readonly knownBaseline?: HarnessTranscriptBaseline;
   readonly turns: readonly HarnessTurnRecord[];
   readonly pendingRequests: readonly HarnessPendingRequest[];
   readonly gapBeforeSeq: number;
 }
 
 export interface HarnessTranscriptAdapter {
+  readonly requestGeneration: number;
   getSnapshot(): HarnessAdapterSnapshot;
-  getNextPollParams(): {
-    readonly sessionId: string;
-    readonly afterSeq: number;
-    readonly knownTurnsVersion?: string;
-  };
+  getNextPollParams(): HarnessNextPollParams;
   setSession(nextSessionId: string, nextScope?: HarnessAdapterScope): void;
+  setPinnedTurnId(pinnedTurnId: string | undefined): void;
+  reset(): void;
+  destroy(): void;
   applyTranscriptPage(
     page: HarnessTranscriptPage,
-    requestedAfterSeq?: number,
+    requestedAfterOrOwner?: number | HarnessPollRequestOwner,
   ): ApplyTranscriptPageResult;
   appendTurnOutputSlice(params: AppendTurnOutputSliceParams): {
     readonly applied: boolean;
     readonly currentLength: number;
     readonly nextOffset: number;
   };
+  fetchPage(
+    loader?: (params: HarnessNextPollParams) => Promise<HarnessTranscriptPage>,
+  ): Promise<ApplyTranscriptPageResult>;
+  fetchTurnOutputSlice(
+    turnId: string,
+    loader?: (
+      request: HarnessSliceFetchRequest,
+    ) => Promise<
+      Omit<
+        AppendTurnOutputSliceParams,
+        "turnId" | "sessionId" | "scope" | "pinnedTurnId" | "requestGeneration"
+      >
+    >,
+  ): Promise<{
+    readonly applied: boolean;
+    readonly currentLength: number;
+    readonly nextOffset: number;
+  }>;
 }
 
-function areAdapterScopesEqual(
-  left: HarnessAdapterScope,
-  right: HarnessAdapterScope,
-): boolean {
-  if (left.kind !== right.kind) return false;
-  return left.kind === "full"
-    ? true
-    : left.pinnedTurnId === (right as { pinnedTurnId: string }).pinnedTurnId;
-}
-
-function parseTurnsVersion(
-  version: string | undefined,
-): { turnCount: number; epoch: string } | null {
-  if (!version) return null;
-  const match =
+function parseTurnsVersion(v?: string): readonly [number, string] | null {
+  if (!v) return null;
+  const m =
     /^(?:(\d+):(.+)|(?:live|retained)(?:-card)?:(\d+):[^:]*:[^:]*:([^:]+))/.exec(
-      version,
+      v,
     );
-  if (!match) return null;
-  const turnCount = Number(match[1] ?? match[3]);
-  return Number.isSafeInteger(turnCount) && turnCount >= 0
-    ? { turnCount, epoch: (match[2] ?? match[4])! }
-    : null;
+  const n = m ? Number(m[1] ?? m[3]) : -1;
+  return m && Number.isSafeInteger(n) && n >= 0 ? [n, (m[2] ?? m[4])!] : null;
 }
 
-function stopReasonToTurnStatus(
-  stopReason: string | undefined,
-): "completed" | "cancelled" | "failed" {
-  return stopReason === "cancelled"
-    ? "cancelled"
-    : stopReason === "error" || stopReason === "failed"
-      ? "failed"
-      : "completed";
+const VALID_INTERACTION_OUTCOMES = new Set<InteractionOutcome>([
+  "selected",
+  "allowed",
+  "allowed_for_session",
+  "denied",
+  "cancelled",
+  "expired",
+  "answered",
+  "skipped",
+  "approved_plan",
+  "requested_changes",
+  "submitted",
+  "declined",
+]);
+
+function normalizeExternalOutcome(raw: string): InteractionOutcome {
+  const clean = raw.trim().toLowerCase();
+  if (VALID_INTERACTION_OUTCOMES.has(clean as InteractionOutcome)) {
+    return clean as InteractionOutcome;
+  }
+  if (clean === "approved" || clean === "allow" || clean === "allow_once") {
+    return "allowed";
+  }
+  if (clean === "allow_always") return "allowed_for_session";
+  if (clean === "rejected" || clean === "reject" || clean === "deny") {
+    return "denied";
+  }
+  if (clean === "accept" || clean === "accepted") return "submitted";
+  if (clean === "decline") return "declined";
+  return "cancelled";
+}
+
+function stableSerialize(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(stableSerialize).join(",")}]`;
+  }
+  const rec = value as Record<string, unknown>;
+  const keys = Object.keys(rec).sort();
+  return `{${keys
+    .filter((k) => rec[k] !== undefined)
+    .map((k) => `${JSON.stringify(k)}:${stableSerialize(rec[k])}`)
+    .join(",")}}`;
+}
+
+function computePendingRequestSignature(r: HarnessPendingRequest): string {
+  return stableSerialize([
+    r.sessionId,
+    r.turnId ?? null,
+    r.kind,
+    r.title,
+    r.requiresExplicitSelection ?? null,
+    r.detailsPreview ?? null,
+    r.locations ?? null,
+    r.questions ?? null,
+    r.options ?? null,
+    r.requestedSchema ?? null,
+  ]);
+}
+
+function segmentCoverageKey(turnId: string, segmentId: string): string {
+  return `${turnId.length}:${turnId}:${segmentId}`;
 }
 
 interface TurnSliceState {
-  totalLength: number;
-  tailText: string;
+  length: number;
+  nextByteOffset: number;
+  tail: string | undefined;
   truncated: boolean;
+}
+
+interface TurnSyncState {
+  started: boolean;
+  settled: boolean;
+  userPromptFull: boolean;
+  segmented: boolean;
+  loadedLength: number;
+  authoritative: boolean;
+  hydratedSegmentIds: Set<string> | null;
+  closingSegmentId: string | undefined;
+  slice: TurnSliceState | null;
+}
+
+interface MirroredRequestEntry {
+  readonly interactionId: string;
+  readonly registrationId: string | undefined;
+  readonly signature: string;
 }
 
 export function createHarnessTranscriptAdapter(
   options: HarnessTranscriptAdapterOptions,
 ): HarnessTranscriptAdapter {
   const { store, sessionKey, viewToken, onActionRequired } = options;
+  const hydrateOutputPreview = options.hydrateOutputPreview ?? true;
   let sessionId = options.sessionId;
   let scope: HarnessAdapterScope = options.scope
     ? { ...options.scope }
     : { kind: "full" };
+  let requestGeneration = 1;
+  let nextPollRequestSeq = 0;
+  let lastAppliedRequestSeq = 0;
+  let destroyed = false;
   let status: "live" | "retained" | "expired" = "live";
+  let appliedEpochId: string | undefined;
+  let appliedStateRevision: number | undefined;
   let cursor = 0;
   let knownTurnsVersion: string | undefined;
+  let knownBaseline: HarnessTranscriptBaseline | undefined;
   let gapBeforeSeq = 0;
   let turnsById = new Map<string, HarnessTurnRecord>();
-  let turnOrder: string[] = [];
-  let visibleRequests: HarnessPendingRequest[] = [];
-  const mirroredRequestIds = new Map<string, string>();
-  const startedTurns = new Set<string>();
-  const settledTurns = new Set<string>();
-  const sliceStates = new Map<string, TurnSliceState>();
+  let order: string[] = [];
+  let pendingRequests: HarnessPendingRequest[] = [];
+  const mirroredRequests = new Map<string, MirroredRequestEntry>();
+  const turnStates = new Map<string, TurnSyncState>();
 
-  const clampSliceTail = (text: string) =>
-    sliceSurrogateTail(text, DEFAULT_MAX_ITEM_CHARS);
-
-  const readClampedSliceTail = (sliceState: TurnSliceState) => {
-    const clamped = clampSliceTail(sliceState.tailText);
-    sliceState.tailText = clamped.text;
-    if (clamped.truncated) sliceState.truncated = true;
-    return clamped.text;
+  const getOrCreateTurnState = (turnId: string): TurnSyncState => {
+    let state = turnStates.get(turnId);
+    if (!state) {
+      state = {
+        started: false,
+        settled: false,
+        userPromptFull: false,
+        segmented: false,
+        loadedLength: 0,
+        authoritative: false,
+        hydratedSegmentIds: null,
+        closingSegmentId: undefined,
+        slice: null,
+      };
+      turnStates.set(turnId, state);
+    }
+    return state;
   };
 
-  const isTurnInScope = (turnId?: string) =>
-    scope.kind === "full" || !turnId || turnId === scope.pinnedTurnId;
+  const getPinnedTurnId = (s: HarnessAdapterScope): string | undefined =>
+    s.kind === "card" ? s.pinnedTurnId : undefined;
 
-  const ensureTurnStarted = (turnId: string, userText?: string) => {
-    if (!store || !sessionKey || startedTurns.has(turnId)) return;
-    startedTurns.add(turnId);
-    const promptText =
-      userText ?? (turnsById.get(turnId)?.promptText || undefined);
+  const sameScope = (a: HarnessAdapterScope, b: HarnessAdapterScope): boolean =>
+    a.kind === b.kind &&
+    (a.kind === "full" ||
+      a.pinnedTurnId === (b as { pinnedTurnId: string }).pinnedTurnId);
+
+  const extractMeasuredTiming = (
+    turn?: Pick<
+      HarnessTurnRecord,
+      "startedAt" | "completedAt" | "timingProvenance"
+    >,
+    eventStart?: number,
+    eventEnd?: number,
+  ): { startedAt?: number; completedAt?: number } => {
+    if (turn?.timingProvenance === "unmeasured") {
+      return {};
+    }
+    const rawStart = turn?.startedAt ?? eventStart;
+    const startedAt =
+      rawStart !== undefined && Number.isFinite(rawStart) && rawStart >= 0
+        ? rawStart
+        : undefined;
+    const rawEnd = turn?.completedAt ?? eventEnd;
+    const completedAt =
+      startedAt !== undefined &&
+      rawEnd !== undefined &&
+      Number.isFinite(rawEnd) &&
+      rawEnd >= startedAt
+        ? rawEnd
+        : undefined;
+    return {
+      ...(startedAt !== undefined ? { startedAt } : {}),
+      ...(completedAt !== undefined ? { completedAt } : {}),
+    };
+  };
+
+  const clampDetachedTail = (s: {
+    tail: string | undefined;
+    truncated: boolean;
+  }): string => {
+    if (!s.tail) return "";
+    const c = sliceSurrogateTail(s.tail, DEFAULT_MAX_ITEM_CHARS);
+    s.tail = c.text;
+    if (c.truncated) s.truncated = true;
+    return c.text;
+  };
+
+  const inScope = (targetTurnId?: string) =>
+    scope.kind === "full" ||
+    !targetTurnId ||
+    targetTurnId === scope.pinnedTurnId;
+
+  const ensureTurnStarted = (
+    turnId: string,
+    userText?: string,
+    isFullPrompt = false,
+    eventStartedAt?: number,
+  ) => {
+    if (!store || !sessionKey) return;
+    const state = getOrCreateTurnState(turnId);
+    const knownTurn = turnsById.get(turnId);
+    const knownFull = knownTurn?.promptText || undefined;
+    const timing = extractMeasuredTiming(knownTurn, eventStartedAt);
+    if (state.started) {
+      const upgradeText = knownFull ?? (isFullPrompt ? userText : undefined);
+      if (upgradeText && !state.userPromptFull) {
+        store.replaceTurnUserText?.({
+          sessionKey,
+          turnId,
+          text: upgradeText,
+        });
+        state.userPromptFull = true;
+      }
+      if (timing.startedAt !== undefined) {
+        store.updateTurnMetadata?.({
+          sessionKey,
+          turnId,
+          startedAt: timing.startedAt,
+        });
+      }
+      return;
+    }
+    state.started = true;
+    const promptText = knownFull ?? userText;
+    if (knownFull || (isFullPrompt && userText)) {
+      state.userPromptFull = true;
+    }
+    const hydratedAttachments: ComposerAttachment[] | undefined = knownTurn
+      ?.attachments?.length
+      ? knownTurn.attachments.map((att, idx) => ({
+          id: `att-${turnId}-${idx}`,
+          kind: att.kind,
+          name: att.name,
+          mimeType: att.mimeType,
+          byteLength: att.byteLength,
+          dataBase64: "",
+        }))
+      : undefined;
     store.beginTurn({
       sessionKey,
       turnId,
       ...(promptText !== undefined ? { userText: promptText } : {}),
+      ...(hydratedAttachments ? { attachments: hydratedAttachments } : {}),
+      ...(timing.startedAt !== undefined
+        ? { startedAt: timing.startedAt }
+        : {}),
     });
   };
 
-  const settleTurnInStore = (
+  const settleTurn = (
     turnId: string,
     stopReason?: string,
     diagnostic?: string,
+    extra?: {
+      readonly startedAt?: number;
+      readonly completedAt?: number;
+      readonly deliveryUncertain?: boolean;
+      readonly closingSegmentId?: string;
+    },
   ) => {
-    if (!store || !sessionKey || settledTurns.has(turnId)) return;
-    settledTurns.add(turnId);
+    const state = getOrCreateTurnState(turnId);
+    if (!store || !sessionKey) {
+      state.settled = true;
+      return;
+    }
+    const knownTurn = turnsById.get(turnId);
+    const timing = extractMeasuredTiming(
+      knownTurn,
+      extra?.startedAt,
+      extra?.completedAt,
+    );
+    const deliveryUncertain =
+      extra?.deliveryUncertain ?? knownTurn?.deliveryUncertain;
+    const closingSegmentId =
+      extra?.closingSegmentId ?? knownTurn?.closingSegmentId;
+    if (state.settled) {
+      store.updateTurnMetadata?.({
+        sessionKey,
+        turnId,
+        ...(timing.startedAt !== undefined
+          ? { startedAt: timing.startedAt }
+          : {}),
+        ...(timing.completedAt !== undefined
+          ? { completedAt: timing.completedAt }
+          : {}),
+        ...(stopReason !== undefined ? { stopReason } : {}),
+        ...(diagnostic !== undefined ? { diagnostic } : {}),
+        ...(deliveryUncertain !== undefined ? { deliveryUncertain } : {}),
+        ...(closingSegmentId !== undefined ? { closingSegmentId } : {}),
+      });
+      return;
+    }
+    state.settled = true;
     store.settleTurn({
       sessionKey,
       turnId,
-      status: stopReasonToTurnStatus(stopReason),
+      status:
+        stopReason === "cancelled" || stopReason === "interrupted"
+          ? "cancelled"
+          : stopReason === "error" || stopReason === "failed"
+            ? "failed"
+            : "completed",
       ...(stopReason !== undefined ? { stopReason } : {}),
       ...(diagnostic !== undefined ? { diagnostic } : {}),
+      ...(deliveryUncertain !== undefined ? { deliveryUncertain } : {}),
+      ...(closingSegmentId !== undefined ? { closingSegmentId } : {}),
+      ...(timing.startedAt !== undefined
+        ? { startedAt: timing.startedAt }
+        : {}),
+      ...(timing.completedAt !== undefined
+        ? { completedAt: timing.completedAt }
+        : {}),
     });
   };
 
@@ -906,207 +964,475 @@ export function createHarnessTranscriptAdapter(
     text: string,
     streaming: boolean,
   ) => {
-    if (store && sessionKey) {
-      store.replaceTurnAssistantText({
-        sessionKey,
-        turnId,
-        text,
-        streaming,
-      });
-    }
+    if (store && sessionKey)
+      store.replaceTurnAssistantText({ sessionKey, turnId, text, streaming });
   };
 
-  const resetAdapterState = () => {
-    cursor = 0;
+  const syncTruncatedState = (
+    turn: HarnessTurnRecord,
+    loadedChars: number,
+    explicitNextByteOffset?: number,
+    explicitTruncated?: boolean,
+  ) => {
+    if (!store?.setTruncatedTurnOutput || !sessionKey || !inScope(turn.turnId))
+      return;
+    const isTruncated =
+      explicitTruncated ??
+      Boolean(
+        turn.outputTruncated &&
+        (turn.outputTotalChars === undefined ||
+          loadedChars < turn.outputTotalChars),
+      );
+    if (!isTruncated) {
+      store.setTruncatedTurnOutput(sessionKey, turn.turnId, null);
+      return;
+    }
+    const nextByteOffset =
+      explicitNextByteOffset ??
+      turn.outputNextByteOffset ??
+      (turn.outputText ? encodedUtf8Bytes(turn.outputText) : loadedChars);
+    store.setTruncatedTurnOutput(sessionKey, turn.turnId, {
+      turnId: turn.turnId,
+      loadedChars,
+      nextByteOffset,
+      ...(turn.outputByteLength !== undefined
+        ? { totalBytes: turn.outputByteLength }
+        : {}),
+      ...(turn.outputTotalChars !== undefined
+        ? { totalChars: turn.outputTotalChars }
+        : {}),
+    });
+  };
+
+  const reset = () => {
+    requestGeneration += 1;
+    lastAppliedRequestSeq = 0;
+    cursor = gapBeforeSeq = 0;
+    appliedEpochId = undefined;
+    appliedStateRevision = undefined;
     knownTurnsVersion = undefined;
-    gapBeforeSeq = 0;
+    knownBaseline = undefined;
     turnsById = new Map();
-    turnOrder = [];
-    visibleRequests = [];
-    startedTurns.clear();
-    settledTurns.clear();
-    sliceStates.clear();
+    order = [];
+    pendingRequests = [];
+    turnStates.clear();
     if (store) {
-      if (sessionKey && store.clearSessionTranscript) {
+      if (sessionKey && store.clearSessionTranscript)
         store.clearSessionTranscript(sessionKey);
-      } else {
-        for (const interactionId of mirroredRequestIds.values()) {
-          store.revokeInteraction(interactionId, undefined, sessionKey);
+      else
+        for (const entry of mirroredRequests.values())
+          store.revokeInteraction(entry.interactionId, undefined, sessionKey);
+    }
+    mirroredRequests.clear();
+  };
+
+  const pruneRetainedTurnBodies = () => {
+    const pinnedId = getPinnedTurnId(scope);
+    const hasStoreRetentionCheck = Boolean(
+      store?.hasRetainedTurn && sessionKey,
+    );
+    const keepFloor = Math.max(
+      0,
+      order.length - MAX_RETAINED_ADAPTER_TURN_BODIES,
+    );
+    let activeSliceCount = 0;
+    for (let i = order.length - 1; i >= 0; i -= 1) {
+      const id = order[i]!;
+      const rec = turnsById.get(id);
+      const state = turnStates.get(id);
+      const isSettled = Boolean(
+        state?.settled ||
+        rec?.completedAt !== undefined ||
+        rec?.stopReason !== undefined,
+      );
+      if (state && isSettled && !state.settled) {
+        state.settled = true;
+      }
+      const isPinned = pinnedId !== undefined && id === pinnedId;
+      const retainedInStore = hasStoreRetentionCheck
+        ? store!.hasRetainedTurn!(sessionKey!, id)
+        : true;
+      const isLoadableTruncated = Boolean(
+        inScope(id) &&
+        retainedInStore &&
+        rec?.outputTruncated &&
+        (rec.outputTotalChars === undefined ||
+          (state?.loadedLength ?? 0) < rec.outputTotalChars),
+      );
+      const keepBody =
+        !isSettled ||
+        isPinned ||
+        isLoadableTruncated ||
+        (retainedInStore && i >= keepFloor);
+
+      if (!keepBody) {
+        if (rec && rec.outputText !== undefined) {
+          const { outputText: _dropped, ...lightweight } = rec;
+          turnsById.set(id, lightweight);
+        }
+        if (state) {
+          state.slice = null;
+          state.hydratedSegmentIds = null;
+        }
+      } else if (state?.slice) {
+        activeSliceCount += 1;
+        if (
+          activeSliceCount > MAX_RETAINED_ADAPTER_TURN_BODIES &&
+          !isPinned &&
+          !isLoadableTruncated
+        ) {
+          state.slice = null;
         }
       }
     }
-    mirroredRequestIds.clear();
   };
 
-  const syncMirroredInteractions = (
-    requests: readonly HarnessPendingRequest[],
+  const syncPendingRequests = (
+    list: readonly HarnessPendingRequest[],
+    resolvedMap?: ReadonlyMap<string, HarnessResolvedInteraction>,
   ) => {
     if (!store || !sessionKey) return;
-    const incomingIds = new Set(requests.map((request) => request.requestId));
-    for (const [requestId, interactionId] of mirroredRequestIds) {
-      if (!incomingIds.has(requestId)) {
-        store.revokeInteraction(interactionId, undefined, sessionKey);
-        mirroredRequestIds.delete(requestId);
+    const live = new Set(list.map((r) => r.requestId));
+    for (const [requestId, entry] of [...mirroredRequests.entries()]) {
+      if (!live.has(requestId)) {
+        const resolved = resolvedMap?.get(requestId);
+        if (resolved && store.settleExternalInteraction) {
+          store.settleExternalInteraction({
+            sessionKey,
+            interactionId: entry.interactionId,
+            outcome: normalizeExternalOutcome(resolved.outcome),
+            ...(resolved.selectedOptionId !== undefined
+              ? {
+                  selectedOption: {
+                    id: resolved.selectedOptionId,
+                    name:
+                      resolved.selectedOptionLabel ?? resolved.selectedOptionId,
+                  },
+                }
+              : {}),
+          });
+        } else {
+          store.revokeInteraction(entry.interactionId, undefined, sessionKey);
+        }
+        mirroredRequests.delete(requestId);
       }
     }
-    for (const request of requests) {
-      if (mirroredRequestIds.has(request.requestId)) continue;
-      const baseFields = {
-        id: request.requestId,
-        sessionId: request.sessionId,
-        ...(request.turnId ? { turnId: request.turnId } : {}),
+    for (const r of list) {
+      const signature = computePendingRequestSignature(r);
+      const existing = mirroredRequests.get(r.requestId);
+      if (existing) {
+        if (existing.signature !== signature) {
+          store.revokeInteraction(
+            existing.interactionId,
+            undefined,
+            sessionKey,
+          );
+          mirroredRequests.delete(r.requestId);
+        } else {
+          const localState = store.getInteractionState
+            ? store.getInteractionState(
+                sessionKey,
+                existing.interactionId,
+                existing.registrationId,
+              )
+            : "pending";
+          if (localState === "pending" || localState === "settled") {
+            continue;
+          }
+          mirroredRequests.delete(r.requestId);
+        }
+      }
+      const b = {
+        id: r.requestId,
+        sessionId: r.sessionId,
+        ...(r.turnId ? { turnId: r.turnId } : {}),
       };
       const interaction: PendingInteraction =
-        request.kind === "user_input"
+        r.kind === "user_input"
           ? {
-              ...baseFields,
+              ...b,
               type: "user_input",
-              title: request.title,
-              questions: request.questions ? [...request.questions] : [],
+              title: r.title,
+              questions: r.questions ? [...r.questions] : [],
             }
-          : request.kind === "elicitation"
+          : r.kind === "elicitation"
             ? {
-                ...baseFields,
+                ...b,
                 type: "elicitation",
                 mode: "form",
-                message: request.title,
-                ...(request.requestedSchema
-                  ? { requestedSchema: request.requestedSchema }
+                message: r.title,
+                ...(r.requestedSchema
+                  ? { requestedSchema: r.requestedSchema }
                   : {}),
               }
             : {
-                ...baseFields,
+                ...b,
                 type: "permission",
-                title: request.title,
-                ...(request.detailsPreview
-                  ? { description: request.detailsPreview }
+                title: r.title,
+                ...(r.detailsPreview ? { description: r.detailsPreview } : {}),
+                ...(r.locations ? { locations: [...r.locations] } : {}),
+                ...(r.requiresExplicitSelection !== undefined
+                  ? { requiresExplicitSelection: r.requiresExplicitSelection }
                   : {}),
-                ...(request.locations
-                  ? { locations: [...request.locations] }
-                  : {}),
-                ...(request.requiresExplicitSelection !== undefined
-                  ? {
-                      requiresExplicitSelection:
-                        request.requiresExplicitSelection,
-                    }
-                  : {}),
-                options: (request.options ?? []).map(
-                  (option): PermissionOptionItem => ({
-                    id: option.optionId,
-                    name: option.label,
-                    kind: option.kind,
-                  }),
-                ),
+                options: (r.options ?? []).map((o): PermissionOptionItem => ({
+                  id: o.optionId,
+                  name: o.label,
+                  kind: o.kind,
+                })),
               };
-      const registered = store.registerInteraction({ sessionKey, interaction });
-      if (registered.accepted) {
-        mirroredRequestIds.set(request.requestId, registered.interactionId);
-        onActionRequired?.(request);
+      const reg = store.registerInteraction({ sessionKey, interaction });
+      if (reg.accepted) {
+        mirroredRequests.set(r.requestId, {
+          interactionId: reg.interactionId,
+          registrationId: reg.registrationId,
+          signature,
+        });
+        onActionRequired?.(r);
       }
     }
   };
 
-  const applySessionEvent = (event: HarnessSessionEvent) => {
-    if (!store || !sessionKey || !isTurnInScope(event.turnId)) return;
-    const payload = event.payload;
-    const turnField = event.turnId ? { turnId: event.turnId } : {};
+  const makeStaleResult = (): ApplyTranscriptPageResult => ({
+    status,
+    stale: true,
+    resetTriggered: false,
+    needsReloadFromZero: false,
+    shouldContinuePolling: !destroyed && status === "live",
+    nextAfterSeq: cursor,
+    knownTurnsVersion,
+    ...(knownBaseline !== undefined ? { knownBaseline } : {}),
+    appliedEventsCount: 0,
+  });
 
-    if (payload.type === "turn_started") {
-      ensureTurnStarted(payload.turnId, payload.promptPreview);
-    } else if (
-      payload.type === "text_delta" ||
-      payload.type === "thought_delta"
-    ) {
-      store.appendMessageDelta({
-        sessionKey,
-        role: payload.type === "text_delta" ? "assistant" : "thought",
-        delta: payload.text,
-        ...turnField,
-      });
-    } else if (payload.type === "tool_call") {
-      store.upsertToolCall(sessionKey, {
-        toolCallId: payload.toolCallId,
-        ...turnField,
-        title: payload.title,
-        ...(payload.kind ? { toolKind: payload.kind } : {}),
-        status: payload.status,
-        ...(payload.locations ? { locations: payload.locations } : {}),
-        ...(payload.outputSnapshot !== undefined
-          ? { outputMode: "replace", outputText: payload.outputSnapshot }
-          : payload.outputDelta !== undefined
-            ? { outputMode: "append", outputText: payload.outputDelta }
-            : {}),
-      });
-    } else if (payload.type === "plan_updated") {
-      store.updatePlan(sessionKey, payload.entries, event.turnId);
-    } else if (payload.type === "status_note") {
-      store.addNotice(sessionKey, {
-        tone: payload.tone ?? "info",
-        text: payload.text,
-        ...turnField,
-      });
-    } else if (payload.type === "gap") {
-      store.recordGap(sessionKey, payload.omittedEvents);
-    } else if (payload.type === "turn_completed") {
-      ensureTurnStarted(payload.turnId);
-      if (payload.finalText) {
-        replaceAssistantText(payload.turnId, payload.finalText, false);
-      }
-      settleTurnInStore(payload.turnId, payload.stopReason, payload.diagnostic);
-    }
-  };
-
-  return {
+  const adapter: HarnessTranscriptAdapter = {
+    get requestGeneration() {
+      return requestGeneration;
+    },
     getSnapshot: () => ({
       sessionId,
       ...(viewToken !== undefined ? { viewToken } : {}),
       scope,
+      requestGeneration,
       status,
+      ...(appliedEpochId !== undefined ? { epochId: appliedEpochId } : {}),
+      ...(appliedStateRevision !== undefined
+        ? { stateRevision: appliedStateRevision }
+        : {}),
       cursor,
       ...(knownTurnsVersion !== undefined ? { knownTurnsVersion } : {}),
-      turns: turnOrder
-        .map((turnId) => {
-          const turn = turnsById.get(turnId);
-          if (!turn) return undefined;
-          const sliceState = sliceStates.get(turnId);
-          return sliceState
-            ? {
-                ...turn,
-                outputText: readClampedSliceTail(sliceState),
-                outputTotalChars:
-                  turn.outputTotalChars ?? sliceState.totalLength,
-                outputTruncated: Boolean(
-                  turn.outputTruncated || sliceState.truncated,
-                ),
-              }
-            : turn;
-        })
-        .filter((turn): turn is HarnessTurnRecord => turn !== undefined),
-      pendingRequests: [...visibleRequests],
+      ...(knownBaseline !== undefined ? { knownBaseline } : {}),
+      turns: order.flatMap((id) => {
+        const t = turnsById.get(id);
+        if (!t) return [];
+        const outputSlice = turnStates.get(id)?.slice ?? null;
+        if (!outputSlice) return [t];
+        const liveStoreText =
+          store?.readTurnAssistantText && sessionKey
+            ? store.readTurnAssistantText(sessionKey, id)
+            : undefined;
+        const resolvedText =
+          liveStoreText !== undefined
+            ? liveStoreText
+            : outputSlice.tail !== undefined
+              ? outputSlice.tail
+              : (t.outputText ?? "");
+        return [
+          {
+            ...t,
+            outputText: resolvedText,
+            outputTotalChars: t.outputTotalChars ?? outputSlice.length,
+            outputTruncated: Boolean(
+              t.outputTruncated || outputSlice.truncated,
+            ),
+          },
+        ];
+      }),
+      pendingRequests: [...pendingRequests],
       gapBeforeSeq,
     }),
-    getNextPollParams: () => ({
-      sessionId,
-      afterSeq: cursor,
-      ...(knownTurnsVersion !== undefined ? { knownTurnsVersion } : {}),
-    }),
-    setSession(nextSessionId, nextScope) {
-      if (
-        nextSessionId !== sessionId ||
-        (nextScope && !areAdapterScopesEqual(nextScope, scope))
-      ) {
-        sessionId = nextSessionId;
-        if (nextScope) scope = { ...nextScope };
+    getNextPollParams: () => {
+      const pinnedTurnId = getPinnedTurnId(scope);
+      const requestSeq = ++nextPollRequestSeq;
+      return {
+        sessionId,
+        scope: { ...scope },
+        ...(pinnedTurnId !== undefined ? { pinnedTurnId } : {}),
+        requestGeneration,
+        requestSeq,
+        afterSeq: cursor,
+        ...(knownTurnsVersion !== undefined ? { knownTurnsVersion } : {}),
+        ...(knownBaseline !== undefined ? { knownBaseline } : {}),
+      };
+    },
+    setSession(nextId, nextScope) {
+      if (destroyed) return;
+      const targetScope = nextScope ?? scope;
+      if (nextId !== sessionId || !sameScope(targetScope, scope)) {
+        sessionId = nextId;
+        scope = { ...targetScope };
         status = "live";
-        resetAdapterState();
+        reset();
       }
     },
-    applyTranscriptPage(page, requestedAfterSeq = cursor) {
-      status = page.status;
+    setPinnedTurnId(pinnedTurnId) {
+      if (destroyed) return;
+      const nextScope: HarnessAdapterScope =
+        pinnedTurnId !== undefined
+          ? { kind: "card", pinnedTurnId }
+          : { kind: "full" };
+      if (!sameScope(nextScope, scope)) {
+        scope = nextScope;
+        status = "live";
+        reset();
+      }
+    },
+    reset() {
+      if (destroyed) return;
+      status = "live";
+      reset();
+    },
+    destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      requestGeneration += 1;
+      lastAppliedRequestSeq = 0;
+      pendingRequests = [];
+      if (store) {
+        for (const entry of mirroredRequests.values()) {
+          store.revokeInteraction(entry.interactionId, undefined, sessionKey);
+        }
+      }
+      mirroredRequests.clear();
+      turnStates.clear();
+    },
+    async fetchPage(loader) {
+      const fn = loader ?? options.fetchPage;
+      if (!fn) {
+        throw new Error("No fetchPage loader configured");
+      }
+      const reqParams = adapter.getNextPollParams();
+      const page = await fn(reqParams);
+      return adapter.applyTranscriptPage(page, reqParams);
+    },
+    async fetchTurnOutputSlice(turnId, loader) {
+      const fn = loader ?? options.fetchTurnOutputSlice;
+      if (!fn) {
+        throw new Error("No fetchTurnOutputSlice loader configured");
+      }
+      const capturedSessionId = sessionId;
+      const capturedScope: HarnessAdapterScope = { ...scope };
+      const capturedPinnedTurnId = getPinnedTurnId(scope);
+      const capturedGeneration = requestGeneration;
+      const knownTurn = turnsById.get(turnId);
+      const state = turnStates.get(turnId);
+      const offset = state?.slice
+        ? state.slice.length
+        : (state?.loadedLength ?? knownTurn?.outputText?.length ?? 0);
+      const nextByteOffset = state?.slice
+        ? state.slice.nextByteOffset
+        : (knownTurn?.outputNextByteOffset ??
+          (knownTurn?.outputText ? encodedUtf8Bytes(knownTurn.outputText) : 0));
+      const sliceResult = await fn({
+        sessionId: capturedSessionId,
+        turnId,
+        scope: capturedScope,
+        ...(capturedPinnedTurnId !== undefined
+          ? { pinnedTurnId: capturedPinnedTurnId }
+          : {}),
+        requestGeneration: capturedGeneration,
+        offset,
+        nextByteOffset,
+      });
+      return adapter.appendTurnOutputSlice({
+        ...sliceResult,
+        turnId,
+        sessionId: capturedSessionId,
+        scope: capturedScope,
+        ...(capturedPinnedTurnId !== undefined
+          ? { pinnedTurnId: capturedPinnedTurnId }
+          : {}),
+        requestGeneration: capturedGeneration,
+      });
+    },
+    applyTranscriptPage(page, requestedAfterOrOwner) {
+      const ownerObj =
+        typeof requestedAfterOrOwner === "object" &&
+        requestedAfterOrOwner !== null
+          ? requestedAfterOrOwner
+          : undefined;
+      const explicitRequestedAfter =
+        typeof requestedAfterOrOwner === "number"
+          ? requestedAfterOrOwner
+          : ownerObj?.afterSeq;
+      const requestedAfter = explicitRequestedAfter ?? cursor;
+
+      // 1. Ownership & generation fence BEFORE touching expired status, sessionId, reset, or watermarks!
+      if (destroyed) {
+        return makeStaleResult();
+      }
+      if (ownerObj) {
+        if (
+          (ownerObj.requestGeneration !== undefined &&
+            ownerObj.requestGeneration !== requestGeneration) ||
+          (ownerObj.sessionId !== undefined &&
+            ownerObj.sessionId !== sessionId) ||
+          (ownerObj.scope !== undefined && !sameScope(ownerObj.scope, scope)) ||
+          (ownerObj.pinnedTurnId !== undefined &&
+            ownerObj.pinnedTurnId !== getPinnedTurnId(scope)) ||
+          ("pinnedTurnId" in ownerObj &&
+            ownerObj.pinnedTurnId === undefined &&
+            getPinnedTurnId(scope) !== undefined) ||
+          (ownerObj.requestSeq !== undefined &&
+            ownerObj.requestSeq < lastAppliedRequestSeq)
+        ) {
+          return makeStaleResult();
+        }
+      }
+      if (
+        page.session?.sessionId !== undefined &&
+        page.session.sessionId !== sessionId
+      ) {
+        return makeStaleResult();
+      }
+
+      const incomingEpoch =
+        page.epochId ??
+        page.baseline?.epochId ??
+        parseTurnsVersion(page.turnsVersion)?.[1];
+
       if (page.status === "expired") {
+        const staleByRevision =
+          page.stateRevision !== undefined &&
+          appliedStateRevision !== undefined &&
+          page.stateRevision < appliedStateRevision;
+        const staleByEpoch =
+          incomingEpoch !== undefined &&
+          appliedEpochId !== undefined &&
+          incomingEpoch !== appliedEpochId &&
+          explicitRequestedAfter !== undefined &&
+          explicitRequestedAfter < cursor;
+        const purgedExpiryAtCurrentCursor =
+          page.cursor === 0 &&
+          page.stateRevision === undefined &&
+          incomingEpoch === undefined &&
+          requestedAfter >= cursor;
+        const staleByCursor =
+          (explicitRequestedAfter !== undefined &&
+            explicitRequestedAfter < cursor) ||
+          (page.cursor < cursor && !purgedExpiryAtCurrentCursor);
+        if (staleByRevision || staleByEpoch || staleByCursor) {
+          return makeStaleResult();
+        }
+        if (
+          ownerObj?.requestSeq !== undefined &&
+          ownerObj.requestSeq > lastAppliedRequestSeq
+        ) {
+          lastAppliedRequestSeq = ownerObj.requestSeq;
+        }
+        status = "expired";
         if (store && sessionKey) store.setSessionPhase(sessionKey, "expired");
-        visibleRequests = [];
-        syncMirroredInteractions([]);
+        pendingRequests = [];
+        syncPendingRequests([]);
         return {
           status: "expired",
           resetTriggered: false,
@@ -1114,45 +1440,109 @@ export function createHarnessTranscriptAdapter(
           shouldContinuePolling: false,
           nextAfterSeq: cursor,
           knownTurnsVersion,
+          ...(knownBaseline !== undefined ? { knownBaseline } : {}),
           appliedEventsCount: 0,
         };
       }
 
       let resetTriggered = false;
-      if (page.session?.sessionId && page.session.sessionId !== sessionId) {
-        sessionId = page.session.sessionId;
-        resetAdapterState();
-        resetTriggered = true;
-      }
-      if (!resetTriggered && page.cursor < requestedAfterSeq) {
-        resetAdapterState();
-        resetTriggered = true;
-      }
       if (
-        !resetTriggered &&
-        knownTurnsVersion !== undefined &&
-        page.turnsVersion !== undefined &&
-        page.turnsVersion !== knownTurnsVersion
+        incomingEpoch !== undefined &&
+        appliedEpochId !== undefined &&
+        incomingEpoch !== appliedEpochId
       ) {
-        const previousVersion = parseTurnsVersion(knownTurnsVersion);
-        const nextVersion = parseTurnsVersion(page.turnsVersion);
+        reset();
+        resetTriggered = true;
+      } else if (incomingEpoch === undefined && page.cursor < requestedAfter) {
+        reset();
+        resetTriggered = true;
+      } else {
+        // Same epoch monotonic watermark gate: reject out-of-order stale responses before touching any state!
         if (
-          !previousVersion ||
-          !nextVersion ||
-          previousVersion.epoch !== nextVersion.epoch ||
-          nextVersion.turnCount < previousVersion.turnCount ||
-          (page.cursor === cursor &&
-            requestedAfterSeq > 0 &&
-            page.turnsOmitted === true)
+          page.cursor < cursor ||
+          (page.stateRevision !== undefined &&
+            appliedStateRevision !== undefined &&
+            page.stateRevision < appliedStateRevision)
         ) {
-          resetAdapterState();
-          resetTriggered = true;
+          return makeStaleResult();
+        }
+
+        if (page.baseline !== undefined && knownBaseline !== undefined) {
+          if (
+            page.baseline.epochId !== knownBaseline.epochId ||
+            page.baseline.scopeKey !== knownBaseline.scopeKey ||
+            page.baseline.turnsRevision < knownBaseline.turnsRevision
+          ) {
+            reset();
+            resetTriggered = true;
+          } else if (
+            page.turnsOmitted === true &&
+            page.baseline.turnsRevision !== knownBaseline.turnsRevision
+          ) {
+            return {
+              status: page.status,
+              resetTriggered: false,
+              needsReloadFromZero: true,
+              shouldContinuePolling: page.status === "live",
+              nextAfterSeq: 0,
+              knownTurnsVersion: undefined,
+              appliedEventsCount: 0,
+            };
+          }
+        } else if (
+          page.baseline === undefined &&
+          knownTurnsVersion !== undefined &&
+          page.turnsVersion !== undefined &&
+          page.turnsVersion !== knownTurnsVersion
+        ) {
+          const previousVersion = parseTurnsVersion(knownTurnsVersion);
+          const nextVersion = parseTurnsVersion(page.turnsVersion);
+          if (
+            !previousVersion ||
+            !nextVersion ||
+            previousVersion[1] !== nextVersion[1] ||
+            nextVersion[0] < previousVersion[0] ||
+            (page.cursor === cursor &&
+              requestedAfter > 0 &&
+              page.turnsOmitted === true)
+          ) {
+            reset();
+            resetTriggered = true;
+          }
+        }
+
+        // Reject omitted-turns page if an event ring gap skipped unrecovered events!
+        if (
+          !resetTriggered &&
+          page.turnsOmitted === true &&
+          ((knownBaseline === undefined && knownTurnsVersion === undefined) ||
+            (page.gapBeforeSeq !== undefined && page.gapBeforeSeq > cursor + 1))
+        ) {
+          return {
+            status: page.status,
+            resetTriggered: false,
+            needsReloadFromZero: true,
+            shouldContinuePolling: page.status === "live",
+            nextAfterSeq: 0,
+            knownTurnsVersion: undefined,
+            appliedEventsCount: 0,
+          };
         }
       }
 
       if (
+        !resetTriggered &&
+        ownerObj?.requestSeq !== undefined &&
+        ownerObj.requestSeq > lastAppliedRequestSeq
+      ) {
+        lastAppliedRequestSeq = ownerObj.requestSeq;
+      }
+
+      status = page.status;
+
+      if (
         resetTriggered &&
-        (requestedAfterSeq > 0 || page.turnsOmitted === true)
+        (requestedAfter > 0 || page.turnsOmitted === true)
       ) {
         return {
           status: page.status,
@@ -1165,180 +1555,698 @@ export function createHarnessTranscriptAdapter(
         };
       }
 
-      if (page.turnsVersion !== undefined) {
-        knownTurnsVersion = page.turnsVersion;
+      if (
+        ownerObj?.requestSeq !== undefined &&
+        ownerObj.requestSeq > lastAppliedRequestSeq
+      ) {
+        lastAppliedRequestSeq = ownerObj.requestSeq;
       }
+
+      if (incomingEpoch !== undefined) appliedEpochId = incomingEpoch;
+      if (
+        page.stateRevision !== undefined &&
+        (appliedStateRevision === undefined ||
+          page.stateRevision >= appliedStateRevision)
+      ) {
+        appliedStateRevision = page.stateRevision;
+      }
+      if (page.turnsVersion !== undefined)
+        knownTurnsVersion = page.turnsVersion;
+      if (page.baseline !== undefined) knownBaseline = { ...page.baseline };
       if (page.gapBeforeSeq !== undefined && page.gapBeforeSeq > gapBeforeSeq) {
-        const omittedDelta = page.gapBeforeSeq - Math.max(gapBeforeSeq, cursor);
+        const d = page.gapBeforeSeq - Math.max(gapBeforeSeq, cursor);
         gapBeforeSeq = page.gapBeforeSeq;
-        if (omittedDelta > 0 && store && sessionKey) {
-          store.recordGap(sessionKey, omittedDelta);
-        }
+        if (d > 0 && store && sessionKey) store.recordGap(sessionKey, d);
       }
 
       const newEvents = page.events
-        .filter((event) => event.seq > cursor)
+        .filter((e) => e.seq > cursor)
         .sort((a, b) => a.seq - b.seq);
-      const turnEventFlags = new Map<string, number>();
-      const recordTurnEventFlag = (turnId: string | undefined, bit: number) => {
-        if (turnId) {
-          turnEventFlags.set(turnId, (turnEventFlags.get(turnId) ?? 0) | bit);
-        }
-      };
-      for (const event of newEvents) {
-        const payload = event.payload;
-        if (payload.type === "turn_started") {
-          recordTurnEventFlag(payload.turnId, TURN_EVENT_STARTED);
-        } else if (payload.type === "turn_completed") {
-          recordTurnEventFlag(payload.turnId, TURN_EVENT_COMPLETED);
-        } else if (payload.type === "text_delta") {
-          recordTurnEventFlag(event.turnId, TURN_EVENT_TEXT_DELTA);
-        }
-      }
 
-      const previousTurnsById = turnsById;
+      const prev = turnsById;
+      const coveredSnapshotTurnIds = new Set<string>();
+      const coveredSnapshotSegments = new Set<string>();
+      const snapshotSeq = !page.turnsOmitted
+        ? (page.turnsSnapshotSeq ?? (requestedAfter === 0 ? page.cursor : 0))
+        : 0;
+
       if (!page.turnsOmitted) {
         const nextOrder: string[] = [];
-        const nextTurnsById = new Map<string, HarnessTurnRecord>();
+        const nextMap = new Map<string, HarnessTurnRecord>();
         for (const incomingTurn of page.turns) {
-          const existingTurn = previousTurnsById.get(incomingTurn.turnId);
-          const sliceState = sliceStates.get(incomingTurn.turnId);
-          if (
-            incomingTurn.outputText !== undefined &&
-            sliceState &&
-            incomingTurn.outputText.length >= sliceState.totalLength
-          ) {
-            const clamped = clampSliceTail(incomingTurn.outputText);
-            sliceState.tailText = clamped.text;
-            sliceState.truncated = clamped.truncated;
-            sliceState.totalLength = incomingTurn.outputText.length;
-          }
+          const previousTurn = prev.get(incomingTurn.turnId);
           nextOrder.push(incomingTurn.turnId);
-          let mergedRecord: HarnessTurnRecord = { ...incomingTurn };
+          let rec: HarnessTurnRecord = { ...incomingTurn };
           if (
             incomingTurn.outputText === undefined &&
-            existingTurn?.outputText !== undefined
+            previousTurn?.outputText !== undefined &&
+            !incomingTurn.segments?.length
           ) {
-            const merged: Record<string, unknown> = { ...existingTurn };
-            for (const [key, value] of Object.entries(incomingTurn)) {
-              if (value !== undefined) merged[key] = value;
-            }
-            mergedRecord = merged as unknown as HarnessTurnRecord;
+            const m: Record<string, unknown> = { ...previousTurn };
+            for (const [k, v] of Object.entries(incomingTurn))
+              if (v !== undefined) m[k] = v;
+            rec = m as unknown as HarnessTurnRecord;
           }
-          nextTurnsById.set(incomingTurn.turnId, mergedRecord);
+          nextMap.set(incomingTurn.turnId, rec);
         }
-        turnOrder = nextOrder;
-        turnsById = nextTurnsById;
-
-        if (store && sessionKey) {
-          for (const incomingTurn of page.turns) {
-            if (!isTurnInScope(incomingTurn.turnId)) continue;
-            const flags = turnEventFlags.get(incomingTurn.turnId) ?? 0;
-            let hydrateText: string | undefined;
-            if (
-              !startedTurns.has(incomingTurn.turnId) &&
-              (flags & TURN_EVENT_STARTED) === 0
-            ) {
-              ensureTurnStarted(
-                incomingTurn.turnId,
-                incomingTurn.promptText || undefined,
-              );
-              hydrateText =
-                incomingTurn.outputText ?? incomingTurn.outputPreview;
-            } else if (
-              startedTurns.has(incomingTurn.turnId) &&
-              incomingTurn.outputText !== undefined &&
-              (flags & (TURN_EVENT_COMPLETED | TURN_EVENT_TEXT_DELTA)) === 0 &&
-              incomingTurn.outputText !==
-                previousTurnsById.get(incomingTurn.turnId)?.outputText
-            ) {
-              hydrateText = incomingTurn.outputText;
-            }
-            if (hydrateText) {
-              replaceAssistantText(
-                incomingTurn.turnId,
-                hydrateText,
-                incomingTurn.completedAt === undefined,
-              );
-            }
-          }
+        order = nextOrder;
+        turnsById = nextMap;
+        const liveTurnIds = new Set(nextOrder);
+        for (const id of [...turnStates.keys()]) {
+          if (!liveTurnIds.has(id)) turnStates.delete(id);
         }
       }
 
-      let appliedEventsCount = 0;
-      for (const event of newEvents) {
-        cursor = event.seq;
-        appliedEventsCount += 1;
-        applySessionEvent(event);
+      const resolvedByRequestId = new Map<string, HarnessResolvedInteraction>();
+      for (const r of page.resolvedInteractions ?? []) {
+        resolvedByRequestId.set(r.requestId, r);
       }
-      if (page.cursor > cursor) cursor = page.cursor;
 
+      interface SnapshotSegmentHydration {
+        readonly seq: number;
+        readonly turn: HarnessTurnRecord;
+        readonly seg: HarnessTurnSegmentDescriptor;
+        readonly text: string;
+      }
+      const segmentHydrations: SnapshotSegmentHydration[] = [];
       if (!page.turnsOmitted) {
         for (const incomingTurn of page.turns) {
+          if (incomingTurn.outputText === undefined) {
+            continue;
+          }
+          const state = getOrCreateTurnState(incomingTurn.turnId);
+          const outText = incomingTurn.outputText;
+          const isTurnSettled =
+            incomingTurn.completedAt !== undefined ||
+            incomingTurn.stopReason !== undefined;
+
+          if (!store || !sessionKey) {
+            // Detached mode slice reconciliation
+            if (incomingTurn.outputTruncated) {
+              if (!(
+                state.slice &&
+                state.slice.length > outText.length &&
+                state.slice.tail !== undefined &&
+                state.slice.tail.startsWith(outText)
+              )) {
+                state.slice = null;
+                state.loadedLength = outText.length;
+                state.authoritative = false;
+              }
+            } else {
+              state.slice = null;
+              state.loadedLength = outText.length;
+              state.authoritative = true;
+            }
+            continue;
+          }
+
+          if (!inScope(incomingTurn.turnId)) {
+            continue;
+          }
+
+          if (!incomingTurn.segments?.length || !store.upsertMessageSegment) {
+            coveredSnapshotTurnIds.add(incomingTurn.turnId);
+            continue;
+          }
+
+          state.segmented = true;
+          coveredSnapshotTurnIds.add(incomingTurn.turnId);
+
+          let canPreserveLoadedSlices =
+            Boolean(incomingTurn.outputTruncated) &&
+            state.loadedLength > outText.length &&
+            Boolean(store.readMessageSegmentText);
+          if (canPreserveLoadedSlices) {
+            for (const seg of incomingTurn.segments) {
+              if (seg.charOffset >= outText.length) continue;
+              const endChar = Math.min(
+                outText.length,
+                seg.charOffset + seg.charLength,
+              );
+              const previewSegText =
+                seg.charOffset < endChar
+                  ? outText.slice(seg.charOffset, endChar)
+                  : "";
+              const existingSegText = store.readMessageSegmentText!(
+                sessionKey,
+                incomingTurn.turnId,
+                seg.segmentId,
+              );
+              if (
+                existingSegText === undefined ||
+                !existingSegText.startsWith(previewSegText)
+              ) {
+                canPreserveLoadedSlices = false;
+                break;
+              }
+            }
+          }
+
+          if (canPreserveLoadedSlices) {
+            for (const seg of incomingTurn.segments) {
+              if (seg.charOffset < state.loadedLength) {
+                coveredSnapshotSegments.add(
+                  segmentCoverageKey(incomingTurn.turnId, seg.segmentId),
+                );
+              }
+            }
+            continue;
+          }
+
+          state.slice = null;
+          const hydratedIds = (state.hydratedSegmentIds ??= new Set());
+          const incomingSegIds = new Set<string>();
+          let totalHydratedChars = 0;
+
+          for (const seg of incomingTurn.segments) {
+            incomingSegIds.add(seg.segmentId);
+            if (
+              seg.charOffset >= outText.length &&
+              incomingTurn.outputTruncated
+            ) {
+              continue;
+            }
+            const endChar = Math.min(
+              outText.length,
+              seg.charOffset + seg.charLength,
+            );
+            const segText =
+              seg.charOffset < endChar
+                ? outText.slice(seg.charOffset, endChar)
+                : "";
+            totalHydratedChars = Math.max(totalHydratedChars, endChar);
+            coveredSnapshotSegments.add(
+              segmentCoverageKey(incomingTurn.turnId, seg.segmentId),
+            );
+
+            const existingSegText = store.readMessageSegmentText?.(
+              sessionKey,
+              incomingTurn.turnId,
+              seg.segmentId,
+            );
+            const needsUpsert =
+              existingSegText !== segText ||
+              state.settled !== isTurnSettled ||
+              Boolean(
+                seg.isClosing && state.closingSegmentId !== seg.segmentId,
+              );
+            if (needsUpsert) {
+              segmentHydrations.push({
+                seq: seg.firstSeq,
+                turn: incomingTurn,
+                seg,
+                text: segText,
+              });
+            }
+            hydratedIds.add(seg.segmentId);
+          }
+
+          if (!incomingTurn.outputTruncated && store.removeMessageSegment) {
+            for (const oldSegId of [...hydratedIds]) {
+              if (!incomingSegIds.has(oldSegId)) {
+                store.removeMessageSegment(
+                  sessionKey,
+                  incomingTurn.turnId,
+                  oldSegId,
+                );
+                hydratedIds.delete(oldSegId);
+              }
+            }
+          }
+
+          state.loadedLength = totalHydratedChars;
+          state.authoritative = !incomingTurn.outputTruncated;
+          state.closingSegmentId = incomingTurn.closingSegmentId;
+        }
+        segmentHydrations.sort((a, b) => a.seq - b.seq);
+      }
+
+      const flushSegmentsThroughSeq = (
+        maxSeq: number,
+        segCursor: { index: number },
+      ) => {
+        if (!store?.upsertMessageSegment || !sessionKey) return;
+        while (
+          segCursor.index < segmentHydrations.length &&
+          segmentHydrations[segCursor.index]!.seq <= maxSeq
+        ) {
+          const h = segmentHydrations[segCursor.index++]!;
+          ensureTurnStarted(
+            h.turn.turnId,
+            h.turn.promptText || undefined,
+            Boolean(h.turn.promptText),
+            h.turn.startedAt,
+          );
+          store.upsertMessageSegment({
+            sessionKey,
+            turnId: h.turn.turnId,
+            segmentId: h.seg.segmentId,
+            role: "assistant",
+            mode: "replace",
+            text: h.text,
+            streaming:
+              h.turn.completedAt === undefined &&
+              h.turn.stopReason === undefined,
+            ...(h.seg.isClosing ? { isClosing: true } : {}),
+          });
+        }
+      };
+
+      const segHydrationCursor = { index: 0 };
+      let appliedEventsCount = 0;
+      for (const e of newEvents) {
+        if (e.payload.type !== "turn_started") {
+          flushSegmentsThroughSeq(e.seq, segHydrationCursor);
+        }
+        cursor = e.seq;
+        appliedEventsCount += 1;
+        if (e.payload.type === "action_resolved") {
+          if (!resolvedByRequestId.has(e.payload.requestId)) {
+            resolvedByRequestId.set(e.payload.requestId, {
+              requestId: e.payload.requestId,
+              ...(e.turnId !== undefined ? { turnId: e.turnId } : {}),
+              outcome: e.payload.outcome,
+            });
+          }
+        }
+        if (!store || !sessionKey || !inScope(e.turnId)) continue;
+        const p = e.payload;
+        const turnFields = e.turnId ? { turnId: e.turnId } : {};
+        if (p.type === "turn_started") {
+          ensureTurnStarted(p.turnId, p.promptPreview, false, p.startedAt);
+          flushSegmentsThroughSeq(e.seq, segHydrationCursor);
+        } else if (p.type === "message_segment") {
+          const targetTurnId = e.turnId ?? page.session?.activeTurnId;
+          if (!targetTurnId) continue;
+          ensureTurnStarted(targetTurnId);
+          const tState = getOrCreateTurnState(targetTurnId);
+          tState.segmented = true;
           if (
-            isTurnInScope(incomingTurn.turnId) &&
-            startedTurns.has(incomingTurn.turnId) &&
-            incomingTurn.completedAt !== undefined
+            p.role === "assistant" &&
+            snapshotSeq > 0 &&
+            e.seq <= snapshotSeq &&
+            coveredSnapshotSegments.has(
+              segmentCoverageKey(targetTurnId, p.segmentId),
+            )
           ) {
-            settleTurnInStore(
+            continue;
+          }
+          if (p.role === "assistant") {
+            tState.loadedLength =
+              p.mode === "replace"
+                ? p.text.length
+                : tState.loadedLength + p.text.length;
+          }
+          if (store.upsertMessageSegment) {
+            if (p.role === "assistant") {
+              (tState.hydratedSegmentIds ??= new Set()).add(p.segmentId);
+            }
+            store.upsertMessageSegment({
+              sessionKey,
+              turnId: targetTurnId,
+              segmentId: p.segmentId,
+              role: p.role,
+              mode: p.mode,
+              text: p.text,
+              streaming: !p.final,
+              ...(p.phase === "final_answer" ? { isClosing: true } : {}),
+            });
+          } else {
+            store.appendMessageDelta({
+              sessionKey,
+              role: p.role,
+              delta: p.text,
+              turnId: targetTurnId,
+            });
+          }
+        } else if (p.type === "text_delta" || p.type === "thought_delta") {
+          if (e.turnId) ensureTurnStarted(e.turnId);
+          if (
+            p.type === "text_delta" &&
+            e.turnId &&
+            snapshotSeq > 0 &&
+            e.seq <= snapshotSeq &&
+            coveredSnapshotTurnIds.has(e.turnId)
+          ) {
+            continue;
+          }
+          if (p.type === "text_delta" && e.turnId) {
+            const tState = getOrCreateTurnState(e.turnId);
+            tState.loadedLength += p.text.length;
+          }
+          store.appendMessageDelta({
+            sessionKey,
+            role: p.type === "text_delta" ? "assistant" : "thought",
+            delta: p.text,
+            ...turnFields,
+          });
+        } else if (p.type === "tool_call") {
+          if (e.turnId) ensureTurnStarted(e.turnId);
+          const fallbackCommand =
+            p.inputText ??
+            (p.title && p.title !== "tool" && p.title !== "commandExecution"
+              ? p.title
+              : undefined);
+          const fallbackPresentation: ToolPresentation | undefined =
+            p.presentation !== undefined
+              ? p.presentation
+              : p.kind === "execute" ||
+                  p.kind === "terminal" ||
+                  p.kind === "bash"
+                ? {
+                    kind: "terminal",
+                    ...(fallbackCommand ? { command: fallbackCommand } : {}),
+                  }
+                : p.kind === "read" && p.locations?.[0]
+                  ? { kind: "read", path: p.locations[0] }
+                  : undefined;
+          store.upsertToolCall(sessionKey, {
+            toolCallId: p.toolCallId,
+            ...(p.parentCallId ? { parentCallId: p.parentCallId } : {}),
+            ...turnFields,
+            title: p.title,
+            ...(p.kind ? { toolKind: p.kind } : {}),
+            status: p.status,
+            ...(p.locations ? { locations: p.locations } : {}),
+            ...(p.inputText !== undefined ? { inputText: p.inputText } : {}),
+            ...(fallbackPresentation !== undefined
+              ? { presentation: fallbackPresentation }
+              : {}),
+            ...(p.outputSnapshot !== undefined
+              ? { outputMode: "replace", outputText: p.outputSnapshot }
+              : p.outputDelta !== undefined
+                ? { outputMode: "append", outputText: p.outputDelta }
+                : {}),
+          });
+        } else if (p.type === "plan_updated") {
+          if (e.turnId) ensureTurnStarted(e.turnId);
+          store.updatePlan(sessionKey, p.entries, e.turnId);
+        } else if (p.type === "status_note") {
+          if (e.turnId) ensureTurnStarted(e.turnId);
+          store.addNotice(sessionKey, {
+            tone: p.tone ?? "info",
+            text: p.text,
+            kind: "status_note",
+            ...turnFields,
+          });
+        } else if (p.type === "steer_injected") {
+          const targetTurnId = p.turnId || e.turnId;
+          if (targetTurnId) ensureTurnStarted(targetTurnId);
+          store.addNotice(sessionKey, {
+            tone: "info",
+            text: p.messagePreview,
+            kind: "steer_injected",
+            origin: p.origin,
+            ...(targetTurnId ? { turnId: targetTurnId } : {}),
+          });
+        } else if (p.type === "action_revoked") {
+          if (e.turnId) ensureTurnStarted(e.turnId);
+          store.addNotice(sessionKey, {
+            tone: "info",
+            text: p.reason,
+            kind: "action_revoked",
+            requestId: p.requestId,
+            ...turnFields,
+          });
+        } else if (p.type === "gap")
+          store.recordGap(sessionKey, p.omittedEvents);
+        else if (p.type === "turn_completed") {
+          ensureTurnStarted(p.turnId, undefined, false, p.startedAt);
+          flushSegmentsThroughSeq(e.seq, segHydrationCursor);
+          const tState = getOrCreateTurnState(p.turnId);
+          const knownTurn = turnsById.get(p.turnId);
+          const curLen = tState.loadedLength;
+          if (!tState.segmented) {
+            if (
+              p.finalText &&
+              knownTurn?.outputText === undefined &&
+              p.finalText.length >= curLen
+            ) {
+              replaceAssistantText(p.turnId, p.finalText, false);
+              tState.loadedLength = p.finalText.length;
+            } else if (
+              p.outputPreview &&
+              hydrateOutputPreview &&
+              curLen === 0 &&
+              knownTurn?.outputText === undefined
+            ) {
+              replaceAssistantText(p.turnId, p.outputPreview, false);
+            }
+          }
+          settleTurn(p.turnId, p.stopReason, p.diagnostic, {
+            ...(p.startedAt !== undefined ? { startedAt: p.startedAt } : {}),
+            ...(p.completedAt !== undefined
+              ? { completedAt: p.completedAt }
+              : {}),
+            ...(p.deliveryUncertain !== undefined
+              ? { deliveryUncertain: p.deliveryUncertain }
+              : {}),
+            ...(p.closingSegmentId !== undefined
+              ? { closingSegmentId: p.closingSegmentId }
+              : {}),
+          });
+        }
+      }
+      flushSegmentsThroughSeq(Number.POSITIVE_INFINITY, segHydrationCursor);
+      if (page.cursor > cursor) cursor = page.cursor;
+
+      if (!page.turnsOmitted && store && sessionKey) {
+        for (const incomingTurn of page.turns) {
+          if (!inScope(incomingTurn.turnId)) continue;
+          const state = getOrCreateTurnState(incomingTurn.turnId);
+          const prevTurn = prev.get(incomingTurn.turnId);
+          if (!state.started) {
+            ensureTurnStarted(
+              incomingTurn.turnId,
+              incomingTurn.promptText || undefined,
+              Boolean(incomingTurn.promptText),
+              incomingTurn.startedAt,
+            );
+          } else {
+            if (
+              incomingTurn.promptText &&
+              (!state.userPromptFull ||
+                prevTurn?.promptText !== incomingTurn.promptText)
+            ) {
+              store.replaceTurnUserText?.({
+                sessionKey,
+                turnId: incomingTurn.turnId,
+                text: incomingTurn.promptText,
+              });
+              state.userPromptFull = true;
+            }
+            const timing = extractMeasuredTiming(incomingTurn);
+            if (
+              timing.startedAt !== undefined ||
+              incomingTurn.closingSegmentId !== undefined ||
+              incomingTurn.deliveryUncertain !== undefined
+            ) {
+              store.updateTurnMetadata?.({
+                sessionKey,
+                turnId: incomingTurn.turnId,
+                ...(timing.startedAt !== undefined
+                  ? { startedAt: timing.startedAt }
+                  : {}),
+                ...(timing.completedAt !== undefined
+                  ? { completedAt: timing.completedAt }
+                  : {}),
+                ...(incomingTurn.closingSegmentId !== undefined
+                  ? { closingSegmentId: incomingTurn.closingSegmentId }
+                  : {}),
+                ...(incomingTurn.deliveryUncertain !== undefined
+                  ? { deliveryUncertain: incomingTurn.deliveryUncertain }
+                  : {}),
+              });
+            }
+          }
+
+          if (incomingTurn.segmentsComplete === false) {
+            store.recordGap(sessionKey, 0);
+          }
+
+          const isTurnSettled =
+            incomingTurn.completedAt !== undefined ||
+            incomingTurn.stopReason !== undefined;
+
+          if (!state.segmented) {
+            if (incomingTurn.outputText !== undefined) {
+              const outText = incomingTurn.outputText;
+              const existingStoreText = store.readTurnAssistantText
+                ? store.readTurnAssistantText(sessionKey, incomingTurn.turnId)
+                : prevTurn?.outputText;
+              const hasNonEmptyChange =
+                outText.length > 0
+                  ? existingStoreText !== outText
+                  : Boolean(existingStoreText && existingStoreText.length > 0);
+              if (incomingTurn.outputTruncated) {
+                const canPreserveSlices =
+                  state.loadedLength > outText.length &&
+                  existingStoreText !== undefined &&
+                  existingStoreText.startsWith(outText);
+                if (!canPreserveSlices) {
+                  state.slice = null;
+                  if (hasNonEmptyChange) {
+                    replaceAssistantText(
+                      incomingTurn.turnId,
+                      outText,
+                      !isTurnSettled,
+                    );
+                  }
+                  state.loadedLength = outText.length;
+                  state.authoritative = false;
+                }
+              } else {
+                const snapshotIsLatest =
+                  isTurnSettled ||
+                  snapshotSeq >= cursor ||
+                  !state.authoritative;
+                if (
+                  snapshotIsLatest &&
+                  (isTurnSettled ||
+                    snapshotSeq >= cursor ||
+                    outText.length >= state.loadedLength)
+                ) {
+                  state.slice = null;
+                  if (hasNonEmptyChange) {
+                    replaceAssistantText(
+                      incomingTurn.turnId,
+                      outText,
+                      !isTurnSettled,
+                    );
+                  }
+                  state.loadedLength = outText.length;
+                  state.authoritative = true;
+                }
+              }
+            } else if (
+              state.loadedLength === 0 &&
+              hydrateOutputPreview &&
+              incomingTurn.outputPreview
+            ) {
+              replaceAssistantText(
+                incomingTurn.turnId,
+                incomingTurn.outputPreview,
+                !isTurnSettled,
+              );
+            }
+          }
+
+          if (state.slice) {
+            syncTruncatedState(
+              incomingTurn,
+              state.slice.length,
+              state.slice.nextByteOffset,
+            );
+          } else {
+            const finalLoadedChars = Math.max(
+              state.loadedLength,
+              incomingTurn.outputText?.length ?? 0,
+            );
+            syncTruncatedState(incomingTurn, finalLoadedChars);
+          }
+
+          if (state.started && isTurnSettled) {
+            settleTurn(
               incomingTurn.turnId,
               incomingTurn.stopReason,
               incomingTurn.diagnostic,
+              {
+                ...(incomingTurn.startedAt !== undefined
+                  ? { startedAt: incomingTurn.startedAt }
+                  : {}),
+                ...(incomingTurn.completedAt !== undefined
+                  ? { completedAt: incomingTurn.completedAt }
+                  : {}),
+                ...(incomingTurn.deliveryUncertain !== undefined
+                  ? { deliveryUncertain: incomingTurn.deliveryUncertain }
+                  : {}),
+                ...(incomingTurn.closingSegmentId !== undefined
+                  ? { closingSegmentId: incomingTurn.closingSegmentId }
+                  : {}),
+              },
             );
           }
         }
       }
 
-      const pinnedTurnId = scope.kind === "card" ? scope.pinnedTurnId : null;
-      visibleRequests =
-        pinnedTurnId !== null
+      pruneRetainedTurnBodies();
+
+      if (
+        store?.setCommands &&
+        sessionKey &&
+        page.commandsOmitted !== true &&
+        page.commands !== undefined
+      ) {
+        store.setCommands(sessionKey, page.commands);
+      }
+
+      const pin = scope.kind === "card" ? scope.pinnedTurnId : null;
+      pendingRequests =
+        pin !== null
           ? page.pendingRequests.filter(
-              (request) =>
-                request.turnId === undefined || request.turnId === pinnedTurnId,
+              (r) => r.turnId === undefined || r.turnId === pin,
             )
           : [...page.pendingRequests];
-      syncMirroredInteractions(visibleRequests);
+      syncPendingRequests(pendingRequests, resolvedByRequestId);
 
-      if (store && sessionKey && page.session?.state) {
-        const sessionState = page.session.state;
+      if (store && sessionKey && page.session?.canSteer !== undefined) {
+        store.setSessionCanSteer?.(sessionKey, page.session.canSteer);
+      }
+
+      const st = page.session?.state;
+      if (store && sessionKey && st) {
         store.setSessionPhase(
           sessionKey,
-          visibleRequests.length > 0
+          pendingRequests.length > 0
             ? "requires_action"
-            : sessionState === "running" || sessionState === "starting"
+            : st === "running" || st === "starting"
               ? "running"
-              : sessionState === "closing"
+              : st === "closing"
                 ? "cancelling"
-                : sessionState === "closed"
+                : st === "closed"
                   ? "closed"
-                  : sessionState === "failed"
+                  : st === "failed"
                     ? "error"
                     : "idle",
         );
       }
 
-      const isTerminal =
-        page.session?.state === "closed" || page.session?.state === "failed";
       return {
         status: page.status,
         resetTriggered,
         needsReloadFromZero: false,
-        shouldContinuePolling: page.status === "live" && !isTerminal,
+        shouldContinuePolling:
+          page.status === "live" && st !== "closed" && st !== "failed",
         nextAfterSeq: cursor,
         knownTurnsVersion,
+        ...(knownBaseline !== undefined ? { knownBaseline } : {}),
         appliedEventsCount,
       };
     },
-    appendTurnOutputSlice(params) {
-      const existingTurn = turnsById.get(params.turnId);
-      let sliceState = sliceStates.get(params.turnId);
-      const currentLength = sliceState
-        ? sliceState.totalLength
-        : (existingTurn?.outputText?.length ?? 0);
+    appendTurnOutputSlice(p) {
+      const previousTurn = turnsById.get(p.turnId);
+      const existingState = turnStates.get(p.turnId);
+      const currentLength = existingState?.slice
+        ? existingState.slice.length
+        : (existingState?.loadedLength ??
+          previousTurn?.outputText?.length ??
+          0);
+
+      // Ownership & generation check FIRST (and never materialize unknown turns at offset 0!)
       if (
-        params.offset < 0 ||
-        !Number.isSafeInteger(params.offset) ||
-        (params.offset > 0 && currentLength !== params.offset)
+        destroyed ||
+        (p.requestGeneration !== undefined &&
+          p.requestGeneration !== requestGeneration) ||
+        (p.sessionId !== undefined && p.sessionId !== sessionId) ||
+        (p.scope !== undefined && !sameScope(p.scope, scope)) ||
+        (p.pinnedTurnId !== undefined &&
+          p.pinnedTurnId !== getPinnedTurnId(scope)) ||
+        ("pinnedTurnId" in p &&
+          p.pinnedTurnId === undefined &&
+          getPinnedTurnId(scope) !== undefined) ||
+        !inScope(p.turnId) ||
+        !previousTurn
       ) {
         return {
           applied: false,
@@ -1346,74 +2254,182 @@ export function createHarnessTranscriptAdapter(
           nextOffset: currentLength,
         };
       }
-      if (!sliceState) {
-        const clamped = clampSliceTail(
-          params.offset > 0 && existingTurn?.outputText
-            ? existingTurn.outputText
-            : "",
-        );
-        sliceState = {
-          totalLength: params.offset,
-          tailText: clamped.text,
-          truncated: clamped.truncated,
+
+      if (
+        p.offset < 0 ||
+        !Number.isSafeInteger(p.offset) ||
+        (p.offset > 0 && currentLength !== p.offset)
+      ) {
+        return {
+          applied: false,
+          currentLength,
+          nextOffset: currentLength,
         };
-        sliceStates.set(params.turnId, sliceState);
       }
-      if (params.offset === 0) {
-        const clamped = clampSliceTail(params.slice);
-        sliceState.tailText = clamped.text;
-        sliceState.truncated = clamped.truncated;
-        sliceState.totalLength = params.slice.length;
-      } else {
-        sliceState.tailText += params.slice;
-        if (sliceState.tailText.length > DEFAULT_MAX_ITEM_CHARS * 2) {
-          readClampedSliceTail(sliceState);
-        }
-        sliceState.totalLength += params.slice.length;
-      }
-      const baseTurn: HarnessTurnRecord = existingTurn ?? {
-        turnId: params.turnId,
-        turnNumber: turnOrder.length + 1,
-        origin: "worker",
-        promptText: "",
-        startedAt: Date.now(),
-      };
-      const isTruncated = Boolean(
-        params.truncated ||
-        sliceState.truncated ||
-        sliceState.tailText.length > DEFAULT_MAX_ITEM_CHARS,
+      const state = getOrCreateTurnState(p.turnId);
+      const attachedInScope = Boolean(
+        (store?.appendTurnAssistantSlice || store?.upsertMessageSegment) &&
+        (store.readTurnAssistantText || store.readMessageSegmentText) &&
+        sessionKey &&
+        inScope(p.turnId),
       );
-      const updatedTurn: HarnessTurnRecord = {
-        ...baseTurn,
-        outputTotalChars: params.totalChars ?? sliceState.totalLength,
-        ...(params.truncated !== undefined || isTruncated
-          ? { outputTruncated: isTruncated }
-          : {}),
-      };
-      if (!turnsById.has(params.turnId)) turnOrder.push(params.turnId);
-      turnsById.set(params.turnId, updatedTurn);
-      if (store && sessionKey && isTurnInScope(params.turnId)) {
-        ensureTurnStarted(params.turnId, updatedTurn.promptText || undefined);
-        if (params.offset === 0 || updatedTurn.completedAt !== undefined) {
-          replaceAssistantText(
-            params.turnId,
-            readClampedSliceTail(sliceState),
-            updatedTurn.completedAt === undefined,
-          );
-        } else if (params.slice.length > 0) {
-          store.appendMessageDelta({
-            sessionKey,
-            role: "assistant",
-            delta: params.slice,
-            turnId: params.turnId,
-          });
+      let outputSlice = state.slice;
+      if (!outputSlice) {
+        const initialText =
+          p.offset > 0 && previousTurn.outputText
+            ? previousTurn.outputText
+            : "";
+        const c = attachedInScope
+          ? {
+              text: undefined,
+              truncated: initialText.length > DEFAULT_MAX_ITEM_CHARS,
+            }
+          : sliceSurrogateTail(initialText, DEFAULT_MAX_ITEM_CHARS);
+        outputSlice = {
+          length: p.offset,
+          nextByteOffset:
+            p.offset > 0
+              ? (previousTurn.outputNextByteOffset ??
+                encodedUtf8Bytes(initialText))
+              : 0,
+          tail: c.text,
+          truncated: c.truncated,
+        };
+        state.slice = outputSlice;
+      }
+      if (p.offset === 0) {
+        const c = attachedInScope
+          ? {
+              text: undefined,
+              truncated: p.slice.length > DEFAULT_MAX_ITEM_CHARS,
+            }
+          : sliceSurrogateTail(p.slice, DEFAULT_MAX_ITEM_CHARS);
+        outputSlice.tail = c.text;
+        outputSlice.truncated = c.truncated;
+        outputSlice.length = p.slice.length;
+        outputSlice.nextByteOffset =
+          p.nextByteOffset ?? (p.truncated ? encodedUtf8Bytes(p.slice) : 0);
+      } else {
+        if (attachedInScope) {
+          outputSlice.tail = undefined;
+          if (outputSlice.length + p.slice.length > DEFAULT_MAX_ITEM_CHARS) {
+            outputSlice.truncated = true;
+          }
+        } else {
+          outputSlice.tail = (outputSlice.tail ?? "") + p.slice;
+          if (outputSlice.tail.length > DEFAULT_MAX_ITEM_CHARS) {
+            clampDetachedTail(outputSlice);
+          }
         }
+        outputSlice.length += p.slice.length;
+        outputSlice.nextByteOffset =
+          p.nextByteOffset ??
+          (p.truncated
+            ? outputSlice.nextByteOffset + encodedUtf8Bytes(p.slice)
+            : outputSlice.nextByteOffset);
+      }
+      state.loadedLength = outputSlice.length;
+      const hasMoreRemote = Boolean(p.truncated);
+      if (!hasMoreRemote) {
+        state.authoritative = true;
+      }
+      const isTr = Boolean(
+        hasMoreRemote ||
+        outputSlice.truncated ||
+        (outputSlice.tail !== undefined &&
+          outputSlice.tail.length > DEFAULT_MAX_ITEM_CHARS),
+      );
+      const { outputText: prevOutText, ...baseTurn } = previousTurn;
+      const updated: HarnessTurnRecord = {
+        ...baseTurn,
+        ...(!attachedInScope && prevOutText !== undefined
+          ? { outputText: prevOutText }
+          : {}),
+        outputTotalChars: p.totalChars ?? outputSlice.length,
+        ...(p.totalBytes !== undefined
+          ? { outputByteLength: p.totalBytes }
+          : {}),
+        outputNextByteOffset: outputSlice.nextByteOffset,
+        ...(p.truncated !== undefined || isTr ? { outputTruncated: isTr } : {}),
+      };
+      turnsById.set(p.turnId, updated);
+      if (store && sessionKey && inScope(p.turnId)) {
+        ensureTurnStarted(
+          p.turnId,
+          updated.promptText || undefined,
+          Boolean(updated.promptText),
+          updated.startedAt,
+        );
+        const isStreaming =
+          updated.completedAt === undefined && updated.stopReason === undefined;
+        if (updated.segments?.length && store.upsertMessageSegment) {
+          state.segmented = true;
+          const hydratedIds = (state.hydratedSegmentIds ??= new Set());
+          const sliceStart = p.offset;
+          const sliceEnd = p.offset + p.slice.length;
+          for (const seg of updated.segments) {
+            const segEnd = seg.charOffset + seg.charLength;
+            const overlapStart = Math.max(sliceStart, seg.charOffset);
+            const overlapEnd = Math.min(sliceEnd, segEnd);
+            if (overlapEnd <= overlapStart) continue;
+            const subSlice = p.slice.slice(
+              overlapStart - sliceStart,
+              overlapEnd - sliceStart,
+            );
+            hydratedIds.add(seg.segmentId);
+            store.upsertMessageSegment({
+              sessionKey,
+              turnId: p.turnId,
+              segmentId: seg.segmentId,
+              role: "assistant",
+              mode: overlapStart === seg.charOffset ? "replace" : "append",
+              text: subSlice,
+              streaming: isStreaming && overlapEnd < segEnd,
+              ...(seg.isClosing ? { isClosing: true } : {}),
+            });
+          }
+        } else if (p.offset === 0) {
+          replaceAssistantText(
+            p.turnId,
+            sliceSurrogateTail(p.slice, DEFAULT_MAX_ITEM_CHARS).text,
+            isStreaming,
+          );
+        } else if (p.slice.length > 0) {
+          if (store.appendTurnAssistantSlice) {
+            store.appendTurnAssistantSlice({
+              sessionKey,
+              turnId: p.turnId,
+              slice: p.slice,
+              streaming: isStreaming,
+            });
+          } else if (!isStreaming) {
+            replaceAssistantText(
+              p.turnId,
+              clampDetachedTail(outputSlice),
+              false,
+            );
+          } else {
+            store.appendMessageDelta({
+              sessionKey,
+              role: "assistant",
+              delta: p.slice,
+              turnId: p.turnId,
+            });
+          }
+        }
+        syncTruncatedState(
+          updated,
+          outputSlice.length,
+          outputSlice.nextByteOffset,
+          hasMoreRemote,
+        );
       }
       return {
         applied: true,
-        currentLength: sliceState.totalLength,
-        nextOffset: sliceState.totalLength,
+        currentLength: outputSlice.length,
+        nextOffset: outputSlice.length,
       };
     },
   };
+  return adapter;
 }

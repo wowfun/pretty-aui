@@ -7,6 +7,7 @@ import { createAcpController } from "../packages/acp/dist/index.js";
 const acpRequire = createRequire(
   new URL("../packages/acp/package.json", import.meta.url),
 );
+const acpPackageVersion = acpRequire("./package.json").version;
 const { ndJsonStream } = await import(
   pathToFileURL(acpRequire.resolve("@agentclientprotocol/sdk")).href
 );
@@ -25,10 +26,10 @@ try {
   controller = createAcpController({
     protocol: 1,
     defaultSession: { cwd },
-    clientInfo: { name: "pretty-aui-live-check", version: "0.2.0-rc.1" },
+    clientInfo: { name: "pretty-aui-live-check", version: acpPackageVersion },
     connector: {
       open({ signal }) {
-        child = spawn(executable, ["acp", "--pure", "--cwd", cwd], {
+        child = spawn(executable, ["acp"], {
           cwd,
           stdio: ["pipe", "pipe", "pipe"],
         });
@@ -69,7 +70,7 @@ try {
     console.log(
       JSON.stringify(
         {
-          agent: controller.agentName,
+          agent: controller.store.getSnapshot().agentName,
           protocol: controller.protocolVersion,
           sessionId: ready.remoteSessionId,
           configOptions: ready.configOptions,
@@ -123,7 +124,7 @@ try {
     console.log(
       JSON.stringify(
         {
-          agent: controller.agentName,
+          agent: controller.store.getSnapshot().agentName,
           protocol: controller.protocolVersion,
           sessionId: ready.remoteSessionId,
           stopReason: settled.stopReason,

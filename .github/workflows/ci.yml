@@ -28,7 +28,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: pretty-aui-package
-          path: .local/package/*.tgz
+          path: |
+            .local/package/*.tgz
+            .local/package/SHA256SUMS.txt
           include-hidden-files: true
           if-no-files-found: error
 
@@ -51,7 +53,7 @@ jobs:
         with:
           name: pretty-aui-package
           path: .local/candidate
-      - name: Install and use the 5-package candidate with each package manager
+      - name: Install and use the 6-package candidate with each package manager
         shell: bash
         run: |
           bash scripts/test-installed-package.sh npm .local/candidate

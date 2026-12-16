@@ -8,7 +8,8 @@
     "types": ["node", "vitest/globals"]
   },
   "include": [
-    "packages/cli/registry/src/**/*.ts",
+    "packages/cli/registry/targets/web-dom/**/*.ts",
+    "tests/design/**/*.ts",
     "tests/core/**/*.ts",
     "tests/wikilink/**/*.ts",
     "tests/session/**/*.ts",

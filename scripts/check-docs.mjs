@@ -4,6 +4,7 @@ import { dirname, extname, resolve } from "node:path";
 const root = process.cwd();
 const documents = [
   resolve(root, "AGENTS.md"),
+  resolve(root, "DESIGN.md"),
   resolve(root, "README.md"),
   resolve(root, "README.zh-CN.md"),
   resolve(root, "THIRD_PARTY_NOTICES.md"),
@@ -68,10 +69,12 @@ async function packageMarkdownFiles(packagesDir) {
   const files = [];
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    for (const filename of ["README.md", "AGENTS.md"]) {
-      const candidate = resolve(packagesDir, entry.name, filename);
+    const pkgRoot = resolve(packagesDir, entry.name);
+    for (const filename of ["README.md", "AGENTS.md", "DESIGN.md"]) {
+      const candidate = resolve(pkgRoot, filename);
       if (await exists(candidate)) files.push(candidate);
     }
+    files.push(...(await markdownFiles(resolve(pkgRoot, "docs"))));
   }
   return files.sort();
 }

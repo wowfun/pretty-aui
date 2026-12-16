@@ -7,8 +7,24 @@ const unpackedRoot = resolve(process.argv[2]);
 const JITLESS_BANNER =
   "globalThis.__zod_globalConfig ??= {}; globalThis.__zod_globalConfig.jitless = true;";
 
+const FILE_IMPORT_GUARDS = [
+  {
+    slug: "core",
+    suffix: "/native-dialog.js",
+    forbidden: /from\s+["']\.\/(?:focus|layers|position|scrollbar)\.js["']/,
+    reason:
+      "native-dialog.js must stay independent of focus/layers/position/scrollbar",
+  },
+  {
+    slug: "session",
+    suffix: "/polling.js",
+    forbidden: /from\s+["']\.\/(?:store|composer|tools)\.js["']/,
+    reason: "polling.js must stay independent of store/composer/tools",
+  },
+];
+
 // 1. Zero-ACP / Zero-SDK / Zero-React / Zero-setAttribute("style") import-graph & CSSOM checks
-for (const slug of ["core", "wikilink", "session"]) {
+for (const slug of ["design", "core", "wikilink", "session"]) {
   const pkgDist = join(unpackedRoot, slug, "package", "dist");
   const files = await collectTextFiles(pkgDist, [".js", ".d.ts"]);
   assert(files.length > 0, `Expected built files in ${slug}/dist`);
@@ -23,7 +39,23 @@ for (const slug of ["core", "wikilink", "session"]) {
       /\.setAttribute\(\s*["']style["']/i,
       `Forbidden setAttribute("style") in ${filePath}`,
     );
-    if (slug !== "wikilink" && filePath.includes("/session/")) {
+    for (const guard of FILE_IMPORT_GUARDS) {
+      if (guard.slug === slug && filePath.endsWith(guard.suffix)) {
+        assert.doesNotMatch(
+          source,
+          guard.forbidden,
+          `${guard.reason}: ${filePath}`,
+        );
+      }
+    }
+    if (slug === "design") {
+      assert.doesNotMatch(
+        source,
+        /@pretty-aui\/(?:core|wikilink|session|acp)/,
+        `Forbidden runtime package import in design: ${filePath}`,
+      );
+    }
+    if (slug === "session") {
       assert.doesNotMatch(
         source,
         /@pretty-aui\/wikilink/,
@@ -40,9 +72,22 @@ for (const slug of ["core", "wikilink", "session"]) {
   }
 }
 
+// Verify @pretty-aui/design DTCG & normalized JSON payloads parse cleanly
+const designDist = join(unpackedRoot, "design", "package", "dist");
+for (const jsonName of [
+  "tokens.light.dtcg.json",
+  "tokens.dark.dtcg.json",
+  "tokens.resolver.json",
+  "normalized-tokens.json",
+]) {
+  const parsed = JSON.parse(await readFile(join(designDist, jsonName), "utf8"));
+  assert.equal(typeof parsed, "object");
+  assert.notEqual(parsed, null);
+}
+
 // 2. ACP package CSP jitless ordering & CSSOM check
 const acpDist = join(unpackedRoot, "acp", "package", "dist");
-for (const entryName of ["index.js", "transport.js", "http.js"]) {
+for (const entryName of ["index.js", "transport.js", "http.js", "driver.js"]) {
   const entryPath = join(acpDist, entryName);
   const source = await readFile(entryPath, "utf8");
   const firstImport = source.match(/^\s*import\s+["']([^"']+)["']/m);
@@ -63,7 +108,7 @@ for (const [filePath, source] of await collectTextFiles(acpDist, [
   );
 }
 
-// 3. CLI & Registry & Vendor bundle checks
+// 3. CLI & Multi-Target Registry & Vendor bundle checks
 const cliPkg = join(unpackedRoot, "cli", "package");
 const cliBin = await readFile(join(cliPkg, "bin", "pretty-aui.mjs"), "utf8");
 assert(
@@ -81,7 +126,7 @@ for (const [filePath, source] of await collectTextFiles(cliDist, [
   if (!filePath.includes(`${join("dist", "vendor")}`)) {
     assert.doesNotMatch(
       source,
-      /from\s+["'](?:typescript|esbuild|react)["']/,
+      /from\s+["'](?:typescript|esbuild|react|prettier)["']/,
       `Unexpected build-tool/framework import in packed CLI file ${filePath}`,
     );
   }
@@ -111,7 +156,6 @@ for (const requiredVendorFile of [
 const vendorJsFiles = await collectTextFiles(vendorDir, [".js"]);
 for (const [filePath, source] of vendorJsFiles) {
   await access(`${filePath}.map`);
-  // Every vendored JS file that either is an ACP entry or contains zod/acp code must start with jitless at byte 0
   if (
     filePath.endsWith("pretty-aui.js") ||
     filePath.endsWith("acp.js") ||
@@ -125,7 +169,6 @@ for (const [filePath, source] of vendorJsFiles) {
       `Vendored module ${filePath} does not begin with universal Zod jitless banner at byte 0`,
     );
   }
-  // Verify all relative imports inside dist/vendor resolve cleanly
   const fileUrl = pathToFileURL(filePath);
   for (const match of source.matchAll(
     /(?:from\s*|import\s*\()\s*["'](\.[^"']+)["']/g,
@@ -134,8 +177,14 @@ for (const [filePath, source] of vendorJsFiles) {
   }
 }
 
+const targetsIndex = JSON.parse(
+  await readFile(join(cliDist, "registry", "targets.json"), "utf8"),
+);
+assert.equal(targetsIndex.defaultTarget, "web-dom");
+assert(targetsIndex.targets["web-dom"]);
+
 const registryJsFiles = await collectTextFiles(
-  join(cliDist, "registry", "js"),
+  join(cliDist, "registry", "targets", "web-dom", "js"),
   [".js"],
 );
 assert(registryJsFiles.length > 0, "Expected precompiled JSDoc .js recipes");
@@ -148,7 +197,7 @@ for (const [filePath, source] of registryJsFiles) {
   }
 }
 
-console.log("Distribution & import-graph checks passed across all 5 packages.");
+console.log("Distribution & import-graph checks passed across all 6 packages.");
 
 async function collectTextFiles(directory, extensions) {
   const results = [];

@@ -71,7 +71,7 @@ const server = new WebSocketServer({
 const children = new Set();
 
 server.on("connection", (socket) => {
-  const child = spawn(executable, ["acp", "--pure", "--cwd", cwd], {
+  const child = spawn(executable, ["acp"], {
     cwd,
     env: childEnvironment,
     stdio: ["pipe", "pipe", "pipe"],

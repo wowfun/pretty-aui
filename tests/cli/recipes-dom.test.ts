@@ -35,6 +35,53 @@ function deferredLoad() {
 }
 
 describe("Canonical UI recipes DOM behavior, accessibility & teardown invariants", () => {
+  it("replaces graph mounts and restores host content after errors or truncation", () => {
+    const container = document.createElement("div");
+    container.innerHTML =
+      "<p data-graph-status>Loading</p><details data-graph-fallback></details>";
+    document.body.append(container);
+    const status = container.querySelector("p")!;
+    const fallback = container.querySelector("details")!;
+    const context = vi
+      .spyOn(HTMLCanvasElement.prototype, "getContext")
+      .mockReturnValue(null);
+    try {
+      const first = mountRelationshipGraph({
+        container,
+        payload: {
+          currentId: "a",
+          nodes: [{ id: "a", title: "A", url: "/a" }],
+          edges: [],
+        },
+      });
+      expect(container.querySelector("canvas")).not.toBeNull();
+      const broken = mountRelationshipGraph({
+        container,
+        labels: { unavailable: "Unavailable" },
+      });
+      expect(first.disposed).toBe(true);
+      expect(container.querySelector("[data-graph-stage]")).toBeNull();
+      expect(container.hasAttribute("data-graph-ready")).toBe(false);
+      expect(status.textContent).toBe("Unavailable");
+      const bounded = mountRelationshipGraph({
+        container,
+        outcome: { status: "truncated", totalNodes: 999, totalEdges: 1 },
+      });
+      expect(broken.disposed).toBe(true);
+      first.destroy();
+      expect(container.hasAttribute("data-graph-error")).toBe(false);
+      expect(container.dataset["graphReady"]).toBe("fallback");
+      bounded.destroy();
+      expect(container.hasAttribute("data-graph-bounded-fallback")).toBe(false);
+      expect(container.hasAttribute("data-graph-ready")).toBe(false);
+      expect(status.textContent).toBe("Loading");
+      expect(container.querySelector("details")).toBe(fallback);
+    } finally {
+      context.mockRestore();
+      container.remove();
+    }
+  });
+
   it("resolves the stored host preference from the document class before mounting controls", async () => {
     const root = document.documentElement;
     const attributes = [

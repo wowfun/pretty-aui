@@ -68,6 +68,7 @@ interface CachedPalette {
   readonly fontFamily: string;
 }
 
+const mounts = new WeakMap<HTMLElement, DisposeBag>();
 const docDescCounters = /* @__PURE__ */ new WeakMap<Document, number>();
 
 function nextDescriptionIdFor(doc: Document): number {
@@ -82,7 +83,9 @@ export function mountRelationshipGraph(
   const { container } = options;
   const doc = getOwnerDocument(container);
   const win = getOwnerWindow(container);
+  mounts.get(container)?.destroy();
   const bag = new DisposeBag();
+  mounts.set(container, bag);
 
   const makeInactiveResult = (
     status: "error" | "truncated",
@@ -114,8 +117,12 @@ export function mountRelationshipGraph(
   container.classList.add("aui-graph");
   container.dataset["graphMode"] = mode;
 
+  const originalStatus = container.querySelector<HTMLElement>(
+    "[data-graph-status]",
+  );
+  const statusText = originalStatus?.textContent ?? "";
   const statusEl =
-    container.querySelector<HTMLElement>("[data-graph-status]") ??
+    originalStatus ??
     (() => {
       const p = doc.createElement("p");
       p.className = "aui-graph__status";
@@ -123,6 +130,17 @@ export function mountRelationshipGraph(
       container.appendChild(p);
       return p;
     })();
+
+  bag.add(() => {
+    mounts.delete(container);
+    if (originalStatus) originalStatus.textContent = statusText;
+    else statusEl.remove();
+    delete container.dataset["graphReady"];
+    delete container.dataset["graphError"];
+    delete container.dataset["graphBoundedFallback"];
+    delete container.dataset["graphScale"];
+    delete container.dataset["graphPaused"];
+  });
 
   let outcome: ValidatedGraphOutcome;
   try {
@@ -147,18 +165,16 @@ export function mountRelationshipGraph(
     container.dataset["graphError"] = "true";
     statusEl.textContent =
       options.labels?.unavailable ??
-      "Graph unavailable. Use the linked notes list.";
+      "The interactive graph could not be loaded.";
     return makeInactiveResult("error");
   }
-
-  container.querySelector("[data-graph-stage]")?.remove();
 
   if (outcome.status === "truncated") {
     container.dataset["graphBoundedFallback"] = "true";
     container.dataset["graphReady"] = "fallback";
     statusEl.textContent = (
       options.labels?.truncated ??
-      "Graph truncated ({notes} notes, {relations} relations). Use local graphs or search."
+      "Graph too large to display. Notes {notes} · Connections {relations}"
     )
       .replace("{notes}", String(outcome.totalNodes))
       .replace("{relations}", String(outcome.totalEdges));
@@ -194,8 +210,16 @@ export function mountRelationshipGraph(
     overlay.appendChild(descEl);
   }
 
+  // A localized summary can wrap and change the available height. Measure the final layout.
+  statusEl.textContent = (
+    options.labels?.summary ?? "Notes {notes} · Connections {relations}"
+  )
+    .replace("{notes}", String(outcome.nodes.length))
+    .replace("{relations}", String(outcome.edges.length));
+
   stage.append(canvas, overlay);
   container.prepend(stage);
+  bag.add(() => stage.remove());
 
   let needsInitialLayout = stage.clientWidth === 0 || stage.clientHeight === 0;
   const width = stage.clientWidth || (mode === "compact" ? 220 : 640);
@@ -216,7 +240,8 @@ export function mountRelationshipGraph(
   const isLocal = mode !== "global";
   const linkEls: HTMLElement[] = [];
   const nodeIndexByEl = new WeakMap<Element, number>();
-  const nodeAriaTpl = options.labels?.nodeAria ?? "{title}, {count} relations";
+  const nodeAriaTpl =
+    options.labels?.nodeAria ?? "{title}, connections {count}";
   let firstLink = true;
   let hoveredIndex = -1;
   let focusedIndex = -1;
@@ -226,14 +251,18 @@ export function mountRelationshipGraph(
   for (const node of engine.nodes) {
     const isCurrentLocal = isLocal && node.id === outcome.currentId;
     const el = doc.createElement(isCurrentLocal ? "span" : "a");
-    if (isCurrentLocal) el.setAttribute("role", "img");
+    el.dataset["rovingItem"] = "";
+    if (isCurrentLocal) {
+      el.setAttribute("role", "group");
+      el.tabIndex = -1;
+    }
     el.className = "aui-graph__node-link";
     el.title = node.title;
     el.setAttribute(
       "aria-label",
       nodeAriaTpl
-        .replace("{title}", node.title)
-        .replace("{count}", String(node.degree)),
+        .replace("{count}", String(node.degree))
+        .replace("{title}", () => node.title),
     );
     if (node.id === outcome.currentId) {
       el.setAttribute("aria-current", "page");
@@ -243,7 +272,6 @@ export function mountRelationshipGraph(
       firstLink = false;
       el.href = node.url;
       el.draggable = false;
-      el.dataset["rovingItem"] = "";
     }
     nodeIndexByEl.set(el, node.index);
     linkEls.push(el);
@@ -292,7 +320,6 @@ export function mountRelationshipGraph(
   bag.add(
     createRovingFocus({
       container: overlay,
-      itemSelector: "a[data-roving-item]",
       orientation: "both",
     }),
   );
@@ -419,7 +446,7 @@ export function mountRelationshipGraph(
       "#94a3b8",
     );
     const accent = resolveCanvasColor(
-      ["--aui-graph-accent", "--aui-accent-primary"],
+      ["--aui-graph-accent", "--aui-accent-brand"],
       "#7c3aed",
       "#c4b5fd",
     );
@@ -434,7 +461,7 @@ export function mountRelationshipGraph(
       "#94a3b8",
     );
     const embed = resolveCanvasColor(
-      ["--aui-graph-embed", "--aui-status-teal"],
+      ["--aui-graph-embed"],
       "#0f766e",
       "#2dd4bf",
     );
@@ -473,6 +500,7 @@ export function mountRelationshipGraph(
   const baseScreenR = new Float32Array(nCount);
   const screenR = new Float32Array(nCount);
   const titleWidths = new Array<number>(nCount).fill(0);
+  const activeWidths: number[] = [];
   const acceptedTitles = new Uint16Array(nCount);
   const titlePriority = engine.nodes
     .map((_, i) => i)
@@ -580,6 +608,7 @@ export function mountRelationshipGraph(
         titleWidths[i] = ctx.measureText(engine.nodes[i]!.title).width;
       }
       engine.setLabelMetrics(titleWidths, activeFontSize);
+      activeWidths.length = 0;
       measuredFont = baseFont;
     }
     projectScreenGeometry(entrance);
@@ -643,8 +672,10 @@ export function mountRelationshipGraph(
       if (hasPath) ctx.stroke();
       ctx.restore();
     };
-    drawEdgePass(0, true);
-    drawEdgePass(1, true);
+    if (hoveredIndex >= 0) {
+      drawEdgePass(0, true);
+      drawEdgePass(1, true);
+    }
     drawEdgePass(0, false);
     drawEdgePass(1, false);
 
@@ -677,7 +708,7 @@ export function mountRelationshipGraph(
       ctx.restore();
     };
     drawNodePass(false);
-    drawNodePass(true);
+    if (hoveredIndex >= 0) drawNodePass(true);
 
     ctx.save();
     ctx.textBaseline = "top";
@@ -692,7 +723,9 @@ export function mountRelationshipGraph(
     ctx.font = activeFont;
     const activeWidth =
       hoveredIndex >= 0 && measuredFont
-        ? ctx.measureText(engine.nodes[hoveredIndex]!.title).width
+        ? (activeWidths[hoveredIndex] ??= ctx.measureText(
+            engine.nodes[hoveredIndex]!.title,
+          ).width)
         : 0;
     const reserve = (i: number, w: number, h: number): boolean => {
       const x = screenX[i]!;
@@ -804,9 +837,9 @@ export function mountRelationshipGraph(
   bag.add(cancelRaf);
 
   const syncScaleAttr = () => {
-    container.dataset["graphScale"] = String(
-      Math.round(engine.transform.scale * 100) / 100,
-    );
+    const scale = String(Math.round(engine.transform.scale * 100) / 100);
+    if (container.dataset["graphScale"] !== scale)
+      container.dataset["graphScale"] = scale;
   };
 
   // Pointer drag, hover, pan, and wheel zoom with real native <a> links
@@ -816,7 +849,6 @@ export function mountRelationshipGraph(
     startX: number;
     startY: number;
     moved: boolean;
-    captured: boolean;
     stageLeft: number;
     stageTop: number;
   } | null = null;
@@ -863,11 +895,6 @@ export function mountRelationshipGraph(
       const dy = sy - dragState.startY;
       if (!dragState.moved && Math.hypot(dx, dy) > 4) {
         dragState.moved = true;
-        if (dragState.nodeIndex !== -1) justDraggedNode = dragState.nodeIndex;
-        if (!dragState.captured) {
-          dragState.captured = true;
-          stage.setPointerCapture?.(ev.pointerId);
-        }
       }
       if (!dragState.moved) return;
       if (dragState.nodeIndex !== -1) {
@@ -965,13 +992,11 @@ export function mountRelationshipGraph(
     const sx = ev.clientX - rect.left;
     const sy = ev.clientY - rect.top;
     zoom = null;
+    justDraggedNode = -1;
     if (mode !== "compact" && ev.pointerType === "touch") {
       touches.set(ev.pointerId, [sx, sy]);
       if (touches.size > 1) {
-        if (dragState && dragState.nodeIndex !== -1) {
-          engine.unpinNode(dragState.nodeIndex);
-        }
-        dragState = null;
+        finishDrag(false);
         pinchDistance = pinch();
         return;
       }
@@ -984,13 +1009,20 @@ export function mountRelationshipGraph(
       (hit < 0 || hit !== engine.currentIndex || !ev.isPrimary)
     )
       return;
+    if (dragState) return;
+    // Capture the actual link so a stationary press still produces a native click.
+    const target = ev.target instanceof win.Element ? ev.target : stage;
+    try {
+      target.setPointerCapture?.(ev.pointerId);
+    } catch {
+      // A pointer can already be inactive. Window listeners also cover uncaptured releases.
+    }
     dragState = {
       pointerId: ev.pointerId,
       nodeIndex: hit,
       startX: sx,
       startY: sy,
       moved: false,
-      captured: false,
       stageLeft: rect.left,
       stageTop: rect.top,
     };
@@ -1001,24 +1033,36 @@ export function mountRelationshipGraph(
     if (dragClearTimer !== undefined) clearTimeout(dragClearTimer);
   });
 
-  const endPointer = (ev: PointerEvent) => {
-    touches.delete(ev.pointerId);
-    pinchDistance = 0;
-    if (!dragState || dragState.pointerId !== ev.pointerId) return;
+  function finishDrag(suppressClick: boolean) {
     const ended = dragState;
     dragState = null;
-    if (ended.nodeIndex !== -1 && ended.moved) {
-      if (!reduced) engine.unpinNode(ended.nodeIndex);
+    if (!ended?.moved || ended.nodeIndex === -1) return;
+    engine.unpinNode(ended.nodeIndex);
+    if (suppressClick) {
+      justDraggedNode = ended.nodeIndex;
       if (dragClearTimer !== undefined) clearTimeout(dragClearTimer);
       dragClearTimer = setTimeout(() => {
         dragClearTimer = undefined;
-        if (justDraggedNode === ended.nodeIndex) justDraggedNode = -1;
+        justDraggedNode = -1;
       }, 0);
-      draw();
     }
+    draw();
+  }
+  const endPointer = (ev: PointerEvent) => {
+    if (touches.delete(ev.pointerId)) pinchDistance = 0;
+    if (dragState?.pointerId === ev.pointerId)
+      finishDrag(ev.type === "pointerup");
   };
-  bag.listen(stage, "pointercancel", endPointer);
-  bag.listen(stage, "pointerup", endPointer);
+  bag.listen(stage, "lostpointercapture", endPointer);
+  bag.listen(win, "pointercancel", endPointer, true);
+  bag.listen(win, "pointerup", endPointer, true);
+  bag.listen(win, "blur", () => {
+    touches.clear();
+    pinchDistance = 0;
+    pointerIndex = -1;
+    finishDrag(false);
+    setHighlight(focusedIndex);
+  });
 
   // Refresh cached palette when theme attributes or system color scheme change via core's shared document hub
   const refreshTheme = () => {
@@ -1082,7 +1126,7 @@ export function mountRelationshipGraph(
   void doc.fonts?.ready.then(() => {
     if (bag.isDestroyed) return;
     measuredFont = "";
-    draw();
+    if (!activityPaused || reduced) draw();
   });
 
   bag.add(
@@ -1109,11 +1153,6 @@ export function mountRelationshipGraph(
     }),
   );
 
-  statusEl.textContent = (
-    options.labels?.summary ?? "{notes} notes and {relations} relations."
-  )
-    .replace("{notes}", String(engine.nodes.length))
-    .replace("{relations}", String(engine.edges.length));
   container.dataset["graphReady"] = "true";
   syncScaleAttr();
 
@@ -1135,9 +1174,6 @@ export function mountRelationshipGraph(
       palette = null;
       draw();
     },
-    destroy: () => {
-      container.dataset["graphDisposed"] = "true";
-      bag.destroy();
-    },
+    destroy: () => bag.destroy(),
   };
 }

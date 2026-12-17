@@ -172,9 +172,15 @@ test("a graph mounted out of view has exactly one keyboard entry when revealed",
   await expect(graph).toHaveAttribute("data-graph-ready", "true");
   await graph.evaluate((el) => el.removeAttribute("hidden"));
   await expect(graph.locator('a[tabindex="0"]')).toHaveCount(1);
-  await expect(
-    graph.getByRole("img").and(graph.locator('[aria-current="page"]')),
-  ).toHaveAccessibleName(/.+/);
+  const current = graph
+    .getByRole("group")
+    .and(graph.locator('[aria-current="page"]'));
+  await expect(current).toHaveAccessibleName(/.+/);
+  await graph.locator('a[tabindex="0"]').press("Home");
+  await expect(current).toBeFocused();
+  await expect(graph.locator('[tabindex="0"]')).toHaveCount(1);
+  await current.press("+");
+  await expect(graph).toHaveAttribute("data-graph-scale", "2");
 });
 
 test("visible graph nodes grow to their settled radii unless motion is reduced", async ({

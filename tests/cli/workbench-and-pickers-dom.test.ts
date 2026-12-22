@@ -546,6 +546,10 @@ describe("Upstream workbench-shell, workspace/directory pickers, settings-dialog
         '.aui-directory-picker__list [role="option"]',
       ),
     );
+    expect(dirOpts[0]?.querySelector(".aui-picker-name")?.textContent).toBe(
+      "..",
+    );
+    expect(dirOpts[0]?.getAttribute("aria-label")).toBe("Parent folder");
     expect(dirOpts.map((o) => o.tabIndex)).toEqual([0, -1, -1]);
     dirOpts[2]!.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
     expect(dirOpts.map((o) => o.tabIndex)).toEqual([-1, -1, 0]);

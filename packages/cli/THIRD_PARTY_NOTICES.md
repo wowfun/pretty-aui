@@ -4,7 +4,7 @@
 
 ### `jekyll-obsidian`
 
-Portions of `@pretty-aui/wikilink` (OFM syntax rules, preview allowlist sanitization, relationship graph interaction rules, and heading outline tracking) and the corresponding `pretty-aui` knowledge registry recipes are adapted from `jekyll-obsidian`:
+Portions of `@pretty-aui/wikilink` (OFM syntax rules, preview allowlist sanitization, relationship graph interaction rules, and heading outline tracking) and the corresponding `pretty-aui` knowledge and SSR search dialog (`search-dialog`) registry recipes are adapted from `jekyll-obsidian`:
 
 ```text
 MIT License

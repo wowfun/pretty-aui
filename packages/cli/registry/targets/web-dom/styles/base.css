@@ -46,6 +46,8 @@
       dialog.aui-dialog,
       .aui-hover-preview,
       .aui-graph,
+      .aui-search-panel,
+      .aui-shortcut-settings,
       .aui-disclosure,
       .aui-banner
     ) {
@@ -65,6 +67,8 @@
       .aui-dialog__body,
       .aui-drawer__body,
       .aui-hover-preview__body,
+      .aui-search-panel__results,
+      .aui-shortcut-settings__list,
       .aui-trajectory__viewport,
       pre
     ) {

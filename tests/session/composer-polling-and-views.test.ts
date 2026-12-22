@@ -3311,4 +3311,560 @@ describe("@pretty-aui/session review regressions (#01, #02, #03, #04, #13, #19, 
     adapter.reset();
     store.destroy();
   });
+
+  it("preserves chronological turn order when earlier turns have no live events (ring eviction / unsegmented history) and defers future segments across nextCursor pages", () => {
+    // 1. Exact Codex subagent ring-eviction scenario:
+    //    turn-1 was cancelled with 0 assistant output (events evicted from live ring),
+    //    turn-2 streamed >15,000 deltas leaving only gap + tail turn-2 events in page.events.
+    const store1 = createCardStore();
+    const adapter1 = createHarnessTranscriptAdapter({
+      sessionId: "s-codex-evicted",
+      scope: { kind: "full" },
+      store: store1,
+      sessionKey: store1.sessionKey,
+    });
+    adapter1.applyTranscriptPage(
+      {
+        status: "live",
+        epochId: "ep-codex",
+        stateRevision: 10,
+        cursor: 16231,
+        baseline: {
+          epochId: "ep-codex",
+          scopeKey: "full:50",
+          turnsRevision: 2,
+        },
+        turnsSnapshotSeq: 16231,
+        turns: [
+          {
+            turnId: "turn-1",
+            turnNumber: 1,
+            origin: "parent",
+            promptText: "Review slides.html source (turn 1)",
+            startedAt: 1000,
+            completedAt: 2000,
+            timingProvenance: "measured",
+            stopReason: "cancelled",
+            segments: [],
+            segmentsComplete: true,
+            outputText: "",
+          },
+          {
+            turnId: "turn-2",
+            turnNumber: 2,
+            origin: "parent",
+            promptText: "Static review only (turn 2)",
+            startedAt: 3000,
+            completedAt: 9000,
+            timingProvenance: "measured",
+            stopReason: "completed",
+            closingSegmentId: "msg-final",
+            segments: [
+              {
+                segmentId: "msg-final",
+                firstSeq: 611,
+                charOffset: 0,
+                charLength: 19,
+                byteOffset: 0,
+                byteLength: 19,
+                afterTool: true,
+                isClosing: true,
+              },
+            ],
+            segmentsComplete: true,
+            outputText: "P1-04 | Slide 04/06",
+          },
+        ],
+        events: [
+          {
+            seq: 15459,
+            timestamp: 8000,
+            payload: { type: "gap", omittedEvents: 15459, beforeSeq: 15460 },
+          },
+          {
+            seq: 16230,
+            timestamp: 8900,
+            turnId: "turn-2",
+            payload: {
+              type: "message_segment",
+              segmentId: "msg-final",
+              role: "assistant",
+              mode: "append",
+              text: "06",
+            },
+          },
+          {
+            seq: 16231,
+            timestamp: 9000,
+            turnId: "turn-2",
+            payload: {
+              type: "turn_completed",
+              turnId: "turn-2",
+              stopReason: "completed",
+              startedAt: 3000,
+              completedAt: 9000,
+              closingSegmentId: "msg-final",
+            },
+          },
+        ],
+        pendingRequests: [],
+      },
+      0,
+    );
+
+    const snap1 = store1.getSessionSnapshot();
+    expect(snap1.turns.map((t) => t.turnId)).toEqual(["turn-1", "turn-2"]);
+    expect(
+      snap1.items
+        .filter((i) => i.kind !== "gap")
+        .map((i) =>
+          i.kind === "message"
+            ? `${i.turnId}:${i.role}:${i.text}`
+            : `${i.turnId}:${i.kind}`,
+        ),
+    ).toEqual([
+      "turn-1:user:Review slides.html source (turn 1)",
+      "turn-2:user:Static review only (turn 2)",
+      "turn-2:assistant:P1-04 | Slide 04/06",
+    ]);
+    expect(projectSessionTurns(snap1).turns.map((t) => t.turnId)).toEqual([
+      "turn-1",
+      "turn-2",
+    ]);
+    adapter1.destroy();
+    store1.destroy();
+
+    // 2. Unsegmented historical turn-1 (no events) + evented live turn-2 stays strictly [turn-1, turn-2]
+    const store2 = createCardStore();
+    const adapter2 = createHarnessTranscriptAdapter({
+      sessionId: "s-unseg",
+      scope: { kind: "full" },
+      store: store2,
+      sessionKey: store2.sessionKey,
+    });
+    adapter2.applyTranscriptPage(
+      {
+        status: "live",
+        epochId: "ep-unseg",
+        stateRevision: 2,
+        cursor: 12,
+        baseline: {
+          epochId: "ep-unseg",
+          scopeKey: "full:50",
+          turnsRevision: 2,
+        },
+        turnsSnapshotSeq: 12,
+        turns: [
+          {
+            turnId: "t-hist",
+            turnNumber: 1,
+            origin: "user_side",
+            promptText: "First question",
+            startedAt: 100,
+            completedAt: 200,
+            stopReason: "completed",
+            outputText: "First answer",
+          },
+          {
+            turnId: "t-live",
+            turnNumber: 2,
+            origin: "user_side",
+            promptText: "Second question",
+            startedAt: 300,
+            outputText: "",
+          },
+        ],
+        events: [
+          {
+            seq: 10,
+            timestamp: 300,
+            turnId: "t-live",
+            payload: {
+              type: "turn_started",
+              turnId: "t-live",
+              promptPreview: "Second question",
+              startedAt: 300,
+            },
+          },
+          {
+            seq: 11,
+            timestamp: 310,
+            turnId: "t-live",
+            payload: {
+              type: "tool_call",
+              toolCallId: "tc-live",
+              title: "rg foo",
+              kind: "search",
+              status: "completed",
+            },
+          },
+        ],
+        pendingRequests: [],
+      },
+      0,
+    );
+    const snap2 = store2.getSessionSnapshot();
+    expect(snap2.turns.map((t) => t.turnId)).toEqual(["t-hist", "t-live"]);
+    expect(
+      snap2.items.map((i) =>
+        i.kind === "gap"
+          ? "gap"
+          : i.kind === "message"
+            ? `${i.turnId}:${i.role}:${i.text}`
+            : `${i.turnId}:${i.kind}`,
+      ),
+    ).toEqual([
+      "t-hist:user:First question",
+      "t-hist:assistant:First answer",
+      "t-live:user:Second question",
+      "t-live:tool",
+    ]);
+    adapter2.destroy();
+    store2.destroy();
+
+    // 3. Paginated nextCursor defers turn-2 closing segment (firstSeq: 15) until page 2 reaches seq >= 15
+    const store3 = createCardStore();
+    const adapter3 = createHarnessTranscriptAdapter({
+      sessionId: "s-paged",
+      scope: { kind: "full" },
+      store: store3,
+      sessionKey: store3.sessionKey,
+    });
+    adapter3.applyTranscriptPage(
+      {
+        status: "retained",
+        epochId: "ep-paged",
+        stateRevision: 1,
+        cursor: 5,
+        nextCursor: 5,
+        baseline: {
+          epochId: "ep-paged",
+          scopeKey: "full:50",
+          turnsRevision: 2,
+        },
+        turnsSnapshotSeq: 20,
+        turns: [
+          {
+            turnId: "t1",
+            turnNumber: 1,
+            origin: "parent",
+            promptText: "Turn 1",
+            startedAt: 100,
+            completedAt: 200,
+            stopReason: "cancelled",
+            segments: [],
+            segmentsComplete: true,
+            outputText: "",
+          },
+          {
+            turnId: "t2",
+            turnNumber: 2,
+            origin: "parent",
+            promptText: "Turn 2",
+            startedAt: 300,
+            completedAt: 600,
+            stopReason: "completed",
+            closingSegmentId: "seg-close",
+            segments: [
+              {
+                segmentId: "seg-close",
+                firstSeq: 15,
+                charOffset: 0,
+                charLength: 10,
+                byteOffset: 0,
+                byteLength: 10,
+                afterTool: true,
+                isClosing: true,
+              },
+            ],
+            segmentsComplete: true,
+            outputText: "Final text",
+          },
+        ],
+        events: [
+          {
+            seq: 1,
+            timestamp: 100,
+            turnId: "t1",
+            payload: { type: "turn_started", turnId: "t1", startedAt: 100 },
+          },
+          {
+            seq: 5,
+            timestamp: 200,
+            turnId: "t1",
+            payload: {
+              type: "turn_completed",
+              turnId: "t1",
+              stopReason: "cancelled",
+              startedAt: 100,
+              completedAt: 200,
+            },
+          },
+        ],
+        pendingRequests: [],
+      },
+      0,
+    );
+    adapter3.applyTranscriptPage(
+      {
+        status: "retained",
+        epochId: "ep-paged",
+        stateRevision: 1,
+        cursor: 20,
+        baseline: {
+          epochId: "ep-paged",
+          scopeKey: "full:50",
+          turnsRevision: 2,
+        },
+        turnsOmitted: true,
+        turns: [],
+        events: [
+          {
+            seq: 11,
+            timestamp: 300,
+            turnId: "t2",
+            payload: { type: "turn_started", turnId: "t2", startedAt: 300 },
+          },
+          {
+            seq: 12,
+            timestamp: 400,
+            turnId: "t2",
+            payload: {
+              type: "tool_call",
+              toolCallId: "tc-2",
+              title: "cat slides.html",
+              kind: "read",
+              status: "completed",
+            },
+          },
+          {
+            seq: 20,
+            timestamp: 600,
+            turnId: "t2",
+            payload: {
+              type: "turn_completed",
+              turnId: "t2",
+              stopReason: "completed",
+              startedAt: 300,
+              completedAt: 600,
+              closingSegmentId: "seg-close",
+            },
+          },
+        ],
+        pendingRequests: [],
+      },
+      5,
+    );
+    const snap3 = store3.getSessionSnapshot();
+    expect(snap3.turns.map((t) => t.turnId)).toEqual(["t1", "t2"]);
+    expect(
+      snap3.items.map((i) =>
+        i.kind === "gap"
+          ? "gap"
+          : i.kind === "message"
+            ? `${i.turnId}:${i.role}:${i.text}`
+            : `${i.turnId}:${i.kind}`,
+      ),
+    ).toEqual([
+      "t1:user:Turn 1",
+      "t2:user:Turn 2",
+      "t2:tool",
+      "t2:assistant:Final text",
+    ]);
+    adapter3.destroy();
+    store3.destroy();
+  });
+
+  it("preserves seq-major interleaving across parent/worker turns (C3) and settles started turns after nextCursor gap pages (C4)", () => {
+    // C3: Parent turn (turnIndex 0, closing segment firstSeq 7) + Worker turn (turnIndex 1, segment firstSeq 5, tool_call seq 6)
+    const storeC3 = createCardStore({ sessionKey: "sess-c3" });
+    const adapterC3 = createHarnessTranscriptAdapter({
+      sessionId: "sess-c3",
+      store: storeC3,
+      sessionKey: storeC3.sessionKey,
+    });
+    adapterC3.applyTranscriptPage(
+      {
+        status: "live",
+        epochId: "ep-c3",
+        stateRevision: 1,
+        cursor: 7,
+        turnsSnapshotSeq: 7,
+        turns: [
+          {
+            turnId: "parent",
+            turnNumber: 1,
+            origin: "parent",
+            promptText: "",
+            startedAt: 100,
+            completedAt: 400,
+            stopReason: "completed",
+            outputText: "Parent answer",
+            segments: [
+              {
+                segmentId: "p-seg",
+                charOffset: 0,
+                charLength: "Parent answer".length,
+                byteOffset: 0,
+                byteLength: "Parent answer".length,
+                firstSeq: 7,
+                isClosing: true,
+              },
+            ],
+            closingSegmentId: "p-seg",
+          },
+          {
+            turnId: "worker",
+            turnNumber: 2,
+            origin: "parent",
+            promptText: "",
+            startedAt: 200,
+            completedAt: 350,
+            stopReason: "completed",
+            outputText: "Worker note",
+            segments: [
+              {
+                segmentId: "w-seg",
+                charOffset: 0,
+                charLength: "Worker note".length,
+                byteOffset: 0,
+                byteLength: "Worker note".length,
+                firstSeq: 5,
+              },
+            ],
+          },
+        ],
+        events: [
+          {
+            seq: 6,
+            timestamp: 250,
+            turnId: "worker",
+            payload: {
+              type: "tool_call",
+              toolCallId: "tc-w1",
+              title: "worker tool",
+              kind: "read",
+              status: "completed",
+            },
+          },
+        ],
+        pendingRequests: [],
+      },
+      0,
+    );
+    const snapC3 = storeC3.getSessionSnapshot();
+    expect(
+      snapC3.items.map((i) =>
+        i.kind === "message"
+          ? `${i.turnId}:${i.role}:${i.text}`
+          : i.kind === "tool"
+            ? `${i.turnId}:tool`
+            : i.kind,
+      ),
+    ).toEqual([
+      "worker:assistant:Worker note",
+      "worker:tool",
+      "parent:assistant:Parent answer",
+    ]);
+    adapterC3.destroy();
+    storeC3.destroy();
+
+    // C4: Page 1 has nextCursor and starts turn T (already completed in snapshot); Page 2 has gap swallowing turn_completed
+    const storeC4 = createCardStore({ sessionKey: "sess-c4" });
+    const adapterC4 = createHarnessTranscriptAdapter({
+      sessionId: "sess-c4",
+      store: storeC4,
+      sessionKey: storeC4.sessionKey,
+    });
+    adapterC4.applyTranscriptPage(
+      {
+        status: "live",
+        epochId: "ep-c4",
+        stateRevision: 1,
+        cursor: 10,
+        nextCursor: 10,
+        baseline: {
+          epochId: "ep-c4",
+          scopeKey: "full:50",
+          turnsRevision: 1,
+        },
+        turnsSnapshotSeq: 20,
+        turns: [
+          {
+            turnId: "t-c4",
+            turnNumber: 1,
+            origin: "parent",
+            promptText: "Run check",
+            startedAt: 100,
+            completedAt: 500,
+            stopReason: "completed",
+            outputText: "All green",
+            segments: [
+              {
+                segmentId: "seg-1",
+                charOffset: 0,
+                charLength: "All green".length,
+                byteOffset: 0,
+                byteLength: "All green".length,
+                firstSeq: 8,
+                isClosing: true,
+              },
+            ],
+            closingSegmentId: "seg-1",
+          },
+        ],
+        events: [
+          {
+            seq: 1,
+            timestamp: 100,
+            turnId: "t-c4",
+            payload: {
+              type: "turn_started",
+              turnId: "t-c4",
+              promptPreview: "Run check",
+              startedAt: 100,
+            },
+          },
+        ],
+        pendingRequests: [],
+      },
+      0,
+    );
+    // Final page: gap swallowed turn_completed; turnsOmitted = true -> deferred turn T MUST still settle to completed!
+    const page2C4 = adapterC4.applyTranscriptPage(
+      {
+        status: "live",
+        epochId: "ep-c4",
+        stateRevision: 1,
+        cursor: 20,
+        baseline: {
+          epochId: "ep-c4",
+          scopeKey: "full:50",
+          turnsRevision: 1,
+        },
+        turnsOmitted: true,
+        turns: [],
+        events: [
+          {
+            seq: 20,
+            timestamp: 500,
+            payload: {
+              type: "gap",
+              beforeSeq: 20,
+              omittedEvents: 5,
+            },
+          },
+        ],
+        pendingRequests: [],
+      },
+      10,
+    );
+    expect(page2C4.needsReloadFromZero).toBe(false);
+    const snapC4 = storeC4.getSessionSnapshot();
+    expect(snapC4.turns.find((t) => t.turnId === "t-c4")?.status).toBe(
+      "completed",
+    );
+    adapterC4.destroy();
+    storeC4.destroy();
+  });
 });

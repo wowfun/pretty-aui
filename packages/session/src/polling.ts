@@ -489,6 +489,7 @@ export interface HarnessTranscriptPage {
     readonly canSteer?: boolean;
   };
   readonly cursor: number;
+  readonly nextCursor?: number;
   readonly gapBeforeSeq?: number;
   readonly events: readonly HarnessSessionEvent[];
   readonly turns: readonly HarnessTurnRecord[];
@@ -760,6 +761,18 @@ export function createHarnessTranscriptAdapter(
   let turnsById = new Map<string, HarnessTurnRecord>();
   let order: string[] = [];
   let pendingRequests: HarnessPendingRequest[] = [];
+  interface SnapshotSegmentHydration {
+    readonly turnIndex: number;
+    readonly seq: number;
+    readonly turn: HarnessTurnRecord;
+    readonly seg: HarnessTurnSegmentDescriptor;
+    readonly text: string;
+  }
+  let pendingSegmentHydrations: SnapshotSegmentHydration[] = [];
+  let pendingDeferredTurns: HarnessTurnRecord[] = [];
+  let pendingSnapshotSeq = 0;
+  let pendingCoveredSnapshotTurnIds = new Set<string>();
+  let pendingCoveredSnapshotSegments = new Set<string>();
   const mirroredRequests = new Map<string, MirroredRequestEntry>();
   const turnStates = new Map<string, TurnSyncState>();
 
@@ -1015,6 +1028,11 @@ export function createHarnessTranscriptAdapter(
     turnsById = new Map();
     order = [];
     pendingRequests = [];
+    pendingSegmentHydrations = [];
+    pendingDeferredTurns = [];
+    pendingSnapshotSeq = 0;
+    pendingCoveredSnapshotTurnIds = new Set();
+    pendingCoveredSnapshotSegments = new Set();
     turnStates.clear();
     if (store) {
       if (sessionKey && store.clearSessionTranscript)
@@ -1035,6 +1053,13 @@ export function createHarnessTranscriptAdapter(
       0,
       order.length - MAX_RETAINED_ADAPTER_TURN_BODIES,
     );
+    const pendingHydrationTurnIds =
+      pendingDeferredTurns.length > 0 || pendingSegmentHydrations.length > 0
+        ? new Set<string>([
+            ...pendingDeferredTurns.map((t) => t.turnId),
+            ...pendingSegmentHydrations.map((h) => h.turn.turnId),
+          ])
+        : null;
     let activeSliceCount = 0;
     for (let i = order.length - 1; i >= 0; i -= 1) {
       const id = order[i]!;
@@ -1045,9 +1070,6 @@ export function createHarnessTranscriptAdapter(
         rec?.completedAt !== undefined ||
         rec?.stopReason !== undefined,
       );
-      if (state && isSettled && !state.settled) {
-        state.settled = true;
-      }
       const isPinned = pinnedId !== undefined && id === pinnedId;
       const retainedInStore = hasStoreRetentionCheck
         ? store!.hasRetainedTurn!(sessionKey!, id)
@@ -1061,6 +1083,7 @@ export function createHarnessTranscriptAdapter(
       );
       const keepBody =
         !isSettled ||
+        Boolean(pendingHydrationTurnIds?.has(id)) ||
         isPinned ||
         isLoadableTruncated ||
         (retainedInStore && i >= keepFloor);
@@ -1304,6 +1327,11 @@ export function createHarnessTranscriptAdapter(
       }
       mirroredRequests.clear();
       turnStates.clear();
+      pendingSegmentHydrations = [];
+      pendingDeferredTurns = [];
+      pendingSnapshotSeq = 0;
+      pendingCoveredSnapshotTurnIds.clear();
+      pendingCoveredSnapshotSegments.clear();
     },
     async fetchPage(loader) {
       const fn = loader ?? options.fetchPage;
@@ -1584,13 +1612,30 @@ export function createHarnessTranscriptAdapter(
         .sort((a, b) => a.seq - b.seq);
 
       const prev = turnsById;
-      const coveredSnapshotTurnIds = new Set<string>();
-      const coveredSnapshotSegments = new Set<string>();
+      const coveredSnapshotTurnIds = page.turnsOmitted
+        ? new Set(pendingCoveredSnapshotTurnIds)
+        : new Set<string>();
+      const coveredSnapshotSegments = page.turnsOmitted
+        ? new Set(pendingCoveredSnapshotSegments)
+        : new Set<string>();
       const snapshotSeq = !page.turnsOmitted
         ? (page.turnsSnapshotSeq ?? (requestedAfter === 0 ? page.cursor : 0))
-        : 0;
+        : pendingSnapshotSeq;
+
+      const turnOrderList: readonly HarnessTurnRecord[] = !page.turnsOmitted
+        ? page.turns
+        : pendingDeferredTurns;
+      const turnIndexById = new Map<string, number>();
+      for (let i = 0; i < turnOrderList.length; i += 1) {
+        turnIndexById.set(turnOrderList[i]!.turnId, i);
+      }
 
       if (!page.turnsOmitted) {
+        pendingSegmentHydrations = [];
+        pendingDeferredTurns = [];
+        pendingSnapshotSeq = 0;
+        pendingCoveredSnapshotTurnIds.clear();
+        pendingCoveredSnapshotSegments.clear();
         const nextOrder: string[] = [];
         const nextMap = new Map<string, HarnessTurnRecord>();
         for (const incomingTurn of page.turns) {
@@ -1622,15 +1667,15 @@ export function createHarnessTranscriptAdapter(
         resolvedByRequestId.set(r.requestId, r);
       }
 
-      interface SnapshotSegmentHydration {
-        readonly seq: number;
-        readonly turn: HarnessTurnRecord;
-        readonly seg: HarnessTurnSegmentDescriptor;
-        readonly text: string;
+      const segmentHydrations: SnapshotSegmentHydration[] = page.turnsOmitted
+        ? [...pendingSegmentHydrations]
+        : [];
+      if (page.turnsOmitted) {
+        pendingSegmentHydrations = [];
       }
-      const segmentHydrations: SnapshotSegmentHydration[] = [];
       if (!page.turnsOmitted) {
-        for (const incomingTurn of page.turns) {
+        for (let turnIdx = 0; turnIdx < page.turns.length; turnIdx += 1) {
+          const incomingTurn = page.turns[turnIdx]!;
           if (incomingTurn.outputText === undefined) {
             continue;
           }
@@ -1753,6 +1798,7 @@ export function createHarnessTranscriptAdapter(
               );
             if (needsUpsert) {
               segmentHydrations.push({
+                turnIndex: turnIdx,
                 seq: seg.firstSeq,
                 turn: incomingTurn,
                 seg,
@@ -1779,8 +1825,258 @@ export function createHarnessTranscriptAdapter(
           state.authoritative = !incomingTurn.outputTruncated;
           state.closingSegmentId = incomingTurn.closingSegmentId;
         }
-        segmentHydrations.sort((a, b) => a.seq - b.seq);
+        segmentHydrations.sort(
+          (a, b) => a.seq - b.seq || a.turnIndex - b.turnIndex,
+        );
       }
+
+      const lastEventIdxByTurn = new Map<string, number>();
+      for (let i = 0; i < newEvents.length; i += 1) {
+        const ev = newEvents[i]!;
+        const evTurnId =
+          ev.turnId ??
+          (ev.payload.type === "turn_started" ||
+          ev.payload.type === "turn_completed" ||
+          ev.payload.type === "steer_injected"
+            ? ev.payload.turnId
+            : undefined);
+        if (evTurnId) lastEventIdxByTurn.set(evTurnId, i);
+      }
+
+      const hydrateTurnFromSnapshot = (
+        incomingTurn: HarnessTurnRecord,
+        allowSettle: boolean,
+      ): void => {
+        if (!store || !sessionKey || !inScope(incomingTurn.turnId)) return;
+        const state = getOrCreateTurnState(incomingTurn.turnId);
+        const prevTurn = prev.get(incomingTurn.turnId);
+        if (!state.started) {
+          ensureTurnStarted(
+            incomingTurn.turnId,
+            incomingTurn.promptText || undefined,
+            Boolean(incomingTurn.promptText),
+            incomingTurn.startedAt,
+          );
+        } else {
+          if (
+            incomingTurn.promptText &&
+            (!state.userPromptFull ||
+              prevTurn?.promptText !== incomingTurn.promptText)
+          ) {
+            store.replaceTurnUserText?.({
+              sessionKey,
+              turnId: incomingTurn.turnId,
+              text: incomingTurn.promptText,
+            });
+            state.userPromptFull = true;
+          }
+          const timing = extractMeasuredTiming(incomingTurn);
+          if (
+            timing.startedAt !== undefined ||
+            incomingTurn.closingSegmentId !== undefined ||
+            incomingTurn.deliveryUncertain !== undefined
+          ) {
+            store.updateTurnMetadata?.({
+              sessionKey,
+              turnId: incomingTurn.turnId,
+              ...(timing.startedAt !== undefined
+                ? { startedAt: timing.startedAt }
+                : {}),
+              ...(timing.completedAt !== undefined
+                ? { completedAt: timing.completedAt }
+                : {}),
+              ...(incomingTurn.closingSegmentId !== undefined
+                ? { closingSegmentId: incomingTurn.closingSegmentId }
+                : {}),
+              ...(incomingTurn.deliveryUncertain !== undefined
+                ? { deliveryUncertain: incomingTurn.deliveryUncertain }
+                : {}),
+            });
+          }
+        }
+
+        if (incomingTurn.segmentsComplete === false) {
+          store.recordGap(sessionKey, 0);
+        }
+
+        const isTurnSettled =
+          incomingTurn.completedAt !== undefined ||
+          incomingTurn.stopReason !== undefined;
+
+        if (!state.segmented) {
+          if (incomingTurn.outputText !== undefined) {
+            const outText = incomingTurn.outputText;
+            const existingStoreText = store.readTurnAssistantText
+              ? store.readTurnAssistantText(sessionKey, incomingTurn.turnId)
+              : prevTurn?.outputText;
+            const hasNonEmptyChange =
+              outText.length > 0
+                ? existingStoreText !== outText
+                : Boolean(existingStoreText && existingStoreText.length > 0);
+            if (incomingTurn.outputTruncated) {
+              const canPreserveSlices =
+                state.loadedLength > outText.length &&
+                existingStoreText !== undefined &&
+                existingStoreText.startsWith(outText);
+              if (!canPreserveSlices) {
+                state.slice = null;
+                if (hasNonEmptyChange) {
+                  replaceAssistantText(
+                    incomingTurn.turnId,
+                    outText,
+                    !isTurnSettled,
+                  );
+                }
+                state.loadedLength = outText.length;
+                state.authoritative = false;
+              }
+            } else {
+              const snapshotIsLatest =
+                isTurnSettled || snapshotSeq >= cursor || !state.authoritative;
+              if (
+                snapshotIsLatest &&
+                (isTurnSettled ||
+                  snapshotSeq >= cursor ||
+                  outText.length >= state.loadedLength)
+              ) {
+                state.slice = null;
+                if (hasNonEmptyChange) {
+                  replaceAssistantText(
+                    incomingTurn.turnId,
+                    outText,
+                    !isTurnSettled,
+                  );
+                }
+                state.loadedLength = outText.length;
+                state.authoritative = true;
+              }
+            }
+          } else if (
+            state.loadedLength === 0 &&
+            hydrateOutputPreview &&
+            incomingTurn.outputPreview
+          ) {
+            replaceAssistantText(
+              incomingTurn.turnId,
+              incomingTurn.outputPreview,
+              !isTurnSettled,
+            );
+          }
+        }
+
+        if (state.slice) {
+          syncTruncatedState(
+            incomingTurn,
+            state.slice.length,
+            state.slice.nextByteOffset,
+          );
+        } else {
+          const finalLoadedChars = Math.max(
+            state.loadedLength,
+            incomingTurn.outputText?.length ?? 0,
+          );
+          syncTruncatedState(incomingTurn, finalLoadedChars);
+        }
+
+        if (allowSettle && state.started && isTurnSettled) {
+          settleTurn(
+            incomingTurn.turnId,
+            incomingTurn.stopReason,
+            incomingTurn.diagnostic,
+            {
+              ...(incomingTurn.startedAt !== undefined
+                ? { startedAt: incomingTurn.startedAt }
+                : {}),
+              ...(incomingTurn.completedAt !== undefined
+                ? { completedAt: incomingTurn.completedAt }
+                : {}),
+              ...(incomingTurn.deliveryUncertain !== undefined
+                ? { deliveryUncertain: incomingTurn.deliveryUncertain }
+                : {}),
+              ...(incomingTurn.closingSegmentId !== undefined
+                ? { closingSegmentId: incomingTurn.closingSegmentId }
+                : {}),
+            },
+          );
+        }
+      };
+
+      const hasMoreEventPages = page.nextCursor !== undefined;
+      const segHydrationCursor = { index: 0 };
+      const flushedSegmentHydrations = new Set<SnapshotSegmentHydration>();
+      const segmentHydrationsByTurnId = new Map<
+        string,
+        SnapshotSegmentHydration[]
+      >();
+      for (const h of segmentHydrations) {
+        const list = segmentHydrationsByTurnId.get(h.turn.turnId);
+        if (list) list.push(h);
+        else segmentHydrationsByTurnId.set(h.turn.turnId, [h]);
+      }
+      let nextChronologicalTurnIdx = 0;
+      let currentEventIdx = 0;
+
+      const emitSegmentHydration = (h: SnapshotSegmentHydration): void => {
+        if (!store?.upsertMessageSegment || !sessionKey) return;
+        flushedSegmentHydrations.add(h);
+        ensureTurnStarted(
+          h.turn.turnId,
+          h.turn.promptText || undefined,
+          Boolean(h.turn.promptText),
+          h.turn.startedAt,
+        );
+        store.upsertMessageSegment({
+          sessionKey,
+          turnId: h.turn.turnId,
+          segmentId: h.seg.segmentId,
+          role: "assistant",
+          mode: "replace",
+          text: h.text,
+          streaming:
+            h.turn.completedAt === undefined && h.turn.stopReason === undefined,
+          ...(h.seg.isClosing ? { isClosing: true } : {}),
+        });
+      };
+
+      const ensurePriorTurnsMaterialized = (
+        targetTurnId?: string,
+        targetSeq = Number.POSITIVE_INFINITY,
+      ): void => {
+        if (!store || !sessionKey || !targetTurnId) return;
+        const targetIdx = turnIndexById.get(targetTurnId);
+        if (targetIdx === undefined) return;
+        while (nextChronologicalTurnIdx < targetIdx) {
+          const priorTurn = turnOrderList[nextChronologicalTurnIdx]!;
+          nextChronologicalTurnIdx += 1;
+          if (!inScope(priorTurn.turnId)) continue;
+          const hasRemainingEvents =
+            (lastEventIdxByTurn.get(priorTurn.turnId) ?? -1) >= currentEventIdx;
+          const priorHydrations = segmentHydrationsByTurnId.get(
+            priorTurn.turnId,
+          );
+          let hasLaterUnflushedSegment = false;
+          if (priorHydrations) {
+            for (const h of priorHydrations) {
+              if (flushedSegmentHydrations.has(h)) continue;
+              if (h.seq <= targetSeq) {
+                emitSegmentHydration(h);
+              } else {
+                hasLaterUnflushedSegment = true;
+              }
+            }
+          }
+          if (!hasRemainingEvents && !hasLaterUnflushedSegment) {
+            hydrateTurnFromSnapshot(priorTurn, !hasMoreEventPages);
+          } else {
+            ensureTurnStarted(
+              priorTurn.turnId,
+              priorTurn.promptText || undefined,
+              Boolean(priorTurn.promptText),
+              priorTurn.startedAt,
+            );
+          }
+        }
+      };
 
       const flushSegmentsThroughSeq = (
         maxSeq: number,
@@ -1792,30 +2088,17 @@ export function createHarnessTranscriptAdapter(
           segmentHydrations[segCursor.index]!.seq <= maxSeq
         ) {
           const h = segmentHydrations[segCursor.index++]!;
-          ensureTurnStarted(
-            h.turn.turnId,
-            h.turn.promptText || undefined,
-            Boolean(h.turn.promptText),
-            h.turn.startedAt,
-          );
-          store.upsertMessageSegment({
-            sessionKey,
-            turnId: h.turn.turnId,
-            segmentId: h.seg.segmentId,
-            role: "assistant",
-            mode: "replace",
-            text: h.text,
-            streaming:
-              h.turn.completedAt === undefined &&
-              h.turn.stopReason === undefined,
-            ...(h.seg.isClosing ? { isClosing: true } : {}),
-          });
+          if (flushedSegmentHydrations.has(h)) continue;
+          ensurePriorTurnsMaterialized(h.turn.turnId, h.seq);
+          if (flushedSegmentHydrations.has(h)) continue;
+          emitSegmentHydration(h);
         }
       };
 
-      const segHydrationCursor = { index: 0 };
       let appliedEventsCount = 0;
-      for (const e of newEvents) {
+      for (let evIdx = 0; evIdx < newEvents.length; evIdx += 1) {
+        currentEventIdx = evIdx;
+        const e = newEvents[evIdx]!;
         if (e.payload.type !== "turn_started") {
           flushSegmentsThroughSeq(e.seq, segHydrationCursor);
         }
@@ -1834,11 +2117,13 @@ export function createHarnessTranscriptAdapter(
         const p = e.payload;
         const turnFields = e.turnId ? { turnId: e.turnId } : {};
         if (p.type === "turn_started") {
+          ensurePriorTurnsMaterialized(p.turnId, e.seq);
           ensureTurnStarted(p.turnId, p.promptPreview, false, p.startedAt);
           flushSegmentsThroughSeq(e.seq, segHydrationCursor);
         } else if (p.type === "message_segment") {
           const targetTurnId = e.turnId ?? page.session?.activeTurnId;
           if (!targetTurnId) continue;
+          ensurePriorTurnsMaterialized(targetTurnId, e.seq);
           ensureTurnStarted(targetTurnId);
           const tState = getOrCreateTurnState(targetTurnId);
           tState.segmented = true;
@@ -1881,7 +2166,10 @@ export function createHarnessTranscriptAdapter(
             });
           }
         } else if (p.type === "text_delta" || p.type === "thought_delta") {
-          if (e.turnId) ensureTurnStarted(e.turnId);
+          if (e.turnId) {
+            ensurePriorTurnsMaterialized(e.turnId, e.seq);
+            ensureTurnStarted(e.turnId);
+          }
           if (
             p.type === "text_delta" &&
             e.turnId &&
@@ -1902,7 +2190,10 @@ export function createHarnessTranscriptAdapter(
             ...turnFields,
           });
         } else if (p.type === "tool_call") {
-          if (e.turnId) ensureTurnStarted(e.turnId);
+          if (e.turnId) {
+            ensurePriorTurnsMaterialized(e.turnId, e.seq);
+            ensureTurnStarted(e.turnId);
+          }
           const fallbackCommand =
             p.inputText ??
             (p.title && p.title !== "tool" && p.title !== "commandExecution"
@@ -1940,10 +2231,16 @@ export function createHarnessTranscriptAdapter(
                 : {}),
           });
         } else if (p.type === "plan_updated") {
-          if (e.turnId) ensureTurnStarted(e.turnId);
+          if (e.turnId) {
+            ensurePriorTurnsMaterialized(e.turnId, e.seq);
+            ensureTurnStarted(e.turnId);
+          }
           store.updatePlan(sessionKey, p.entries, e.turnId);
         } else if (p.type === "status_note") {
-          if (e.turnId) ensureTurnStarted(e.turnId);
+          if (e.turnId) {
+            ensurePriorTurnsMaterialized(e.turnId, e.seq);
+            ensureTurnStarted(e.turnId);
+          }
           store.addNotice(sessionKey, {
             tone: p.tone ?? "info",
             text: p.text,
@@ -1952,7 +2249,10 @@ export function createHarnessTranscriptAdapter(
           });
         } else if (p.type === "steer_injected") {
           const targetTurnId = p.turnId || e.turnId;
-          if (targetTurnId) ensureTurnStarted(targetTurnId);
+          if (targetTurnId) {
+            ensurePriorTurnsMaterialized(targetTurnId, e.seq);
+            ensureTurnStarted(targetTurnId);
+          }
           store.addNotice(sessionKey, {
             tone: "info",
             text: p.messagePreview,
@@ -1961,7 +2261,10 @@ export function createHarnessTranscriptAdapter(
             ...(targetTurnId ? { turnId: targetTurnId } : {}),
           });
         } else if (p.type === "action_revoked") {
-          if (e.turnId) ensureTurnStarted(e.turnId);
+          if (e.turnId) {
+            ensurePriorTurnsMaterialized(e.turnId, e.seq);
+            ensureTurnStarted(e.turnId);
+          }
           store.addNotice(sessionKey, {
             tone: "info",
             text: p.reason,
@@ -1972,6 +2275,7 @@ export function createHarnessTranscriptAdapter(
         } else if (p.type === "gap")
           store.recordGap(sessionKey, p.omittedEvents);
         else if (p.type === "turn_completed") {
+          ensurePriorTurnsMaterialized(p.turnId, e.seq);
           ensureTurnStarted(p.turnId, undefined, false, p.startedAt);
           flushSegmentsThroughSeq(e.seq, segHydrationCursor);
           const tState = getOrCreateTurnState(p.turnId);
@@ -2008,165 +2312,43 @@ export function createHarnessTranscriptAdapter(
           });
         }
       }
-      flushSegmentsThroughSeq(Number.POSITIVE_INFINITY, segHydrationCursor);
+      currentEventIdx = newEvents.length;
       if (page.cursor > cursor) cursor = page.cursor;
 
-      if (!page.turnsOmitted && store && sessionKey) {
-        for (const incomingTurn of page.turns) {
-          if (!inScope(incomingTurn.turnId)) continue;
-          const state = getOrCreateTurnState(incomingTurn.turnId);
-          const prevTurn = prev.get(incomingTurn.turnId);
-          if (!state.started) {
-            ensureTurnStarted(
-              incomingTurn.turnId,
-              incomingTurn.promptText || undefined,
-              Boolean(incomingTurn.promptText),
-              incomingTurn.startedAt,
-            );
-          } else {
-            if (
-              incomingTurn.promptText &&
-              (!state.userPromptFull ||
-                prevTurn?.promptText !== incomingTurn.promptText)
-            ) {
-              store.replaceTurnUserText?.({
-                sessionKey,
-                turnId: incomingTurn.turnId,
-                text: incomingTurn.promptText,
-              });
-              state.userPromptFull = true;
+      if (hasMoreEventPages) {
+        flushSegmentsThroughSeq(cursor, segHydrationCursor);
+        pendingSegmentHydrations = segmentHydrations.filter(
+          (h) => !flushedSegmentHydrations.has(h),
+        );
+        pendingSnapshotSeq = snapshotSeq;
+        pendingCoveredSnapshotTurnIds = coveredSnapshotTurnIds;
+        pendingCoveredSnapshotSegments = coveredSnapshotSegments;
+      } else {
+        flushSegmentsThroughSeq(Number.POSITIVE_INFINITY, segHydrationCursor);
+        pendingSegmentHydrations = [];
+        pendingSnapshotSeq = 0;
+        pendingCoveredSnapshotTurnIds.clear();
+        pendingCoveredSnapshotSegments.clear();
+      }
+
+      if (turnOrderList.length > 0 && store && sessionKey) {
+        if (hasMoreEventPages) {
+          const deferred: HarnessTurnRecord[] = [];
+          for (const incomingTurn of turnOrderList) {
+            const state = turnStates.get(incomingTurn.turnId);
+            if (state?.started) {
+              hydrateTurnFromSnapshot(incomingTurn, false);
             }
-            const timing = extractMeasuredTiming(incomingTurn);
-            if (
-              timing.startedAt !== undefined ||
-              incomingTurn.closingSegmentId !== undefined ||
-              incomingTurn.deliveryUncertain !== undefined
-            ) {
-              store.updateTurnMetadata?.({
-                sessionKey,
-                turnId: incomingTurn.turnId,
-                ...(timing.startedAt !== undefined
-                  ? { startedAt: timing.startedAt }
-                  : {}),
-                ...(timing.completedAt !== undefined
-                  ? { completedAt: timing.completedAt }
-                  : {}),
-                ...(incomingTurn.closingSegmentId !== undefined
-                  ? { closingSegmentId: incomingTurn.closingSegmentId }
-                  : {}),
-                ...(incomingTurn.deliveryUncertain !== undefined
-                  ? { deliveryUncertain: incomingTurn.deliveryUncertain }
-                  : {}),
-              });
+            if (!turnStates.get(incomingTurn.turnId)?.settled) {
+              deferred.push(incomingTurn);
             }
           }
-
-          if (incomingTurn.segmentsComplete === false) {
-            store.recordGap(sessionKey, 0);
+          pendingDeferredTurns = deferred;
+        } else {
+          for (const incomingTurn of turnOrderList) {
+            hydrateTurnFromSnapshot(incomingTurn, true);
           }
-
-          const isTurnSettled =
-            incomingTurn.completedAt !== undefined ||
-            incomingTurn.stopReason !== undefined;
-
-          if (!state.segmented) {
-            if (incomingTurn.outputText !== undefined) {
-              const outText = incomingTurn.outputText;
-              const existingStoreText = store.readTurnAssistantText
-                ? store.readTurnAssistantText(sessionKey, incomingTurn.turnId)
-                : prevTurn?.outputText;
-              const hasNonEmptyChange =
-                outText.length > 0
-                  ? existingStoreText !== outText
-                  : Boolean(existingStoreText && existingStoreText.length > 0);
-              if (incomingTurn.outputTruncated) {
-                const canPreserveSlices =
-                  state.loadedLength > outText.length &&
-                  existingStoreText !== undefined &&
-                  existingStoreText.startsWith(outText);
-                if (!canPreserveSlices) {
-                  state.slice = null;
-                  if (hasNonEmptyChange) {
-                    replaceAssistantText(
-                      incomingTurn.turnId,
-                      outText,
-                      !isTurnSettled,
-                    );
-                  }
-                  state.loadedLength = outText.length;
-                  state.authoritative = false;
-                }
-              } else {
-                const snapshotIsLatest =
-                  isTurnSettled ||
-                  snapshotSeq >= cursor ||
-                  !state.authoritative;
-                if (
-                  snapshotIsLatest &&
-                  (isTurnSettled ||
-                    snapshotSeq >= cursor ||
-                    outText.length >= state.loadedLength)
-                ) {
-                  state.slice = null;
-                  if (hasNonEmptyChange) {
-                    replaceAssistantText(
-                      incomingTurn.turnId,
-                      outText,
-                      !isTurnSettled,
-                    );
-                  }
-                  state.loadedLength = outText.length;
-                  state.authoritative = true;
-                }
-              }
-            } else if (
-              state.loadedLength === 0 &&
-              hydrateOutputPreview &&
-              incomingTurn.outputPreview
-            ) {
-              replaceAssistantText(
-                incomingTurn.turnId,
-                incomingTurn.outputPreview,
-                !isTurnSettled,
-              );
-            }
-          }
-
-          if (state.slice) {
-            syncTruncatedState(
-              incomingTurn,
-              state.slice.length,
-              state.slice.nextByteOffset,
-            );
-          } else {
-            const finalLoadedChars = Math.max(
-              state.loadedLength,
-              incomingTurn.outputText?.length ?? 0,
-            );
-            syncTruncatedState(incomingTurn, finalLoadedChars);
-          }
-
-          if (state.started && isTurnSettled) {
-            settleTurn(
-              incomingTurn.turnId,
-              incomingTurn.stopReason,
-              incomingTurn.diagnostic,
-              {
-                ...(incomingTurn.startedAt !== undefined
-                  ? { startedAt: incomingTurn.startedAt }
-                  : {}),
-                ...(incomingTurn.completedAt !== undefined
-                  ? { completedAt: incomingTurn.completedAt }
-                  : {}),
-                ...(incomingTurn.deliveryUncertain !== undefined
-                  ? { deliveryUncertain: incomingTurn.deliveryUncertain }
-                  : {}),
-                ...(incomingTurn.closingSegmentId !== undefined
-                  ? { closingSegmentId: incomingTurn.closingSegmentId }
-                  : {}),
-              },
-            );
-          }
+          pendingDeferredTurns = [];
         }
       }
 

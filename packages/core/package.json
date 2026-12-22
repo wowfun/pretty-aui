@@ -64,6 +64,14 @@
       "types": "./dist/scroll.d.ts",
       "import": "./dist/scroll.js"
     },
+    "./search-panel": {
+      "types": "./dist/search-panel.d.ts",
+      "import": "./dist/search-panel.js"
+    },
+    "./shortcuts": {
+      "types": "./dist/shortcuts.d.ts",
+      "import": "./dist/shortcuts.js"
+    },
     "./package.json": "./package.json"
   },
   "publishConfig": {

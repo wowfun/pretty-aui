@@ -6,3 +6,5 @@ export * from "./scrollbar.js";
 export * from "./overlays.js";
 export * from "./controls.js";
 export * from "./scroll.js";
+export * from "./search-panel.js";
+export * from "./shortcuts.js";

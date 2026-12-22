@@ -20,6 +20,9 @@ omitted:
 - **Collision-Aware Anchored Placement (`computePlacement`, `trackPosition`)**: Floating popovers, menus, and hovercards publish `--aui-available-width` and `--aui-available-height` via CSSOM (`element.style.setProperty`) and flip across logical/physical axes before clipping against `visualViewport`.
 - **Coarse-Pointer Sheet Promotion (`bindMenuBehavior`)**: When `isCoarsePointer` matches (`(pointer: coarse)`), anchored menus set `data-presentation="sheet"`, clear fixed anchor coordinates, lock background scroll when configured, trap focus modally, and dismiss on backdrop press or `Escape`.
 - **Stream Scroll Anchoring (`createStreamScroller`)**: Maintains bottom-pinning within `thresholdPx` (`32px`), exposes `data-can-scroll-up` / `data-can-scroll-down` for declarative scroll-fade cues, and preserves viewport reading position across older-history prepends via `capturePrependAnchor` / `restorePrependAnchor`.
+- **Adaptive Height Observation (`./dom`)**: Passive `ResizeObserver`-driven `observeElementHeight` with deduplicated integer pixel reporting (falling back to rAF-coalesced layout reads only when `ResizeObserver` is unavailable).
+- **Search Panel Filtering (`./search-panel`)**: Pure ranked fuzzy-subsequence matching across labels, path basenames, aliases, and keywords with exact UTF-16 highlight indices, debounced single-in-flight query scheduling, and wrap-around keyboard index stepping.
+- **Shortcut Normalization, Recording & Conflict Detection (`./shortcuts`)**: Pure cross-platform accelerator parsing/normalization, IME/dead-key/AltGraph-safe key capture, runtime event matching, platform keycap formatting, and duplicate-binding conflict detection.
 
 ## Elevation & Depth
 

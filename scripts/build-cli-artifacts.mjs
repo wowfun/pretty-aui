@@ -1082,9 +1082,26 @@ const VENDOR_ENTRIES = {
     specifier: "@pretty-aui/core/scroll",
     pkgGroup: "core",
   },
+  "core/search-panel": {
+    file: "packages/core/dist/search-panel.js",
+    dts: "packages/core/dist/search-panel.d.ts",
+    specifier: "@pretty-aui/core/search-panel",
+    pkgGroup: "core",
+  },
+  "core/shortcuts": {
+    file: "packages/core/dist/shortcuts.js",
+    dts: "packages/core/dist/shortcuts.d.ts",
+    specifier: "@pretty-aui/core/shortcuts",
+    pkgGroup: "core",
+  },
   "core/dom-base": {
     file: "packages/core/dist/dom-base.js",
     dts: "packages/core/dist/dom-base.d.ts",
+    pkgGroup: "core",
+  },
+  "core/fuzzy": {
+    file: "packages/core/dist/fuzzy.js",
+    dts: "packages/core/dist/fuzzy.d.ts",
     pkgGroup: "core",
   },
   "core/portal-theme": {

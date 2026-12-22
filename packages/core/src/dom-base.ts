@@ -172,6 +172,122 @@ const MODIFIER_ONLY_KEYS = /* @__PURE__ */ new Set([
   "SymbolLock",
 ]);
 
+export function isModifierOnlyKey(key: string): boolean {
+  return MODIFIER_ONLY_KEYS.has(key);
+}
+
+export interface ElementHeightObserver extends Destroyable {
+  scheduleMeasure(): void;
+  measureNow(): void;
+}
+
+/**
+ * Observes `element`'s rendered CSS height and reports deduplicated integer pixel height updates
+ * for adaptive floating windows. Coalesces bursts via `requestAnimationFrame` and only falls back
+ * to `scrollHeight`/`offsetHeight` when `getBoundingClientRect().height` is unavailable (`0`).
+ */
+export function observeElementHeight(
+  element: HTMLElement,
+  onHeightChange: (height: number) => void,
+): ElementHeightObserver {
+  const win = element.ownerDocument.defaultView;
+  let destroyed = false;
+  let lastReported = -1;
+  let rafId: number | null = null;
+  let pendingObserverHeight: number | null = null;
+
+  const reportHeight = (rawHeight: number): void => {
+    const nextHeight = Math.ceil(rawHeight);
+    if (nextHeight > 0 && nextHeight !== lastReported) {
+      lastReported = nextHeight;
+      onHeightChange(nextHeight);
+    }
+  };
+
+  const measure = (): void => {
+    if (destroyed) return;
+    if (pendingObserverHeight !== null) {
+      const observed = pendingObserverHeight;
+      pendingObserverHeight = null;
+      if (observed > 0) {
+        reportHeight(observed);
+        return;
+      }
+    }
+    const rectHeight = element.getBoundingClientRect().height;
+    const rawHeight =
+      rectHeight > 0
+        ? rectHeight
+        : Math.max(element.scrollHeight, element.offsetHeight);
+    reportHeight(rawHeight);
+  };
+
+  const scheduleMeasure = (): void => {
+    if (destroyed) return;
+    if (win && typeof win.requestAnimationFrame === "function") {
+      if (rafId !== null) return;
+      rafId = win.requestAnimationFrame(() => {
+        rafId = null;
+        measure();
+      });
+      return;
+    }
+    measure();
+  };
+
+  let observer: ResizeObserver | null = null;
+  let observerDriven = false;
+  if (win && typeof win.ResizeObserver === "function") {
+    observer = new win.ResizeObserver((entries) => {
+      observerDriven = true;
+      const entry = entries[entries.length - 1];
+      const boxHeight = entry?.borderBoxSize?.[0]?.blockSize;
+      const contentHeight = entry?.contentRect?.height;
+      const candidate =
+        typeof boxHeight === "number" && boxHeight > 0
+          ? boxHeight
+          : typeof contentHeight === "number" && contentHeight > 0
+            ? contentHeight
+            : null;
+      pendingObserverHeight = candidate;
+      scheduleMeasure();
+    });
+    observer.observe(element);
+  }
+
+  if (!observer) {
+    scheduleMeasure();
+  }
+
+  return {
+    scheduleMeasure() {
+      // When ResizeObserver is active and has delivered observations, let it drive height updates
+      // passively instead of discarding observed sizes and forcing a synchronous layout read.
+      if (observer && observerDriven) return;
+      scheduleMeasure();
+    },
+    measureNow() {
+      pendingObserverHeight = null;
+      measure();
+    },
+    destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      pendingObserverHeight = null;
+      if (
+        rafId !== null &&
+        win &&
+        typeof win.cancelAnimationFrame === "function"
+      ) {
+        win.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      observer?.disconnect();
+      observer = null;
+    },
+  };
+}
+
 export function trackInputModality(
   doc: Document = document,
 ): Destroyable & { readonly modality: InputModality } {

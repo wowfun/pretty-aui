@@ -6,6 +6,7 @@ import {
 
 export type GraphMode = "compact" | "expanded" | "global";
 export type GraphEdgeKind = "link" | "embed";
+export type GraphPayloadStatus = "complete" | "partial" | "stats_only";
 
 export interface GraphNodeInput {
   readonly id: string;
@@ -22,9 +23,11 @@ export interface GraphEdgeInput {
 }
 
 export interface GraphPayloadInput {
+  readonly status?: GraphPayloadStatus;
+  readonly partial?: boolean;
+  readonly truncated?: boolean;
   readonly currentId?: string;
   readonly current_id?: string;
-  readonly truncated?: boolean;
   readonly totalNodes?: number;
   readonly totalEdges?: number;
   readonly total_nodes?: number;
@@ -53,15 +56,27 @@ const GRID_CELLS = GRID_DIM * GRID_DIM;
 
 export type ValidatedGraphOutcome =
   | {
-      readonly status: "ready";
+      readonly status: "complete";
+      readonly partial: false;
       readonly currentId: string | null;
+      readonly totalNodes: number;
+      readonly totalEdges: number;
       readonly nodes: readonly GraphNodeRecord[];
       readonly edges: readonly GraphEdgeRecord[];
     }
   | {
-      readonly status: "truncated";
+      readonly status: "partial";
+      readonly partial: true;
+      readonly currentId: string | null;
       readonly totalNodes: number;
       readonly totalEdges: number;
+      readonly nodes: readonly GraphNodeRecord[];
+      readonly edges: readonly GraphEdgeRecord[];
+    }
+  | {
+      readonly status: "stats_only";
+      readonly totalNodes: number | null;
+      readonly totalEdges: number | null;
     };
 
 export interface GraphNodeRecord {
@@ -79,6 +94,19 @@ export interface GraphEdgeRecord {
   readonly count: number;
 }
 
+function parseSafeNonNegativeInt(
+  raw: string | number | undefined,
+): number | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw >= 0 ? raw : undefined;
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
 export function validateGraphPayload(
   payload: GraphPayloadInput,
   scope: "local" | "global",
@@ -88,20 +116,44 @@ export function validateGraphPayload(
   const maxEdges =
     scope === "local" ? LOCAL_GRAPH_MAX_EDGES : GLOBAL_GRAPH_MAX_EDGES;
 
-  const declaredNodes =
-    payload.totalNodes ?? payload.total_nodes ?? payload.nodes.length;
-  const declaredEdges =
-    payload.totalEdges ?? payload.total_edges ?? payload.edges.length;
+  const declaredNodes = parseSafeNonNegativeInt(
+    payload.totalNodes ?? payload.total_nodes,
+  );
+  const declaredEdges = parseSafeNonNegativeInt(
+    payload.totalEdges ?? payload.total_edges,
+  );
+  const totalNodes = Math.max(
+    declaredNodes ?? payload.nodes.length,
+    payload.nodes.length,
+  );
+  const totalEdges = Math.max(
+    declaredEdges ?? payload.edges.length,
+    payload.edges.length,
+  );
+
+  const omitsNodesForSummary =
+    payload.nodes.length === 0 &&
+    (payload.truncated === true ||
+      payload.partial === true ||
+      payload.status === "partial" ||
+      (declaredNodes !== undefined && declaredNodes > 0) ||
+      (declaredEdges !== undefined && declaredEdges > 0));
 
   if (
-    payload.truncated === true ||
+    payload.status === "stats_only" ||
+    omitsNodesForSummary ||
     payload.nodes.length > maxNodes ||
     payload.edges.length > maxEdges
   ) {
+    const hasExplicitTotals =
+      declaredNodes !== undefined ||
+      declaredEdges !== undefined ||
+      payload.nodes.length > 0 ||
+      payload.edges.length > 0;
     return {
-      status: "truncated",
-      totalNodes: Math.max(declaredNodes, payload.nodes.length),
-      totalEdges: Math.max(declaredEdges, payload.edges.length),
+      status: "stats_only",
+      totalNodes: hasExplicitTotals ? totalNodes : null,
+      totalEdges: hasExplicitTotals ? totalEdges : null,
     };
   }
 
@@ -161,9 +213,35 @@ export function validateGraphPayload(
     degree: n.degree ?? neighbors[idx]!.size,
   }));
 
+  const totalEdgeOccurrences = edges.reduce((sum, e) => sum + e.count, 0);
+  const isPartial =
+    payload.status === "partial" ||
+    payload.partial === true ||
+    payload.truncated === true ||
+    totalNodes > nodes.length ||
+    (totalEdges > edges.length && totalEdges > totalEdgeOccurrences);
+
+  const resolvedCurrentId =
+    currentId && indexById.has(currentId) ? currentId : null;
+
+  if (isPartial) {
+    return {
+      status: "partial",
+      partial: true,
+      currentId: resolvedCurrentId,
+      totalNodes,
+      totalEdges,
+      nodes,
+      edges,
+    };
+  }
+
   return {
-    status: "ready",
-    currentId: currentId && indexById.has(currentId) ? currentId : null,
+    status: "complete",
+    partial: false,
+    currentId: resolvedCurrentId,
+    totalNodes,
+    totalEdges,
     nodes,
     edges,
   };
@@ -173,23 +251,19 @@ export function parseLocalGraphTemplate(
   template: HTMLTemplateElement,
   currentId: string,
 ): ValidatedGraphOutcome {
-  const declaredNodes =
-    template.dataset["totalNodes"] !== undefined
-      ? Number(template.dataset["totalNodes"])
-      : undefined;
-  const declaredEdges =
-    template.dataset["totalEdges"] !== undefined
-      ? Number(template.dataset["totalEdges"])
-      : undefined;
-  if (
+  const declaredNodes = parseSafeNonNegativeInt(template.dataset["totalNodes"]);
+  const declaredEdges = parseSafeNonNegativeInt(template.dataset["totalEdges"]);
+  const explicitStatus = template.dataset["graphStatus"];
+  const isPartialFlag =
+    template.dataset["partial"] === "true" ||
     template.dataset["truncated"] === "true" ||
-    (declaredNodes !== undefined && declaredNodes > LOCAL_GRAPH_MAX_NODES) ||
-    (declaredEdges !== undefined && declaredEdges > LOCAL_GRAPH_MAX_EDGES)
-  ) {
+    explicitStatus === "partial";
+
+  if (explicitStatus === "stats_only") {
     return {
-      status: "truncated",
-      totalNodes: declaredNodes ?? LOCAL_GRAPH_MAX_NODES + 1,
-      totalEdges: declaredEdges ?? LOCAL_GRAPH_MAX_EDGES + 1,
+      status: "stats_only",
+      totalNodes: declaredNodes ?? null,
+      totalEdges: declaredEdges ?? null,
     };
   }
 
@@ -222,11 +296,23 @@ export function parseLocalGraphTemplate(
     }
   }
 
-  if (overflow) {
+  if (
+    overflow ||
+    (nodeEls.length === 0 &&
+      (isPartialFlag ||
+        (declaredNodes !== undefined && declaredNodes > 0) ||
+        (declaredEdges !== undefined && declaredEdges > 0)))
+  ) {
     return {
-      status: "truncated",
-      totalNodes: Math.max(declaredNodes ?? 0, nodeEls.length),
-      totalEdges: Math.max(declaredEdges ?? 0, edgeEls.length),
+      status: "stats_only",
+      totalNodes:
+        declaredNodes !== undefined
+          ? Math.max(declaredNodes, nodeEls.length)
+          : null,
+      totalEdges:
+        declaredEdges !== undefined
+          ? Math.max(declaredEdges, edgeEls.length)
+          : null,
     };
   }
 
@@ -261,7 +347,17 @@ export function parseLocalGraphTemplate(
     return { source, target, kind, count };
   });
 
-  return validateGraphPayload({ currentId, nodes, edges }, "local");
+  return validateGraphPayload(
+    {
+      currentId,
+      partial: isPartialFlag,
+      ...(declaredNodes !== undefined ? { totalNodes: declaredNodes } : {}),
+      ...(declaredEdges !== undefined ? { totalEdges: declaredEdges } : {}),
+      nodes,
+      edges,
+    },
+    "local",
+  );
 }
 
 export function computeGraphNodeRadius(

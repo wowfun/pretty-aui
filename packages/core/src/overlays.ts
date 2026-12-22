@@ -383,6 +383,7 @@ export interface MenuBehaviorOptions {
   sideOffset?: number;
   observeMutations?: boolean;
   closeOnSelect?: boolean;
+  bindTriggerEvents?: boolean;
   sheetOnCoarsePointer?: boolean;
   scrollContainer?: HTMLElement | null;
   onSelect?: (item: HTMLElement) => void;
@@ -404,12 +405,15 @@ export function bindMenuBehavior(
     options.itemSelector ??
     "[role='menuitem'],[role='menuitemcheckbox'],[role='menuitemradio']";
   const closeOnSelect = options.closeOnSelect ?? true;
+  const bindTriggerEvents = options.bindTriggerEvents ?? true;
   const bag = createDisposeBag();
 
-  if (!trigger.hasAttribute("aria-haspopup")) {
-    trigger.setAttribute("aria-haspopup", "menu");
+  if (bindTriggerEvents) {
+    if (!trigger.hasAttribute("aria-haspopup")) {
+      trigger.setAttribute("aria-haspopup", "menu");
+    }
+    trigger.setAttribute("aria-expanded", "false");
   }
-  trigger.setAttribute("aria-expanded", "false");
   if (!menu.hasAttribute("role")) menu.setAttribute("role", "menu");
 
   let session: DisposeBag | null = null;
@@ -448,7 +452,9 @@ export function bindMenuBehavior(
       options.backdrop.hidden = true;
       options.backdrop.dataset["open"] = "false";
     }
-    trigger.setAttribute("aria-expanded", "false");
+    if (bindTriggerEvents) {
+      trigger.setAttribute("aria-expanded", "false");
+    }
     if (restore && trigger.isConnected) trigger.focus({ preventScroll: true });
     options.onOpenChange?.(false, reason);
   };
@@ -481,7 +487,9 @@ export function bindMenuBehavior(
 
     menu.hidden = false;
     menu.dataset["open"] = "true";
-    trigger.setAttribute("aria-expanded", "true");
+    if (bindTriggerEvents) {
+      trigger.setAttribute("aria-expanded", "true");
+    }
 
     if (!useSheet) {
       s.add(
@@ -578,16 +586,18 @@ export function bindMenuBehavior(
     options.onOpenChange?.(true);
   };
 
-  bag.listen(trigger, "click", () =>
-    isOpen ? close("trigger-toggle", true) : open("first"),
-  );
-  bag.listen(trigger, "keydown", (ev: KeyboardEvent) => {
-    if (isComposingKeyEvent(ev)) return;
-    if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
-      ev.preventDefault();
-      open(ev.key === "ArrowUp" ? "last" : "first");
-    }
-  });
+  if (bindTriggerEvents) {
+    bag.listen(trigger, "click", () =>
+      isOpen ? close("trigger-toggle", true) : open("first"),
+    );
+    bag.listen(trigger, "keydown", (ev: KeyboardEvent) => {
+      if (isComposingKeyEvent(ev)) return;
+      if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+        ev.preventDefault();
+        open(ev.key === "ArrowUp" ? "last" : "first");
+      }
+    });
+  }
   bag.add(clearBuf);
 
   return {

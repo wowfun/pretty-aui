@@ -59,6 +59,7 @@ const STYLES_ORDER = [
   "trajectory.css",
   "workbench.css",
   "companion-dock.css",
+  "file-tree.css",
 ];
 
 const RECIPES = {
@@ -435,6 +436,36 @@ const RECIPES = {
       "controls.css",
       "overlays.css",
       "companion-dock.css",
+    ],
+    packageDeps: ["core"],
+  },
+  "file-tree-controller": {
+    name: "file-tree-controller",
+    uiFile: "file-tree-controller",
+    derivedFrom: ["deepseek-harness"],
+    recipeDeps: [],
+    styleDeps: [],
+    packageDeps: [],
+  },
+  "file-tree": {
+    name: "file-tree",
+    uiFile: "file-tree",
+    derivedFrom: ["deepseek-harness"],
+    recipeDeps: [
+      "button",
+      "dialog",
+      "icons",
+      "menu",
+      "popover",
+      "file-tree-controller",
+    ],
+    styleDeps: [
+      "tokens.css",
+      "base.css",
+      "controls.css",
+      "dialog.css",
+      "overlays.css",
+      "file-tree.css",
     ],
     packageDeps: ["core"],
   },

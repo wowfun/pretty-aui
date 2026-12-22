@@ -780,8 +780,27 @@ describe("@pretty-aui/session trajectory ledger, 3-level folding, search & timel
     });
     expect(scanComposerTrigger("https://example.com", 19)).toBeNull();
     expect(scanComposerTrigger("/etc/hosts", 10)).toBeNull();
+    expect(scanComposerTrigger("/etc/hosts", 4)).toBeNull();
     expect(scanComposerTrigger("./scripts/build", 15)).toBeNull();
     expect(scanComposerTrigger("user@example.com", 16)).toBeNull();
+
+    // $skill trigger + currency amount dead zones
+    expect(scanComposerTrigger("$tdd", 4)).toEqual({
+      kind: "skill",
+      query: "tdd",
+      replaceStart: 0,
+      replaceEnd: 4,
+    });
+    expect(scanComposerTrigger("请用 $write", 9)).toEqual({
+      kind: "skill",
+      query: "write",
+      replaceStart: 3,
+      replaceEnd: 9,
+    });
+    expect(scanComposerTrigger("costs $5", 8)).toBeNull();
+    expect(scanComposerTrigger("budget $10k", 11)).toBeNull();
+    expect(scanComposerTrigger("price $9.99", 11)).toBeNull();
+    expect(scanComposerTrigger("range $5-10", 11)).toBeNull();
 
     const dirMatch = scanComposerTrigger("See @pack", 9)!;
     const drilled = applyComposerTriggerReplacement(

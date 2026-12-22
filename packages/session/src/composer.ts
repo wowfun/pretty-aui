@@ -335,7 +335,7 @@ export function validateImageAttachment(
 }
 
 export interface ComposerTriggerMatch {
-  readonly kind: "slash" | "reference";
+  readonly kind: "slash" | "skill" | "reference";
   readonly query: string;
   readonly replaceStart: number;
   readonly replaceEnd: number;
@@ -344,11 +344,19 @@ export interface ComposerTriggerMatch {
 
 const TRIGGER_WORD_CHAR = /[\p{L}\p{N}_]/u;
 const TRIGGER_WHITESPACE = /\s/u;
+const CURRENCY_AMOUNT_PART = "[0-9][0-9,._]*(?:[kK]|[mMbBtT]n?|[eE][0-9]+)?";
+const CURRENCY_AMOUNT_QUERY_RE = new RegExp(
+  `^\\.?${CURRENCY_AMOUNT_PART}(?:[-–]\\$?(?:${CURRENCY_AMOUNT_PART})?)?(?:\\+[A-Za-z]*|%)?(?:\\/(?:[0-9]+(?:\\.[0-9]+)?)?[A-Za-z]*)*[.,;:!?)*~"'\\]]*$`,
+);
+
+function isCurrencyAmountQuery(query: string): boolean {
+  return query.length > 0 && CURRENCY_AMOUNT_QUERY_RE.test(query);
+}
 
 function isTriggerBoundary(
   text: string,
   index: number,
-  triggerChar: "/" | "@",
+  triggerChar: "/" | "@" | "$",
 ): boolean {
   if (index <= 0) return true;
   const prev = text[index - 1]!;
@@ -356,6 +364,9 @@ function isTriggerBoundary(
   if (TRIGGER_WORD_CHAR.test(prev)) return false;
   if (triggerChar === "@") {
     return prev !== "@";
+  }
+  if (triggerChar === "$") {
+    return prev !== "$" && prev !== "\\" && prev !== "/";
   }
   if (prev === "/" || prev === "." || prev === "@") return false;
   if (
@@ -366,6 +377,29 @@ function isTriggerBoundary(
     return false;
   }
   return true;
+}
+
+function hasPathSeparatorInWord(
+  text: string,
+  triggerIndex: number,
+  caretOffset: number,
+): boolean {
+  const scanCeiling = Math.min(text.length, caretOffset + 512);
+  for (let i = triggerIndex + 1; i < scanCeiling; i += 1) {
+    const ch = text[i]!;
+    if (ch === "/" || ch === "\\") return true;
+    const code = ch.charCodeAt(0);
+    if (
+      code === 32 ||
+      code === 9 ||
+      code === 10 ||
+      code === 13 ||
+      (code > 127 && TRIGGER_WHITESPACE.test(ch))
+    ) {
+      break;
+    }
+  }
+  return false;
 }
 
 export function scanComposerTrigger(
@@ -412,9 +446,32 @@ export function scanComposerTrigger(
     }
     if (ch === "/" && isTriggerBoundary(text, i, "/")) {
       const query = text.slice(i + 1, clampedCaret);
-      if (query.length <= 128 && !query.includes("/") && !query.includes("@")) {
+      if (
+        query.length <= 128 &&
+        !query.includes("/") &&
+        !query.includes("@") &&
+        !hasPathSeparatorInWord(text, i, clampedCaret)
+      ) {
         return {
           kind: "slash",
+          query,
+          replaceStart: i,
+          replaceEnd: clampedCaret,
+        };
+      }
+    }
+    if (ch === "$" && isTriggerBoundary(text, i, "$")) {
+      const query = text.slice(i + 1, clampedCaret);
+      if (
+        query.length <= 128 &&
+        !query.includes("/") &&
+        !query.includes("\\") &&
+        !query.includes("@") &&
+        !query.includes("$") &&
+        !isCurrencyAmountQuery(query)
+      ) {
+        return {
+          kind: "skill",
           query,
           replaceStart: i,
           replaceEnd: clampedCaret,

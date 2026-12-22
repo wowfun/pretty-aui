@@ -49,6 +49,7 @@ const STYLES_ORDER = [
   "relationship-graph.css",
   "search-panel.css",
   "search-dialog.css",
+  "shortcut-settings.css",
   "markdown.css",
   "tool-blocks.css",
   "composer.css",
@@ -226,6 +227,14 @@ const RECIPES = {
     derivedFrom: ["jekyll-obsidian"],
     recipeDeps: [],
     styleDeps: ["tokens.css", "base.css", "search-dialog.css"],
+    packageDeps: ["core"],
+  },
+  "shortcut-settings": {
+    name: "shortcut-settings",
+    uiFile: "shortcut-settings",
+    derivedFrom: ["deepseek-harness"],
+    recipeDeps: ["icons"],
+    styleDeps: ["tokens.css", "base.css", "shortcut-settings.css"],
     packageDeps: ["core"],
   },
   "code-block": {

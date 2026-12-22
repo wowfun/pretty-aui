@@ -60,6 +60,7 @@ const STYLES_ORDER = [
   "workbench.css",
   "companion-dock.css",
   "file-tree.css",
+  "file-viewer.css",
 ];
 
 const RECIPES = {
@@ -468,6 +469,22 @@ const RECIPES = {
       "file-tree.css",
     ],
     packageDeps: ["core"],
+  },
+  "file-viewer": {
+    name: "file-viewer",
+    uiFile: "file-viewer",
+    derivedFrom: ["deepseek-harness"],
+    recipeDeps: ["button", "code-block", "dialog", "icons", "menu"],
+    styleDeps: [
+      "tokens.css",
+      "base.css",
+      "controls.css",
+      "dialog.css",
+      "overlays.css",
+      "markdown.css",
+      "file-viewer.css",
+    ],
+    packageDeps: ["core", "session"],
   },
   "chat-activity": {
     name: "chat-activity",

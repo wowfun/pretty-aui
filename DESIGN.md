@@ -335,7 +335,7 @@ rounded:
 
 ## Motion & Micro-interaction
 
-Transitions animate only `opacity` and `transform` (`120ms`–`240ms`). Running rows sweep a subtle `15deg` text shimmer; ongoing `StateDot` spinners share phase alignment. `@media (prefers-reduced-motion: reduce)` collapses transitions, shimmers, and dual-arc breathing, while slowing indeterminate spinner rotation (`3s` for ongoing `StateDot`, `2400ms` for `.aui-icon--spinner`) so active progress remains distinguishable.
+Transitions animate only `opacity`, `transform`, and paint-only color properties (`color`, `background-color`, `border-color`) over `120ms`–`240ms` — never layout geometry. Running rows sweep a subtle `15deg` text shimmer; ongoing `StateDot` spinners share phase alignment. `@media (prefers-reduced-motion: reduce)` collapses transitions, shimmers, and dual-arc breathing, while slowing indeterminate spinner rotation (`3s` for ongoing `StateDot`, `2400ms` for `.aui-icon--spinner`) so active progress remains distinguishable.
 
 ```yaml
 motion:

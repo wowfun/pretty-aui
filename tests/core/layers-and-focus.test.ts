@@ -1522,3 +1522,64 @@ it("preserves focus when removing and inserting siblings around a retained contr
   expect(document.activeElement).toBe(keep);
   parent.remove();
 });
+
+it("supports dynamic bindTabsBehavior.sync(), delegated activation, panelHideMode, and focusgroupstart", () => {
+  const tablist = document.createElement("div");
+  const makePair = (val: string) => {
+    const tab = document.createElement("button");
+    tab.dataset["value"] = val;
+    const panel = document.createElement("div");
+    panel.dataset["value"] = val;
+    return { tab, panel };
+  };
+  const a = makePair("a");
+  const b = makePair("b");
+  const c = makePair("c");
+  tablist.append(a.tab, b.tab);
+  document.body.append(tablist, a.panel, b.panel);
+
+  const changed: string[] = [];
+  const tabs = bindTabsBehavior({
+    tablist,
+    tabs: [a.tab, b.tab],
+    panels: [a.panel, b.panel],
+    panelHideMode: "hidden",
+    activationMode: "manual",
+    onValueChange(v) {
+      changed.push(v);
+    },
+  });
+
+  expect(tabs.value).toBe("a");
+  expect(a.tab.hasAttribute("focusgroupstart")).toBe(true);
+  expect(b.tab.hasAttribute("focusgroupstart")).toBe(false);
+  expect(b.panel.getAttribute("hidden")).toBe("");
+
+  // Add tab c dynamically via sync() and verify delegated click + Enter work without rebinding per-tab listeners
+  tablist.append(c.tab);
+  document.body.append(c.panel);
+  tabs.sync([a.tab, b.tab, c.tab], [a.panel, b.panel, c.panel]);
+  expect(c.tab.getAttribute("role")).toBe("tab");
+  expect(c.panel.hidden).toBe(true);
+
+  c.tab.focus();
+  c.tab.dispatchEvent(
+    new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+  );
+  expect(tabs.value).toBe("c");
+  expect(c.tab.hasAttribute("focusgroupstart")).toBe(true);
+  expect(a.tab.hasAttribute("focusgroupstart")).toBe(false);
+  expect(c.panel.hidden).toBe(false);
+  expect(a.panel.hidden).toBe(true);
+
+  // Syncing to empty clears active value cleanly
+  tabs.sync([], [], "");
+  expect(tabs.value).toBe("");
+  expect(changed).toEqual(["c"]);
+
+  tabs.destroy();
+  tablist.remove();
+  a.panel.remove();
+  b.panel.remove();
+  c.panel.remove();
+});

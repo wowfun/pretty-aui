@@ -746,21 +746,32 @@ export interface TabsBehaviorOptions {
   defaultValue?: string;
   orientation?: "horizontal" | "vertical";
   activationMode?: "automatic" | "manual";
+  panelHideMode?: "until-found" | "hidden";
   onValueChange?: (value: string) => void;
 }
 
 export interface TabsBehaviorHandle extends Destroyable {
   readonly value: string;
   select(value: string): void;
+  sync(
+    tabs: readonly HTMLElement[],
+    panels: readonly HTMLElement[],
+    nextActive?: string,
+  ): void;
 }
 
 export function bindTabsBehavior(
   options: TabsBehaviorOptions,
 ): TabsBehaviorHandle {
-  const { tablist, tabs, panels } = options;
+  const { tablist } = options;
+  let tabs: readonly HTMLElement[] = options.tabs;
+  let panels: readonly HTMLElement[] = options.panels;
   const orientation = options.orientation ?? "horizontal";
   const activation = options.activationMode ?? "automatic";
+  const panelHideMode = options.panelHideMode ?? "until-found";
   const bag = createDisposeBag();
+  let itemBag = createDisposeBag();
+  bag.add(() => itemBag.destroy());
 
   tablist.setAttribute("role", "tablist");
   tablist.setAttribute("aria-orientation", orientation);
@@ -787,27 +798,18 @@ export function bindTabsBehavior(
       t.setAttribute("role", "tab");
       t.setAttribute("aria-selected", String(sel));
       t.dataset["selected"] = String(sel);
+      t.toggleAttribute("focusgroupstart", sel);
       t.tabIndex = sel ? 0 : -1;
       const p = panelOf(v, i);
       if (p) {
         p.setAttribute("role", "tabpanel");
         if (sel) p.removeAttribute("hidden");
+        else if (panelHideMode === "hidden") p.hidden = true;
         else p.setAttribute("hidden", "until-found");
       }
     });
     if (emit && prev !== next) options.onValueChange?.(next);
   };
-  apply(active, false);
-
-  tabs.forEach((t, i) => {
-    const p = panelOf(valOf(t, i), i);
-    if (p) {
-      bag.listen(p, "beforematch", () => {
-        apply(valOf(t, i), true);
-        roving.syncTabStops(t);
-      });
-    }
-  });
 
   const roving = createRovingFocus({
     container: tablist,
@@ -822,25 +824,54 @@ export function bindTabsBehavior(
   });
   bag.add(roving);
 
-  tabs.forEach((t, i) => {
-    bag.listen(t, "click", () => {
-      if (
-        !t.hasAttribute("disabled") &&
-        t.getAttribute("aria-disabled") !== "true"
-      ) {
-        apply(valOf(t, i), true);
-        roving.syncTabStops(t);
-      }
-    });
-    if (activation === "manual") {
-      bag.listen(t, "keydown", (e: KeyboardEvent) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          t.click();
-        }
-      });
+  const findTabIndex = (target: EventTarget | null): number => {
+    if (!(target instanceof Element)) return -1;
+    for (let i = 0; i < tabs.length; i += 1) {
+      if (tabs[i]!.contains(target)) return i;
+    }
+    return -1;
+  };
+
+  bag.listen(tablist, "click", (e: MouseEvent) => {
+    const idx = findTabIndex(e.target);
+    if (idx === -1) return;
+    const t = tabs[idx]!;
+    if (
+      !t.hasAttribute("disabled") &&
+      t.getAttribute("aria-disabled") !== "true"
+    ) {
+      apply(valOf(t, idx), true);
+      roving.syncTabStops(t);
     }
   });
+
+  if (activation === "manual") {
+    bag.listen(tablist, "keydown", (e: KeyboardEvent) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      const idx = findTabIndex(e.target);
+      if (idx === -1) return;
+      e.preventDefault();
+      tabs[idx]!.click();
+    });
+  }
+
+  const bindBeforeMatchListeners = () => {
+    itemBag.destroy();
+    itemBag = createDisposeBag();
+    if (panelHideMode !== "until-found") return;
+    tabs.forEach((t, i) => {
+      const p = panelOf(valOf(t, i), i);
+      if (p) {
+        itemBag.listen(p, "beforematch", () => {
+          apply(valOf(t, i), true);
+          roving.syncTabStops(t);
+        });
+      }
+    });
+  };
+
+  bindBeforeMatchListeners();
+  apply(active, false);
 
   return {
     get value() {
@@ -850,6 +881,23 @@ export function bindTabsBehavior(
       apply(v, true);
       const idx = tabs.findIndex((t, i) => valOf(t, i) === v);
       if (idx !== -1 && tabs[idx]) roving.syncTabStops(tabs[idx]);
+    },
+    sync(nextTabs, nextPanels, nextActive) {
+      tabs = nextTabs;
+      panels = nextPanels;
+      bindBeforeMatchListeners();
+      let resolved = nextActive ?? active;
+      let resolvedIdx = resolved
+        ? tabs.findIndex((t, i) => valOf(t, i) === resolved)
+        : -1;
+      if (resolvedIdx === -1) {
+        resolvedIdx = tabs.length > 0 ? 0 : -1;
+        resolved = resolvedIdx !== -1 ? valOf(tabs[0]!, 0) : "";
+      }
+      apply(resolved, false);
+      if (resolvedIdx !== -1 && tabs[resolvedIdx]) {
+        roving.syncTabStops(tabs[resolvedIdx]);
+      }
     },
     destroy: () => bag.destroy(),
   };

@@ -307,11 +307,20 @@ describe("Upstream workbench-shell, workspace/directory pickers, settings-dialog
     ).toHaveLength(7);
     expect(loadedMoreGroups).toEqual(["/work/pretty-aui"]);
 
-    // Click Open in Extra Side Chat quick action on row s-2
-    const splitBtn = treeHost.querySelector<HTMLButtonElement>(
-      '[data-session-id="s-2"] .aui-organizer__quick',
+    // Workspace tree rows omit the inline quick split button; Open in Extra Side Chat lives in the row overflow menu
+    expect(
+      treeHost.querySelector('[data-session-id="s-2"] .aui-organizer__quick'),
+    ).toBeNull();
+    const s2MoreBtn = treeHost.querySelector<HTMLButtonElement>(
+      '[data-session-id="s-2"] [data-row-action="more"]',
     )!;
-    splitBtn.click();
+    s2MoreBtn.click();
+    const splitMenuItem = document.querySelector<HTMLButtonElement>(
+      '.aui-menu__item[data-menu-id="open-split"]',
+    )!;
+    expect(splitMenuItem).not.toBeNull();
+    splitMenuItem.click();
+    await Promise.resolve();
     expect(splitOpened).toEqual(["s-2"]);
 
     // Verify DSH Workspaces section header + View options menu (Subagents & Archived checkable items)

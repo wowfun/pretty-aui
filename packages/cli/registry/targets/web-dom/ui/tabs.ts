@@ -90,6 +90,14 @@ export function createTabs(options: CreateTabsOptions): MountedTabs {
       return handle.value;
     },
     select: (value) => handle.select(value),
+    sync(nextTabs, nextPanels, nextActive) {
+      tabsByValue.clear();
+      for (const tab of nextTabs) {
+        const val = tab.dataset["value"];
+        if (val) tabsByValue.set(val, tab);
+      }
+      handle.sync(nextTabs, nextPanels, nextActive);
+    },
     setTabLabel(value, label) {
       const btn = tabsByValue.get(value);
       if (btn && btn.textContent !== label) btn.textContent = label;

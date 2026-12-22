@@ -58,6 +58,7 @@ const STYLES_ORDER = [
   "segmented-control.css",
   "trajectory.css",
   "workbench.css",
+  "companion-dock.css",
 ];
 
 const RECIPES = {
@@ -421,6 +422,20 @@ const RECIPES = {
     derivedFrom: ["deepseek-harness"],
     recipeDeps: [],
     styleDeps: ["tokens.css", "base.css", "controls.css", "workbench.css"],
+    packageDeps: ["core"],
+  },
+  "companion-dock": {
+    name: "companion-dock",
+    uiFile: "companion-dock",
+    derivedFrom: ["deepseek-harness"],
+    recipeDeps: ["icons", "menu"],
+    styleDeps: [
+      "tokens.css",
+      "base.css",
+      "controls.css",
+      "overlays.css",
+      "companion-dock.css",
+    ],
     packageDeps: ["core"],
   },
   "chat-activity": {

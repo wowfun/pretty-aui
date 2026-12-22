@@ -19,6 +19,11 @@ export interface MountHoverPreviewsOptions extends Omit<
 > {
   readonly labels?: HoverPreviewLabels;
   readonly theme?: "light" | "dark" | "system" | "host";
+  readonly onNavigate?: (
+    url: string,
+    noteId: string,
+    event: MouseEvent,
+  ) => void;
 }
 
 export function mountHoverPreviews(
@@ -31,6 +36,7 @@ export function mountHoverPreviews(
       : (rootNode.ownerDocument ?? document);
   const suffix = options.labels?.previewAriaSuffix ?? "preview";
   const errorCopy = options.labels?.loadError ?? "";
+  let controller: HoverPreviewController | null = null;
 
   const mountCard = (ctx: PreviewCardMountContext): MountedPreviewCard => {
     const surface = doc.createElement("aside");
@@ -51,6 +57,7 @@ export function mountHoverPreviews(
     const titleLink = doc.createElement("a");
     titleLink.className = "aui-hover-preview__title-link";
     titleLink.href = ctx.entry.url;
+    titleLink.dataset["previewNavId"] = ctx.entry.id;
     titleLink.textContent = ctx.entry.title;
     h2.appendChild(titleLink);
     header.appendChild(h2);
@@ -71,6 +78,32 @@ export function mountHoverPreviews(
     body.appendChild(summaryP);
 
     surface.append(header, body);
+    if (options.onNavigate) {
+      surface.addEventListener("click", (ev: MouseEvent) => {
+        if (
+          ev.defaultPrevented ||
+          ev.button !== 0 ||
+          ev.metaKey ||
+          ev.ctrlKey ||
+          ev.shiftKey ||
+          ev.altKey
+        ) {
+          return;
+        }
+        const link =
+          ev.target instanceof Element
+            ? ev.target.closest<HTMLAnchorElement>(
+                "a[data-note-id], a[data-preview-nav-id]",
+              )
+            : null;
+        const noteId = link?.dataset["noteId"] ?? link?.dataset["previewNavId"];
+        if (link && noteId) {
+          ev.preventDefault();
+          controller?.closeFromDepth(0);
+          options.onNavigate?.(link.getAttribute("href") ?? "", noteId, ev);
+        }
+      });
+    }
     surface.dataset["open"] = "true";
     (ctx.anchor.closest("dialog[open]") ?? doc.body).appendChild(surface);
 
@@ -104,10 +137,11 @@ export function mountHoverPreviews(
     };
   };
 
-  return createHoverPreviewController({
+  controller = createHoverPreviewController({
     ...options,
     mountCard,
   });
+  return controller;
 }
 
 export type { PreviewCatalog };

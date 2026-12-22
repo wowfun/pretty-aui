@@ -55,6 +55,7 @@ export interface SanitizePreviewOptions {
   catalogBaseUrl?: string;
   contentSelector?: string;
   maxNodes?: number;
+  preserveLeadingBlocks?: boolean;
 }
 
 export interface SanitizedPreviewResult {
@@ -107,15 +108,17 @@ export function sanitizePreviewFragment(
   );
   if (!src) throw new TypeError("Missing preview content");
 
-  if (src.firstElementChild?.tagName === "H1") src.firstElementChild.remove();
-  const firstP = src.querySelector("p");
-  if (firstP) {
-    let b: Element = firstP;
-    while (b.parentElement && b.parentElement !== src) {
+  if (!options.preserveLeadingBlocks) {
+    if (src.firstElementChild?.tagName === "H1") src.firstElementChild.remove();
+    const firstP = src.querySelector("p");
+    if (firstP) {
+      let b: Element = firstP;
+      while (b.parentElement && b.parentElement !== src) {
+        while (b.previousSibling) b.previousSibling.remove();
+        b = b.parentElement;
+      }
       while (b.previousSibling) b.previousSibling.remove();
-      b = b.parentElement;
     }
-    while (b.previousSibling) b.previousSibling.remove();
   }
 
   let nodeCount = 0;
@@ -168,6 +171,9 @@ export function sanitizePreviewFragment(
           a.className = "website-link";
           a.setAttribute("data-note-id", entry.id);
           a.setAttribute("href", entry.url);
+          if (el.getAttribute("data-autolink") === "true") {
+            a.setAttribute("data-autolink", "true");
+          }
           walkChildren(el, a, depth + 1);
           into.appendChild(a);
           return;

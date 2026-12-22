@@ -65,7 +65,7 @@ describe("Canonical UI recipes DOM behavior, accessibility & teardown invariants
       expect(status.textContent).toBe("Unavailable");
       const bounded = mountRelationshipGraph({
         container,
-        outcome: { status: "truncated", totalNodes: 999, totalEdges: 1 },
+        outcome: { status: "stats_only", totalNodes: 999, totalEdges: 1 },
       });
       expect(broken.disposed).toBe(true);
       first.destroy();
@@ -2225,7 +2225,7 @@ describe("Canonical UI recipes DOM behavior, accessibility & teardown invariants
           edges: [{ source: "a", target: "b", kind: "link" }],
         },
       });
-      expect(graph.status).toBe("ready");
+      expect(graph.status).toBe("complete");
       expect(fillStyles.every((val) => !val.includes("light-dark("))).toBe(
         true,
       );

@@ -19,6 +19,7 @@ import {
   type MountedPreviewCard,
   type PreviewCatalogEntry,
 } from "@pretty-aui/wikilink";
+import { mountHoverPreviews } from "../../packages/cli/registry/targets/web-dom/ui/hover-preview.js";
 import { mountRelationshipGraph } from "../../packages/cli/registry/targets/web-dom/ui/relationship-graph.js";
 
 describe("@pretty-aui/wikilink OFM syntax scanner conformance", () => {
@@ -134,7 +135,7 @@ describe("@pretty-aui/wikilink preview sanitizer, stream limits & nested stack",
           <div class="meta-bar">Stripped pre-paragraph metadata</div>
           <p onclick="alert(1)">
             Hello <strong>world</strong>,
-            <a class="custom" onclick="evil()" data-note-id="note-b" href="/subpath/notes/b/index.html">Valid Nested</a>,
+            <a class="custom" onclick="evil()" data-note-id="note-b" data-autolink="true" href="/subpath/notes/b/index.html">Valid Nested</a>,
             <a data-note-id="note-b" href="/subpath/notes/spoofed/">Spoofed Path</a>,
             <a href="https://external.example">External Link</a>!
           </p>
@@ -172,10 +173,24 @@ describe("@pretty-aui/wikilink preview sanitizer, stream limits & nested stack",
     const validAnchor = anchors[0]!;
     expect(validAnchor.className).toBe("website-link");
     expect(validAnchor.getAttribute("data-note-id")).toBe("note-b");
+    expect(validAnchor.getAttribute("data-autolink")).toBe("true");
     expect(validAnchor.getAttribute("href")).toBe("/subpath/notes/b/");
     expect(validAnchor.getAttribute("onclick")).toBeNull();
     expect(host.textContent).toContain("Spoofed Path");
     expect(host.textContent).toContain("External Link");
+
+    const preservedLeading = sanitizePreviewFragment(
+      "<div data-note-content><h2>Overview</h2><ul><li>Lead bullet</li></ul><p>Body</p></div>",
+      {
+        catalog,
+        baseUrl: "https://docs.example/subpath/notes/a/",
+        preserveLeadingBlocks: true,
+      },
+    );
+    const fullHost = document.createElement("div");
+    fullHost.appendChild(preservedLeading.fragment);
+    expect(fullHost.querySelector("h2")?.textContent).toBe("Overview");
+    expect(fullHost.querySelector("li")?.textContent).toBe("Lead bullet");
 
     const code = host.querySelector("code")!;
     expect(code.className).toBe("language-ts");
@@ -261,6 +276,65 @@ describe("@pretty-aui/wikilink preview sanitizer, stream limits & nested stack",
       }
     },
   );
+
+  it("wires mountHoverPreviews onNavigate(url, noteId, event) cleanly without recursive title self-previews", async () => {
+    const anchor = document.createElement("a");
+    anchor.dataset["noteId"] = "note-a";
+    anchor.href = "/subpath/notes/a/";
+    document.body.append(anchor);
+
+    const onNavigate = vi.fn();
+    const controller = mountHoverPreviews({
+      anchorSelector: "a[data-note-id]",
+      loadCatalog: async () => catalog,
+      fetchHtml: async () =>
+        new Response(
+          '<div class="note-content"><p>See <a class="website-link" data-note-id="note-b" href="/subpath/notes/b/">B</a></p></div>',
+        ),
+      onNavigate,
+    });
+    try {
+      await controller.openForAnchor(anchor);
+      const card = document.querySelector<HTMLElement>("[data-note-preview]")!;
+      expect(card).not.toBeNull();
+
+      // F-10: titleLink uses data-preview-nav-id, NOT data-note-id, so custom a[data-note-id] selectors cannot recurse!
+      const titleLink = card.querySelector<HTMLAnchorElement>(
+        ".aui-hover-preview__title-link",
+      )!;
+      expect(titleLink.dataset["noteId"]).toBeUndefined();
+      expect(titleLink.dataset["previewNavId"]).toBe("note-a");
+
+      // Modifier click passes through natively without calling onNavigate
+      titleLink.dispatchEvent(
+        new MouseEvent("click", {
+          button: 0,
+          ctrlKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      expect(onNavigate).not.toHaveBeenCalled();
+
+      // Plain primary click calls onNavigate(url, noteId, event) matching relationship-graph and closes stack
+      const clickEv = new MouseEvent("click", {
+        button: 0,
+        bubbles: true,
+        cancelable: true,
+      });
+      titleLink.dispatchEvent(clickEv);
+      expect(clickEv.defaultPrevented).toBe(true);
+      expect(onNavigate).toHaveBeenCalledWith(
+        "/subpath/notes/a/",
+        "note-a",
+        clickEv,
+      );
+      expect(document.querySelector("[data-note-preview]")).toBeNull();
+    } finally {
+      controller.destroy();
+      anchor.remove();
+    }
+  });
 
   it("supports nested previews up to maxStackDepth and clones cached fragments so LRU eviction never detaches open parent cards", async () => {
     const rootLink = document.createElement("a");
@@ -627,7 +701,7 @@ describe("@pretty-aui/wikilink force graph solver, outline & backlinks", () => {
       "global",
     );
     expect(
-      graph.status === "ready" && graph.nodes.map((n) => n.degree),
+      graph.status === "complete" && graph.nodes.map((n) => n.degree),
     ).toEqual([1, 2, 1]);
     for (const mode of ["compact", "expanded", "global"] as const) {
       const radius = (degree: number) => computeGraphNodeRadius(degree, mode);
@@ -658,8 +732,8 @@ describe("@pretty-aui/wikilink force graph solver, outline & backlinks", () => {
       { currentId: "n-0", nodes, edges },
       "global",
     );
-    expect(validated.status).toBe("ready");
-    if (validated.status !== "ready") return;
+    expect(validated.status).toBe("complete");
+    if (validated.status !== "complete") return;
 
     const engine = createForceGraphEngine({
       nodes: validated.nodes,
@@ -899,8 +973,8 @@ describe("@pretty-aui/wikilink force graph solver, outline & backlinks", () => {
     expect(graph.y[0]).toBeLessThanOrEqual(graph.height - graph.radius[0]!);
   });
 
-  it("surfaces truncated summary counts cleanly when nodes and edges are omitted", () => {
-    const truncated = validateGraphPayload(
+  it("distinguishes partial pruned subgraphs from stats-only fallbacks and supports searchable focus", () => {
+    const statsOnly = validateGraphPayload(
       {
         truncated: true,
         total_nodes: 912,
@@ -910,22 +984,253 @@ describe("@pretty-aui/wikilink force graph solver, outline & backlinks", () => {
       },
       "global",
     );
-    expect(truncated).toEqual({
-      status: "truncated",
+    expect(statsOnly).toEqual({
+      status: "stats_only",
       totalNodes: 912,
       totalEdges: 3410,
     });
 
-    // parseLocalGraphTemplate honours producer attributes without serializing innerHTML
+    const partialGlobal = validateGraphPayload(
+      {
+        status: "partial",
+        partial: true,
+        total_nodes: 420,
+        total_edges: 1300,
+        nodes: [
+          { id: "hub", title: "CogNexus", url: "/cognexus/" },
+          { id: "leaf", title: "Auto Link", url: "/auto-link/" },
+        ],
+        edges: [{ source: "hub", target: "leaf", kind: "link", count: 2 }],
+      },
+      "global",
+    );
+    expect(partialGlobal.status).toBe("partial");
+    if (partialGlobal.status !== "partial") return;
+    expect(partialGlobal.partial).toBe(true);
+    expect(partialGlobal.totalNodes).toBe(420);
+    expect(partialGlobal.nodes.length).toBe(2);
+
+    // parseLocalGraphTemplate renders partial pruned templates instead of collapsing to empty stats_only
+    const partialTpl = document.createElement("template");
+    partialTpl.dataset["partial"] = "true";
+    partialTpl.dataset["totalNodes"] = "54";
+    partialTpl.dataset["totalEdges"] = "96";
+    partialTpl.innerHTML = [
+      '<span data-graph-node data-node-id="n-0" data-node-title="Origin" data-node-url="/n-0/"></span>',
+      '<span data-graph-node data-node-id="n-1" data-node-title="Segment Index" data-node-url="/n-1/"></span>',
+      '<span data-graph-edge data-edge-source="n-0" data-edge-target="n-1" data-edge-kind="link"></span>',
+    ].join("");
+    const parsedPartial = parseLocalGraphTemplate(partialTpl, "n-0");
+    expect(parsedPartial.status).toBe("partial");
+    if (parsedPartial.status === "partial") {
+      expect(parsedPartial.totalNodes).toBe(54);
+      expect(parsedPartial.nodes.length).toBe(2);
+    }
+
+    // Empty truncated template still returns stats_only cleanly
     const tpl = document.createElement("template");
     tpl.dataset["truncated"] = "true";
     tpl.dataset["totalNodes"] = "512";
     tpl.dataset["totalEdges"] = "1800";
     expect(parseLocalGraphTemplate(tpl, "n-0")).toEqual({
-      status: "truncated",
+      status: "stats_only",
       totalNodes: 512,
       totalEdges: 1800,
     });
+
+    // F-14: omitted or malformed counts never fabricate fake 33/65 or NaN counts
+    const unknownStatsTpl = document.createElement("template");
+    unknownStatsTpl.dataset["graphStatus"] = "stats_only";
+    unknownStatsTpl.dataset["totalNodes"] = "not-a-number";
+    expect(parseLocalGraphTemplate(unknownStatsTpl, "n-0")).toEqual({
+      status: "stats_only",
+      totalNodes: null,
+      totalEdges: null,
+    });
+
+    // F-14: stats_only mount reports partial: false and count-free copy when totals are null
+    const unknownHost = document.body.appendChild(
+      document.createElement("div"),
+    );
+    const unknownMounted = mountRelationshipGraph({
+      container: unknownHost,
+      outcome: { status: "stats_only", totalNodes: null, totalEdges: null },
+      reducedMotion: true,
+    });
+    expect(unknownMounted.status).toBe("stats_only");
+    expect(unknownMounted.partial).toBe(false);
+    expect(unknownHost.querySelector("[data-graph-status]")?.textContent).toBe(
+      "Graph too large to display.",
+    );
+    unknownMounted.destroy();
+    unknownHost.remove();
+
+    // F-14: deduplicated edge with count=2 and total_edges=2 stays complete
+    const completeMultiLink = validateGraphPayload(
+      {
+        currentId: "a",
+        total_nodes: 2,
+        total_edges: 2,
+        nodes: [
+          { id: "a", title: "Alpha", url: "/a/" },
+          { id: "b", title: "Beta", url: "/b/" },
+        ],
+        edges: [{ source: "a", target: "b", kind: "link", count: 2 }],
+      },
+      "local",
+    );
+    expect(completeMultiLink.status).toBe("complete");
+
+    // Mount partial searchable graph: renders interactive canvas + partial banner + IME-safe search
+    const host = document.body.appendChild(document.createElement("div"));
+    const mounted = mountRelationshipGraph({
+      container: host,
+      outcome: partialGlobal,
+      mode: "global",
+      searchable: true,
+      reducedMotion: true,
+    });
+    try {
+      expect(mounted.status).toBe("partial");
+      expect(mounted.partial).toBe(true);
+      expect(host.dataset["graphPartial"]).toBe("true");
+      expect(host.querySelector("canvas")).not.toBeNull();
+      expect(host.querySelector("[data-graph-status]")?.textContent).toContain(
+        "Showing 2 of 420 notes",
+      );
+
+      const input = host.querySelector<HTMLInputElement>(
+        "[data-graph-search]",
+      )!;
+      expect(input).not.toBeNull();
+      input.value = "Auto";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      expect(host.querySelectorAll('[data-search-match="true"]').length).toBe(
+        1,
+      );
+
+      // Composing Enter must not move focus away from the search input
+      input.focus();
+      const composingEnter = new KeyboardEvent("keydown", {
+        key: "Enter",
+        isComposing: true,
+        bubbles: true,
+      });
+      input.dispatchEvent(composingEnter);
+      expect(document.activeElement).toBe(input);
+
+      // Confirmed Enter centers & focuses the matched node link
+      input.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+      );
+      expect(
+        (document.activeElement as HTMLElement | null)?.getAttribute("href"),
+      ).toBe("/auto-link/");
+
+      // F-18: programmatic setSearchQuery syncs search input value & localized count
+      mounted.setSearchQuery("Cog");
+      expect(input.value).toBe("Cog");
+      expect(host.querySelector("[data-graph-search-count]")?.textContent).toBe(
+        "1 of 2 notes",
+      );
+
+      // Escape clears input and active search
+      input.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+      );
+      expect(input.value).toBe("");
+    } finally {
+      mounted.destroy();
+      host.remove();
+    }
+  });
+
+  it("highlights between-match edges in accent pass, debounces aria-live count, and prevents default on Escape unpin", async () => {
+    vi.useFakeTimers();
+    const host = document.createElement("div");
+    document.body.append(host);
+    const strokeStyles: string[] = [];
+    const fakeCtx = {
+      setTransform: vi.fn(),
+      clearRect: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      beginPath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      arc: vi.fn(),
+      stroke: vi.fn(function (this: { strokeStyle: string }) {
+        strokeStyles.push(this.strokeStyle);
+      }),
+      fill: vi.fn(),
+      setLineDash: vi.fn(),
+      measureText: vi.fn(() => ({ width: 24 })),
+      strokeText: vi.fn(),
+      fillText: vi.fn(),
+      strokeStyle: "",
+      fillStyle: "",
+      globalAlpha: 1,
+      lineWidth: 1,
+      lineJoin: "round",
+      font: "",
+      textBaseline: "top",
+      textAlign: "center",
+    };
+    const ctxSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, "getContext")
+      .mockReturnValue(fakeCtx as unknown as CanvasRenderingContext2D);
+    try {
+      const mounted = mountRelationshipGraph({
+        container: host,
+        mode: "global",
+        searchable: true,
+        reducedMotion: true,
+        payload: {
+          nodes: [
+            { id: "alpha", title: "Alpha", url: "/alpha/", degree: 5 },
+            { id: "beta", title: "Alpha Beta", url: "/beta/", degree: 2 },
+            { id: "gamma", title: "Alpha Gamma", url: "/gamma/", degree: 1 },
+          ],
+          edges: [{ source: "beta", target: "gamma", kind: "link" }],
+        },
+      });
+      try {
+        // Multi-match search: primary is "alpha", matched pair beta-gamma edge must paint in accent pass
+        strokeStyles.length = 0;
+        mounted.setSearchQuery("Alpha");
+        expect(
+          host.querySelector("[data-graph-search-count]")?.textContent,
+        ).toBe("3 of 3 notes");
+        // Live region announcement is debounced so rapid typing does not spam assistive tech
+        expect(
+          host.querySelector("[data-graph-search-live]")?.textContent,
+        ).toBe("");
+        await vi.advanceTimersByTimeAsync(250);
+        expect(
+          host.querySelector("[data-graph-search-live]")?.textContent,
+        ).toBe("3 of 3 notes");
+        // The single edge (beta-gamma) is between two search matches (neither is primary "alpha"),
+        // so it must be painted in the accented non-dimmed pass (#7c3aed light fallback), not dimmed edge color.
+        expect(strokeStyles).toContain("#7c3aed");
+
+        // Escape when unpinning a focused node calls preventDefault() so enclosing dialogs stay open
+        mounted.setSearchQuery("");
+        expect(mounted.focusNode("beta")).toBe(true);
+        const esc = new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        });
+        host.dispatchEvent(esc);
+        expect(esc.defaultPrevented).toBe(true);
+      } finally {
+        mounted.destroy();
+      }
+    } finally {
+      ctxSpy.mockRestore();
+      vi.useRealTimers();
+      host.remove();
+    }
   });
 
   it("tracks active outline headings and groups backlinks deterministically", () => {
@@ -1118,7 +1423,7 @@ describe("@pretty-aui/wikilink force graph solver, outline & backlinks", () => {
     });
 
     try {
-      expect(mounted.status).toBe("ready");
+      expect(mounted.status).toBe("complete");
       expect(arcsDrawn).toBe(2);
       expect(textsDrawn).toBe(2);
       expect(linesDrawn).toBe(1);

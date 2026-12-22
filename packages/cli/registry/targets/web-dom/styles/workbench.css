@@ -97,6 +97,16 @@
     border-inline-start: var(--aui-border-hairline) solid var(--aui-border-l2);
   }
 
+  .aui-workbench:is(
+      [data-companion-mode="takeover"],
+      [data-companion-mode="fullscreen"]
+    )
+    .aui-workbench__companion {
+    flex: 1 1 auto;
+    inline-size: 100%;
+    border-inline-start: 0;
+  }
+
   :is(.aui-workbench__primary, .aui-workbench__companion) > .aui-session {
     border: 0;
     border-radius: 0;

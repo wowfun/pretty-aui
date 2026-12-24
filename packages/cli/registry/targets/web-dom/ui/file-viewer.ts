@@ -86,6 +86,8 @@ export interface FileViewerPageChunk {
   readonly eof: boolean;
   readonly nextOffset?: number;
   readonly version?: string;
+  readonly editable?: boolean;
+  readonly notEditableReason?: string;
 }
 
 export type FileViewerSaveResult =
@@ -225,26 +227,36 @@ export interface MountedFileViewer extends Destroyable {
   ): Promise<FileViewerCloseDecision>;
 }
 
-export function hasMixedLineEndings(raw: string): boolean {
-  let hasCrlf = false;
-  let hasLoneLf = false;
-  const start = raw.charCodeAt(0) === 0xfeff ? 1 : 0;
-  for (let i = start; i < raw.length; i += 1) {
-    const code = raw.charCodeAt(i);
-    if (code === 13) {
-      if (i + 1 < raw.length && raw.charCodeAt(i + 1) === 10) {
-        hasCrlf = true;
-        i += 1;
-        if (hasLoneLf) return true;
-      } else {
-        return true;
-      }
+interface LineEndingState {
+  crlf?: boolean;
+  lf?: boolean;
+  pendingCR?: boolean;
+}
+
+// A CR at a page boundary belongs to the next LF if one arrives.
+function scanLineEndings(
+  state: LineEndingState,
+  chunk: string,
+  eof: boolean,
+): boolean {
+  for (let i = 0; i < chunk.length; i++) {
+    const code = chunk.charCodeAt(i);
+    if (state.pendingCR) {
+      if (code !== 10 || state.lf) return true;
+      state.pendingCR = false;
+      state.crlf = true;
+    } else if (code === 13) {
+      state.pendingCR = true;
     } else if (code === 10) {
-      hasLoneLf = true;
-      if (hasCrlf) return true;
+      if (state.crlf) return true;
+      state.lf = true;
     }
   }
-  return false;
+  return eof && Boolean(state.pendingCR);
+}
+
+export function hasMixedLineEndings(raw: string): boolean {
+  return scanLineEndings({}, raw, true);
 }
 
 export function decodeEditableText(raw: string): DecodedEditableText {
@@ -554,6 +566,36 @@ export function mountFileViewer(
   let sourceVersion: string | undefined;
   let sourceEditable = true;
   let sourceNotEditableReason: string | undefined;
+  let lineEndings: LineEndingState = {};
+  const updateEditability = (
+    chunk: FileViewerPageChunk | FileViewerTextDocument,
+  ) => {
+    if (chunk.editable === false) {
+      sourceEditable = false;
+      if (chunk.notEditableReason)
+        sourceNotEditableReason = chunk.notEditableReason;
+    }
+    if (
+      sourceEditable &&
+      scanLineEndings(lineEndings, chunk.content, chunk.eof)
+    ) {
+      sourceEditable = false;
+      sourceNotEditableReason ??=
+        labels?.mixedLineEndingsReadOnly ??
+        "Files with mixed line endings are read-only.";
+    }
+  };
+  const replaceSource = (source: FileViewerTextDocument) => {
+    sourceText = source.content;
+    sourceEof = source.eof;
+    sourceLoadedViaPaging = !source.eof;
+    sourceNextOffset = source.nextOffset ?? source.size;
+    sourceVersion = source.version;
+    sourceEditable = true;
+    sourceNotEditableReason = source.notEditableReason;
+    lineEndings = {};
+    updateEditability(source);
+  };
 
   // Edit buffer state
   interface EditorLineRowDom {
@@ -977,11 +1019,15 @@ export function mountFileViewer(
     wrapBtn.hidden = !inSourceView && !inEditMode;
     wrapBtn.setAttribute("aria-pressed", String(inEditMode ? editWrap : wrap));
     copyBtn.hidden = !(isTextLike && !loading && mode === "view");
+    if (loadMoreBtnEl) {
+      loadMoreBtnEl.disabled = loadingMore || loadingEdit;
+    }
   };
 
   // Source viewport rendering helpers
   let sourceLinesEl: HTMLDivElement | null = null;
   let loadMoreWrapEl: HTMLDivElement | null = null;
+  let loadMoreBtnEl: HTMLButtonElement | null = null;
   let renderedLineCount = 0;
 
   const appendSourceLines = (chunk: string, isInitial: boolean) => {
@@ -1008,19 +1054,23 @@ export function mountFileViewer(
         ".aui-file-viewer__code",
       );
       if (codeEl) {
-        codeEl.textContent = (codeEl.textContent ?? "") + (parts[0] ?? "");
+        const previous = codeEl.textContent ?? "";
+        const joined =
+          chunk.startsWith("\n") && previous.endsWith("\r")
+            ? previous.slice(0, -1)
+            : previous;
+        codeEl.textContent = joined + (parts[0] ?? "");
       }
       startIndex = 1;
     }
 
     const frag = doc.createDocumentFragment();
     for (let i = startIndex; i < parts.length; i += 1) {
-      // Omit phantom empty trailing line after final newline when EOF
+      // Omit phantom empty trailing line after any chunk ending in '\n' (both paged and EOF)
       if (
         i === parts.length - 1 &&
         parts[i] === "" &&
         normalizedChunk.endsWith("\n") &&
-        sourceEof &&
         (renderedLineCount > 0 || i > 0)
       ) {
         break;
@@ -1076,7 +1126,11 @@ export function mountFileViewer(
     if (!editorLinesEl || !editorSurfaceEl) return;
 
     // Fast path for normal single-line edits: avoid splitting the entire file and iterating all rows.
-    if (editorLineRows.length > 0 && lastSyncedEditorText.length > 0) {
+    if (
+      editorSurfaceEl.dataset["gutter"] !== "off" &&
+      editorLineRows.length > 0 &&
+      lastSyncedEditorText.length > 0
+    ) {
       if (text === lastSyncedEditorText) {
         syncEditorActiveLine();
         return;
@@ -1130,6 +1184,28 @@ export function mountFileViewer(
           return;
         }
       }
+    }
+
+    const totalLines = countLines(text);
+    if (totalLines > MAX_RENDERED_SOURCE_LINES) {
+      if (editorSurfaceEl.dataset["gutter"] !== "off") {
+        announce(
+          labels?.gutterHidden ?? "Line numbers hidden for large files.",
+        );
+        editorSurfaceEl.dataset["gutter"] = "off";
+      }
+      if (editorLineRows.length > 0) {
+        editorLinesEl.replaceChildren();
+        editorLineRows = [];
+      }
+      editorLinesEl.hidden = true;
+      editorSurfaceEl.style.removeProperty("--aui-editor-gutter-width");
+      lastSyncedEditorText = text;
+      return;
+    }
+    if (editorSurfaceEl.dataset["gutter"] === "off") {
+      delete editorSurfaceEl.dataset["gutter"];
+      editorLinesEl.hidden = false;
     }
 
     const lines = text.split("\n");
@@ -1323,6 +1399,7 @@ export function mountFileViewer(
     sourceLinesCapped = false;
     sourceLinesEl = null;
     loadMoreWrapEl = null;
+    loadMoreBtnEl = null;
 
     if (loading) {
       const stateEl = doc.createElement("div");
@@ -1594,12 +1671,13 @@ export function mountFileViewer(
     btn.type = "button";
     btn.className = "aui-btn";
     btn.textContent = labels?.loadMore ?? "Load more";
-    btn.disabled = loadingMore;
+    loadMoreBtnEl = btn;
     btn.addEventListener("click", () => {
-      if (loadingMore || !options.onLoadMore) return;
+      if (btn !== loadMoreBtnEl || btn.disabled || !options.onLoadMore) return;
       const genAtStart = docGeneration;
+      const isCurrent = () => !bag.isDestroyed && genAtStart === docGeneration;
       loadingMore = true;
-      btn.disabled = true;
+      syncHeaderControls();
       void options
         .onLoadMore({
           offset: sourceNextOffset,
@@ -1608,7 +1686,7 @@ export function mountFileViewer(
             : {}),
         })
         .then((chunk) => {
-          if (bag.isDestroyed || genAtStart !== docGeneration) return;
+          if (!isCurrent()) return;
           sourceTextEndsWithNewlineBeforeAppend =
             sourceText.length === 0 || sourceText.endsWith("\n");
           sourceText += chunk.content;
@@ -1619,6 +1697,7 @@ export function mountFileViewer(
           if (chunk.version !== undefined) {
             sourceVersion = chunk.version;
           }
+          updateEditability(chunk);
           if (currentDoc?.kind === "markdown" && mdView) {
             mdView.updateText(sourceText, true);
           } else {
@@ -1626,20 +1705,21 @@ export function mountFileViewer(
           }
           if (sourceEof || sourceLinesCapped) {
             footer.remove();
+            if (loadMoreBtnEl === btn) loadMoreBtnEl = null;
           }
+          syncHeaderControls();
           applyPendingReveal();
         })
         .catch((err: unknown) => {
-          if (bag.isDestroyed || genAtStart !== docGeneration) return;
+          if (!isCurrent()) return;
           const msg =
             err instanceof Error && err.message ? err.message : String(err);
           showNotice(msg);
         })
         .finally(() => {
-          if (!bag.isDestroyed && genAtStart === docGeneration) {
-            loadingMore = false;
-            btn.disabled = false;
-          }
+          if (!isCurrent()) return;
+          loadingMore = false;
+          syncHeaderControls();
         });
     });
     footer.appendChild(btn);
@@ -1675,7 +1755,7 @@ export function mountFileViewer(
     }
     if (mode === "edit") return true;
 
-    const genAtStart = docGeneration;
+    if (loading || loadingEdit) return false;
     clearBanners();
     if (
       !sourceEof ||
@@ -1691,26 +1771,20 @@ export function mountFileViewer(
         syncHeaderControls();
         return false;
       }
+      // Invalidate any in-flight Load more page request before loading the full document for Edit mode.
+      const genAtStart = ++docGeneration;
+      loadingMore = false;
       loadingEdit = true;
       syncHeaderControls();
       try {
         const fullDoc = await options.loadFullForEdit();
         if (bag.isDestroyed || genAtStart !== docGeneration) return false;
         currentDoc = fullDoc;
-        sourceText = fullDoc.content;
-        sourceEof = fullDoc.eof;
-        sourceLoadedViaPaging = !fullDoc.eof;
-        sourceNextOffset = fullDoc.nextOffset ?? fullDoc.size;
-        sourceVersion = fullDoc.version;
-        sourceEditable = fullDoc.editable !== false;
-        sourceNotEditableReason = fullDoc.notEditableReason;
-        if (sourceEditable && hasMixedLineEndings(sourceText)) {
-          sourceEditable = false;
-          sourceNotEditableReason ??=
-            labels?.mixedLineEndingsReadOnly ??
-            "Files with mixed line endings are read-only.";
-        }
+        replaceSource(fullDoc);
         if (!sourceEditable || !sourceEof) {
+          // The replacement may be complete but read-only. Retire the old
+          // paging controls and show the content that is now in memory.
+          renderBody();
           if (!silentFailure) {
             showNotice(
               sourceNotEditableReason ??
@@ -1719,7 +1793,6 @@ export function mountFileViewer(
                 "File cannot be edited safely.",
             );
           }
-          syncHeaderControls();
           return false;
         }
       } catch (err) {
@@ -1732,14 +1805,14 @@ export function mountFileViewer(
         syncHeaderControls();
         return false;
       } finally {
-        loadingEdit = false;
         if (!bag.isDestroyed && genAtStart === docGeneration) {
+          loadingEdit = false;
           syncHeaderControls();
         }
       }
+      if (bag.isDestroyed || genAtStart !== docGeneration) return false;
     }
 
-    if (bag.isDestroyed || genAtStart !== docGeneration) return false;
     const decoded = decodeEditableText(sourceText);
     baselineNormalized = decoded.normalized;
     editMeta = decoded.meta;
@@ -2581,19 +2654,7 @@ export function mountFileViewer(
 
     let shouldAutoUpgradeToEdit = false;
     if (nextDoc.kind === "text" || nextDoc.kind === "markdown") {
-      sourceText = nextDoc.content;
-      sourceEof = nextDoc.eof;
-      sourceLoadedViaPaging = !nextDoc.eof;
-      sourceNextOffset = nextDoc.nextOffset ?? nextDoc.size;
-      sourceVersion = nextDoc.version;
-      sourceEditable = nextDoc.editable !== false;
-      sourceNotEditableReason = nextDoc.notEditableReason;
-      if (sourceEditable && hasMixedLineEndings(sourceText)) {
-        sourceEditable = false;
-        sourceNotEditableReason ??=
-          labels?.mixedLineEndingsReadOnly ??
-          "Files with mixed line endings are read-only.";
-      }
+      replaceSource(nextDoc);
       if (
         defaultMode === "edit" &&
         !readOnly &&

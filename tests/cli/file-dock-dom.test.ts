@@ -1349,6 +1349,7 @@ describe("Workbench companion dock, pinned organizer, file tree, and file viewer
 
     expect(hasMixedLineEndings("a\r\nb\nc\r\n")).toBe(true);
     expect(hasMixedLineEndings("a\rb\n")).toBe(true);
+    expect(hasMixedLineEndings("a\r")).toBe(true);
     expect(hasMixedLineEndings("a\r\nb\r\n")).toBe(false);
     expect(hasMixedLineEndings("a\nb\n")).toBe(false);
 
@@ -3617,5 +3618,345 @@ describe("Workbench companion dock, pinned organizer, file tree, and file viewer
     expect(dockCss).toContain("to left");
     expect(dockCss).toContain("aui-dock-status-pulse");
     expect(dockCss).toContain("--aui-state-success-solid");
+  });
+
+  it("checks line endings across pages without rejecting a split CRLF", async () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    const pages = [
+      { content: "\nbeta\r\n", eof: false, nextOffset: 13 },
+      { content: "gamma\n", eof: true },
+    ];
+    const viewer = mountFileViewer({
+      container: host,
+      relativePath: "seams.txt",
+      onSave: async () => ({ ok: true }),
+      onLoadMore: async () => pages.shift()!,
+    });
+    viewer.setDocument({
+      kind: "text",
+      relativePath: "seams.txt",
+      content: "alpha\r",
+      size: 19,
+      eof: false,
+      nextOffset: 6,
+    });
+    const toggle = host.querySelector<HTMLButtonElement>(
+      '[data-viewer-action="toggle-mode"]',
+    )!;
+    const more = host.querySelector<HTMLButtonElement>(
+      ".aui-file-viewer__load-more button",
+    )!;
+    expect(toggle.disabled).toBe(false);
+    more.click();
+    await vi.waitFor(() => expect(more.disabled).toBe(false));
+    expect(
+      Array.from(
+        host.querySelectorAll(".aui-file-viewer__code"),
+        (row) => row.textContent,
+      ),
+    ).toEqual(["alpha", "beta"]);
+    expect(toggle.disabled).toBe(false);
+    more.click();
+    await vi.waitFor(() => expect(toggle.disabled).toBe(true));
+    expect(toggle.title).toMatch(/mixed line endings/i);
+    viewer.destroy();
+    host.remove();
+  });
+
+  it("shows the full read-only preview when an edit upgrade finds mixed endings", async () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    const first = {
+      kind: "text" as const,
+      relativePath: "mixed.txt",
+      content: "alpha\r\n",
+      size: 12,
+      eof: false,
+      nextOffset: 7,
+    };
+    const viewer = mountFileViewer({
+      container: host,
+      relativePath: first.relativePath,
+      onSave: async () => ({ ok: true }),
+      onLoadMore: async () => ({ content: "beta\n", eof: true }),
+      loadFullForEdit: async () => ({
+        ...first,
+        content: "alpha\r\nbeta\n",
+        eof: true,
+      }),
+    });
+    viewer.setDocument(first);
+    const toggle = host.querySelector<HTMLButtonElement>(
+      '[data-viewer-action="toggle-mode"]',
+    )!;
+    toggle.click();
+    await vi.waitFor(() => expect(toggle.title).toMatch(/mixed line endings/i));
+    expect(viewer.getMode()).toBe("view");
+    expect(viewer.bodyHost.textContent).toContain("beta");
+    expect(host.querySelector(".aui-file-viewer__load-more")).toBeNull();
+    viewer.destroy();
+    host.remove();
+  });
+
+  it("merges page seams and ignores an obsolete page after Edit starts", async () => {
+    const fvHost = document.body.appendChild(document.createElement("div"));
+    let pendingLoadMoreResolve:
+      | ((chunk: {
+          content: string;
+          eof: boolean;
+          nextOffset?: number;
+          version?: string;
+        }) => void)
+      | null = null;
+    let loadMoreCalls = 0;
+    let pendingFullResolve:
+      | ((doc: {
+          kind: "text";
+          relativePath: string;
+          content: string;
+          size: number;
+          eof: boolean;
+          version: string;
+          editable: boolean;
+        }) => void)
+      | null = null;
+    const viewer = mountFileViewer({
+      container: fvHost,
+      relativePath: "paged.txt",
+      onSave: async () => ({ ok: true, version: "sha-saved", size: 20 }),
+      onLoadMore: () => {
+        loadMoreCalls += 1;
+        return new Promise((resolveChunk) => {
+          pendingLoadMoreResolve = resolveChunk;
+        });
+      },
+      loadFullForEdit: () =>
+        new Promise((resolveDoc) => {
+          pendingFullResolve = resolveDoc;
+        }),
+    });
+    viewer.setDocument({
+      kind: "text",
+      relativePath: "paged.txt",
+      content: "alpha\n",
+      size: 30,
+      eof: false,
+      nextOffset: 6,
+      version: "v1",
+      editable: true,
+    });
+    const readLineTexts = () =>
+      Array.from(
+        fvHost.querySelectorAll<HTMLElement>(".aui-file-viewer__line"),
+      ).map((row) => ({
+        line: row.dataset["line"],
+        code: row.querySelector(".aui-file-viewer__code")?.textContent,
+      }));
+    expect(readLineTexts()).toEqual([{ line: "1", code: "alpha" }]);
+
+    // The next page ends mid-line. Entering Edit will fetch the full text.
+    fvHost
+      .querySelector<HTMLButtonElement>(".aui-file-viewer__load-more button")!
+      .click();
+    pendingLoadMoreResolve!({
+      content: "beta",
+      eof: false,
+      nextOffset: 10,
+      version: "v1",
+    });
+    await vi.waitFor(() => {
+      expect(readLineTexts()).toEqual([
+        { line: "1", code: "alpha" },
+        { line: "2", code: "beta" },
+      ]);
+    });
+
+    // Start Load more #2 and race with Edit mode transition before it settles
+    const loadMoreBtn = fvHost.querySelector<HTMLButtonElement>(
+      ".aui-file-viewer__load-more button",
+    )!;
+    loadMoreBtn.click();
+    const staleLoadMoreResolve = pendingLoadMoreResolve!;
+    expect(loadMoreCalls).toBe(2);
+
+    const editBtn = fvHost.querySelector<HTMLButtonElement>(
+      '[data-viewer-action="toggle-mode"]',
+    )!;
+    editBtn.click();
+    expect(loadMoreBtn.disabled).toBe(true);
+
+    // Late Load more resolves during/after loadFullForEdit -> MUST NOT corrupt editor!
+    staleLoadMoreResolve({
+      content: "CORRUPT_STALE_CHUNK\n",
+      eof: false,
+      nextOffset: 99,
+      version: "v-stale",
+    });
+    await Promise.resolve();
+    pendingFullResolve!({
+      kind: "text",
+      relativePath: "paged.txt",
+      content: "alpha\nbeta-gamma\n",
+      size: 17,
+      eof: true,
+      version: "sha-full",
+      editable: true,
+    });
+    await vi.waitFor(() => {
+      expect(viewer.getMode()).toBe("edit");
+    });
+    const editorTa = fvHost.querySelector<HTMLTextAreaElement>(
+      "textarea.aui-file-viewer__editor",
+    )!;
+    expect(editorTa.value).toBe("alpha\nbeta-gamma\n");
+    expect(editorTa.value).not.toContain("CORRUPT_STALE_CHUNK");
+    viewer.destroy();
+    fvHost.remove();
+  });
+
+  it("rejects overlong workspace exclusion rules", () => {
+    expect(validateExclusionRulePattern("a".repeat(257))).toMatchObject({
+      ok: false,
+      code: "too-long",
+    });
+  });
+
+  it("invalidates an in-flight search as soon as the next query is queued", async () => {
+    let resolveFirstSearch!: (res: {
+      matches: Array<{ relativePath: string }>;
+    }) => void;
+    let firstSearchAborted = false;
+    const searchController = createWorkspaceFileTreeController({
+      workspaceCwd: "/work/demo",
+      searchDebounceMs: 60,
+      listDirectory: async (relativePath) => ({ relativePath, entries: [] }),
+      searchFiles: (q, _prefs, signal) => {
+        if (q === "old") {
+          signal.addEventListener("abort", () => {
+            firstSearchAborted = true;
+          });
+          return new Promise((r) => {
+            resolveFirstSearch = r;
+          });
+        }
+        return Promise.resolve({
+          matches: [{ relativePath: "a/b/leaf.ts" }],
+        });
+      },
+    });
+    searchController.setQuery("old");
+    await new Promise((r) => setTimeout(r, 80));
+    searchController.setQuery("new");
+    expect(firstSearchAborted).toBe(true);
+    // Resolving the stale "old" search during the debounce window MUST NOT overwrite "new" searching state!
+    resolveFirstSearch({ matches: [{ relativePath: "stale.ts" }] });
+    await Promise.resolve();
+    expect(searchController.getState().searchStatus).toBe("searching");
+    expect(searchController.getState().searchMatches).toEqual([]);
+    await vi.waitFor(() => {
+      expect(searchController.getState().searchStatus).toBe("ready");
+      expect(
+        searchController.getState().searchMatches.map((m) => m.relativePath),
+      ).toEqual(["a/b/leaf.ts"]);
+    });
+
+    searchController.destroy();
+  });
+
+  it("reveals the ancestor chain before creating in a nested search result", async () => {
+    const searchController = createWorkspaceFileTreeController({
+      workspaceCwd: "/work/demo",
+      searchDebounceMs: 0,
+      listDirectory: async (rel) => {
+        if (rel === "") {
+          return {
+            relativePath: "",
+            entries: [{ name: "a", relativePath: "a", kind: "directory" }],
+          };
+        }
+        if (rel === "a") {
+          return {
+            relativePath: "a",
+            entries: [{ name: "b", relativePath: "a/b", kind: "directory" }],
+          };
+        }
+        if (rel === "a/b") {
+          return {
+            relativePath: "a/b",
+            entries: [
+              { name: "leaf.ts", relativePath: "a/b/leaf.ts", kind: "file" },
+            ],
+          };
+        }
+        return { relativePath: rel, entries: [] };
+      },
+      searchFiles: async () => ({ matches: [{ relativePath: "a/b/leaf.ts" }] }),
+    });
+    searchController.setQuery("leaf");
+    await vi.waitFor(() =>
+      expect(searchController.getState().searchStatus).toBe("ready"),
+    );
+    const treeHost = document.body.appendChild(document.createElement("div"));
+    const nestedTree = mountFileTree({
+      container: treeHost,
+      controller: searchController,
+      onSelectFile() {},
+      onTogglePinFile() {},
+      onCreateFile() {},
+    });
+    nestedTree.startCreate("file", "a/b");
+    const nestedInput = await vi.waitFor(() => {
+      const inp = treeHost.querySelector<HTMLInputElement>(
+        'input[data-tree-edit-input="create-file"]',
+      );
+      expect(inp).not.toBeNull();
+      return inp!;
+    });
+    const inlineRow = nestedInput.closest<HTMLElement>(
+      ".aui-file-tree__edit-wrap",
+    )!;
+    expect(inlineRow.style.getPropertyValue("--aui-tree-depth")).toBe("2");
+    nestedTree.destroy();
+    treeHost.remove();
+
+    searchController.destroy();
+  });
+
+  it("rebinds the navigator resize observer when its host changes", () => {
+    const searchController = createWorkspaceFileTreeController({
+      workspaceCwd: "/work/demo",
+      listDirectory: async (relativePath) => ({ relativePath, entries: [] }),
+    });
+    const observedEls: Element[] = [];
+    class TrackingRO {
+      observe(el: Element) {
+        observedEls.push(el);
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", TrackingRO);
+    try {
+      const row1 = document.body.appendChild(document.createElement("div"));
+      const host1 = row1.appendChild(document.createElement("div"));
+      const row2 = document.body.appendChild(document.createElement("div"));
+      const host2 = row2.appendChild(document.createElement("div"));
+      const nav = mountFileNavigator({
+        container: host1,
+        controller: searchController,
+        page: false,
+        onSelectFile() {},
+        onTogglePinFile() {},
+      });
+      expect(observedEls.at(-1)).toBe(row1);
+      host2.appendChild(nav.root);
+      nav.measureLayout();
+      expect(observedEls.at(-1)).toBe(row2);
+      nav.destroy();
+      row1.remove();
+      row2.remove();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    searchController.destroy();
   });
 });

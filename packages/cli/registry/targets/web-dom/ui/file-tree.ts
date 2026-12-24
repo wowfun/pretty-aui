@@ -1020,6 +1020,9 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
             await controller.loadDirectory(newParent, { force: true });
           }
           if (bag.isDestroyed) return;
+          if (hadActiveSearch) {
+            controller.retrySearch();
+          }
           render();
         }
         if (hasVisiblePath(resolvedPath)) {
@@ -1249,22 +1252,26 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
 
     const parentRel = normalizeTreeRelativePath(rawParentRelativePath);
     const launch = async () => {
-      if (controller.getState().query.trim()) {
-        controller.setQuery("");
+      const selectedParent = visibleNode(parentRel);
+      if (selectedParent && !isWritable(selectedParent)) return;
+      const current = controller;
+      await current.revealPath(parentRel);
+      if (
+        bag.isDestroyed ||
+        current !== controller ||
+        current.getState().query.trim()
+      )
+        return;
+      const parentNode = visibleNode(parentRel);
+      if (
+        parentRel &&
+        (parentNode?.kind !== "directory" || !isWritable(parentNode))
+      ) {
+        showActionError(
+          labels?.entryNotWritable ?? "This entry is no longer writable.",
+        );
+        return;
       }
-      if (parentRel) {
-        await controller.setDirectoryExpanded(parentRel, true);
-      } else {
-        await controller.loadDirectory("");
-      }
-      if (bag.isDestroyed) return;
-      const parentNode = parentRel
-        ? controller
-            .getState()
-            .visibleNodes.find(
-              (n) => n.kind === "directory" && n.relativePath === parentRel,
-            )
-        : undefined;
       const depth = parentNode ? parentNode.depth + 1 : 0;
       inlineEdit = buildInlineEditWidget({
         mode: kind === "file" ? "create-file" : "create-folder",
@@ -2836,13 +2843,29 @@ export function mountFileNavigator(
 
   options.container.appendChild(root);
 
+  const resolveHostParent = (): HTMLElement => {
+    const liveContainer = root.parentElement ?? options.container;
+    return liveContainer.parentElement ?? liveContainer;
+  };
+
+  let resizeObserver: ResizeObserver | null = null;
+  let observedResizeTarget: HTMLElement | null = null;
+
+  const ensureResizeObserverTarget = (target: HTMLElement) => {
+    if (!resizeObserver || observedResizeTarget === target) return;
+    resizeObserver.disconnect();
+    resizeObserver.observe(target);
+    observedResizeTarget = target;
+  };
+
   const measureLayout = (overrideRowWidthPx?: number): FileNavigatorMode => {
     if (isPage) {
       mode = "page";
       root.dataset["mode"] = "page";
       return "page";
     }
-    const hostParent = options.container.parentElement ?? options.container;
+    const hostParent = resolveHostParent();
+    ensureResizeObserverTarget(hostParent);
     const measured =
       overrideRowWidthPx ??
       Math.round(
@@ -2876,14 +2899,16 @@ export function mountFileNavigator(
   };
 
   if (!isPage && typeof win.ResizeObserver === "function") {
-    const target = options.container.parentElement ?? options.container;
-    const ro = new win.ResizeObserver((entries) => {
+    resizeObserver = new win.ResizeObserver((entries) => {
       const w = entries[0]?.contentRect?.width;
       if (w && w > 0) measureLayout(Math.round(w));
       else measureLayout();
     });
-    ro.observe(target);
-    bag.add(() => ro.disconnect());
+    ensureResizeObserverTarget(resolveHostParent());
+    bag.add(() => {
+      resizeObserver?.disconnect();
+      observedResizeTarget = null;
+    });
   }
 
   bag.listen(root, "keydown", (event: KeyboardEvent) => {

@@ -295,6 +295,17 @@
     padding-block: var(--aui-space-3);
   }
 
+  .aui-file-viewer__editor-surface[data-gutter="off"] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .aui-file-viewer__editor-surface[data-gutter="off"]
+    > .aui-file-viewer__editor {
+    grid-column: 1;
+    overflow: auto;
+    min-block-size: 100%;
+  }
+
   .aui-file-viewer__editor-wrap[data-wrap="false"]
     .aui-file-viewer__editor-surface {
     min-inline-size: max-content;

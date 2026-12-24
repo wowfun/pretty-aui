@@ -75,7 +75,7 @@ export interface PathLabelParts {
 }
 
 export type ExclusionRuleValidationErrorCode =
-  "empty" | "wildcards" | "invalid-segment";
+  "empty" | "too-long" | "wildcards" | "invalid-segment";
 
 export type ExclusionRuleValidationResult =
   | { readonly ok: true; readonly normalized: string }
@@ -158,6 +158,7 @@ export const DEFAULT_EXCLUDED_PATHS: readonly string[] = [
 ];
 
 const EXCLUSION_FORBIDDEN_RE = /[*?[\]{}!]/;
+const MAX_EXCLUSION_RULE_LENGTH = 256;
 const NATURAL_COLLATOR = new Intl.Collator(undefined, {
   numeric: true,
   sensitivity: "base",
@@ -191,6 +192,13 @@ export function validateExclusionRulePattern(
       ok: false,
       code: "empty",
       reason: "Enter a folder or file name to exclude.",
+    };
+  }
+  if (stripped.length > MAX_EXCLUSION_RULE_LENGTH) {
+    return {
+      ok: false,
+      code: "too-long",
+      reason: `Exclusion rule exceeds ${MAX_EXCLUSION_RULE_LENGTH} characters.`,
     };
   }
   if (EXCLUSION_FORBIDDEN_RE.test(stripped)) {

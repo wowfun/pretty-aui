@@ -542,50 +542,125 @@ export function isSearchableModelCatalog(count: number): boolean {
   return count > 4;
 }
 
+function parseModelTupleId(rawId: string): readonly [string, string] | null {
+  if (!rawId.startsWith("[")) return null;
+  try {
+    const parsed: unknown = JSON.parse(rawId);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 2 &&
+      typeof parsed[0] === "string" &&
+      typeof parsed[1] === "string"
+    ) {
+      const provider = parsed[0].trim();
+      const model = parsed[1].trim();
+      if (provider && model) return [provider, model];
+    }
+  } catch {
+    // Non-JSON bracket-prefixed model id; fall back to standard parsing.
+  }
+  return null;
+}
+
+function normalizeProviderKey(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, "");
+}
+
 export function groupSessionConfigModels(
   choices: readonly {
     readonly id: string;
     readonly name: string;
+    readonly group?: string;
     readonly description?: string;
   }[],
 ): {
   readonly searchable: boolean;
   readonly groups: readonly ConfigModelProviderGroup[];
 } {
-  const buckets = new Map<string, GroupedConfigModelChoice[]>();
+  interface Bucket {
+    key: string;
+    explicit: boolean;
+    labels: Map<string, string>;
+    items: {
+      choice: (typeof choices)[number];
+      display: string;
+      prefix?: string;
+      suffix?: string;
+    }[];
+  }
+  const buckets = new Map<string, Bucket>();
   for (const choice of choices) {
-    const slashIdx = choice.id.indexOf("/");
-    const colonIdx = choice.id.indexOf(":");
-    const sepIdx = slashIdx > 0 ? slashIdx : colonIdx > 0 ? colonIdx : -1;
-    const provider = sepIdx > 0 ? choice.id.slice(0, sepIdx) : "Models";
-    const displayName = choice.name.trim() || choice.id;
-    const prefix =
-      sepIdx > 0 ? /^([^/:]+?)\s*[/:]\s*(.+)$/.exec(displayName) : null;
-    const shortName =
-      prefix && prefix[1]!.trim().toLowerCase() === provider.toLowerCase()
-        ? prefix[2]!.trim()
-        : displayName;
-    let list = buckets.get(provider);
-    if (!list) {
-      list = [];
-      buckets.set(provider, list);
+    const tuple = parseModelTupleId(choice.id);
+    const idProvider =
+      tuple?.[0] ?? /^([^/:]+)[/:]/.exec(choice.id)?.[1]?.trim();
+    const explicit = choice.group?.trim();
+    const name = choice.name.trim() || choice.id;
+    const bareTuple = tuple && name === choice.id;
+    const display = bareTuple ? tuple[1] : name;
+    const prefix = bareTuple ? null : /^([^/:]+?)\s*[/:]\s*(.+)$/.exec(display);
+    const spaced =
+      prefix && /^[^/:]+\s+\/\s+/.test(display) ? prefix[1]!.trim() : "";
+    const key = explicit || idProvider || spaced || "";
+    const mapKey = key.toLowerCase();
+    let bucket = buckets.get(mapKey);
+    if (!bucket) {
+      bucket = {
+        key,
+        explicit: Boolean(explicit),
+        labels: new Map(),
+        items: [],
+      };
+      buckets.set(mapKey, bucket);
+    } else if (explicit && !bucket.explicit) {
+      bucket.key = explicit;
+      bucket.explicit = true;
     }
-    list.push({
-      id: choice.id,
-      name: choice.name,
-      shortName,
-      ...(choice.description !== undefined
-        ? { description: choice.description }
+    if (spaced) bucket.labels.set(spaced.toLowerCase(), spaced);
+    bucket.items.push({
+      choice,
+      display,
+      ...(prefix
+        ? { prefix: prefix[1]!.trim(), suffix: prefix[2]!.trim() }
         : {}),
     });
   }
-  return {
-    searchable: isSearchableModelCatalog(choices.length),
-    groups: [...buckets.entries()].map(([provider, items]) => ({
-      provider,
-      items,
-    })),
-  };
+  const groups: ConfigModelProviderGroup[] = [];
+  for (const bucket of buckets.values()) {
+    // Choose the heading first. An aggregator may list multiple vendors, and
+    // an isolated "Text / Vision" is not evidence of a provider alias.
+    const label =
+      bucket.labels.size === 1 ? [...bucket.labels.values()][0] : undefined;
+    const provider =
+      !bucket.explicit &&
+      label &&
+      (normalizeProviderKey(label) === normalizeProviderKey(bucket.key) ||
+        (bucket.items.length > 1 &&
+          bucket.items.every(
+            (item) => item.prefix?.toLowerCase() === label.toLowerCase(),
+          )))
+        ? label
+        : bucket.key;
+    const providerKey = normalizeProviderKey(provider);
+    const items = bucket.items.map(({ choice, display, prefix, suffix }) => ({
+      id: choice.id,
+      name: choice.name,
+      shortName:
+        prefix &&
+        suffix &&
+        providerKey &&
+        normalizeProviderKey(prefix) === providerKey
+          ? suffix
+          : display,
+      ...(choice.description !== undefined
+        ? { description: choice.description }
+        : {}),
+    }));
+    groups.push({ provider, items });
+  }
+  return { searchable: isSearchableModelCatalog(choices.length), groups };
 }
 
 export interface ComposerAttachmentInput {

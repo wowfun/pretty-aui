@@ -1472,6 +1472,150 @@ describe("Upstream workbench-shell, workspace/directory pickers, settings-dialog
     modelHost.remove();
   });
 
+  it("shortens custom model IDs while waiting for catalog options", () => {
+    const mp = mountModelPicker(document, undefined, async () => true);
+    for (const value of ['["provider","custom"]', "provider/custom"]) {
+      mp.update(
+        [
+          {
+            label: "Model",
+            value,
+            isModel: true,
+            config: {
+              id: "model",
+              name: "Model",
+              type: "select",
+              currentValue: value,
+              options: [],
+            },
+          },
+        ],
+        false,
+      );
+      expect(mp.element.querySelector("button span")?.textContent).toBe(
+        "custom",
+      );
+    }
+    mp.destroy();
+  });
+
+  it("omits provider prefixes from model labels across trigger, root row, and options while keeping provider group headings and search", () => {
+    const modelHost = document.body.appendChild(document.createElement("div"));
+    const mp = mountModelPicker(document, undefined, async () => true);
+    modelHost.appendChild(mp.element);
+    mp.update(
+      [
+        {
+          label: "Model",
+          value: "opencode/muse-ember-1.1-free",
+          isModel: true,
+          config: {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: "opencode/muse-ember-1.1-free",
+            options: [
+              {
+                id: "opencode/muse-ember-1.1-free",
+                name: "OpenCode API / Muse Ember 1.1 Free",
+              },
+              {
+                id: "opencode/big-pickle",
+                name: "OpenCode API / Big Pickle",
+              },
+              {
+                id: '["opencode-go","longcat-2.5"]',
+                name: "LongCat-2.5",
+                group: "opencode-go",
+              },
+              {
+                id: "openai/gpt-5.4",
+                name: "OpenAI / GPT-5.4",
+              },
+              {
+                id: "anthropic/claude-sonnet-4.5",
+                name: "Anthropic / Claude Sonnet 4.5",
+              },
+            ],
+          },
+        },
+        {
+          label: "Effort",
+          value: "xhigh",
+          isModel: false,
+          config: {
+            id: "effort",
+            name: "Effort",
+            category: "thought_level",
+            type: "select",
+            currentValue: "xhigh",
+            options: [{ id: "xhigh", name: "Xhigh" }],
+          },
+        },
+      ],
+      false,
+    );
+
+    const trigger = mp.element.querySelector<HTMLButtonElement>("button")!;
+    expect(trigger.querySelector("span")?.textContent).toBe(
+      "Muse Ember 1.1 Free",
+    );
+    expect(trigger.querySelector("small")?.textContent).toBe("Xhigh");
+    expect(trigger.textContent).not.toContain("OpenCode API");
+
+    // Root menu row shows only model name
+    trigger.click();
+    const modelFieldBtn = mp.element.querySelector<HTMLButtonElement>(
+      'button[data-field="model"]',
+    )!;
+    expect(modelFieldBtn.querySelector(".aui-picker-value")?.textContent).toBe(
+      "Muse Ember 1.1 Free",
+    );
+
+    // Model list displays providers solely as group headings, and option rows without provider prefix
+    modelFieldBtn.click();
+    const headings = Array.from(
+      mp.element.querySelectorAll<HTMLElement>(
+        '.aui-picker-choices [role="group"] > .aui-picker-provider',
+      ),
+    ).map((el) => el.textContent);
+    expect(headings).toEqual([
+      "OpenCode API",
+      "opencode-go",
+      "OpenAI",
+      "Anthropic",
+    ]);
+
+    const optionNames = Array.from(
+      mp.element.querySelectorAll<HTMLElement>(
+        '.aui-picker-choices [role="option"] .aui-picker-name',
+      ),
+    ).map((el) => el.textContent);
+    expect(optionNames).toEqual([
+      "Muse Ember 1.1 Free",
+      "Big Pickle",
+      "LongCat-2.5",
+      "GPT-5.4",
+      "Claude Sonnet 4.5",
+    ]);
+
+    // Searching by provider name still matches its models
+    const search =
+      mp.element.querySelector<HTMLInputElement>(".aui-picker-search")!;
+    search.value = "OpenCode API";
+    search.dispatchEvent(new Event("input"));
+    const filteredNames = Array.from(
+      mp.element.querySelectorAll<HTMLElement>(
+        '.aui-picker-choices [role="option"] .aui-picker-name',
+      ),
+    ).map((el) => el.textContent);
+    expect(filteredNames).toEqual(["Muse Ember 1.1 Free", "Big Pickle"]);
+
+    mp.destroy();
+    modelHost.remove();
+  });
+
   it("keeps indeterminate StateDot and icon spinners rotating across prefers-reduced-motion while slowing rotation and dropping dual-arc breathing", () => {
     const toolBlocksCss = readFileSync(
       resolve(

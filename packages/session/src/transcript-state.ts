@@ -93,6 +93,7 @@ export interface SessionConfigOption {
   readonly options?: readonly {
     readonly id: string;
     readonly name: string;
+    readonly group?: string;
     readonly description?: string;
   }[];
 }
@@ -807,6 +808,7 @@ function sameConfigOptions(
       if (
         lo[j]!.id !== ro[j]!.id ||
         lo[j]!.name !== ro[j]!.name ||
+        lo[j]!.group !== ro[j]!.group ||
         lo[j]!.description !== ro[j]!.description
       ) {
         return false;
@@ -911,6 +913,9 @@ function clampConfigOption(opt: SessionConfigOption): SessionConfigOption {
   const options = opt.options?.slice(0, 256).map((item) => ({
     id: sliceSurrogatePrefix(item.id, 256),
     name: sliceSurrogatePrefix(item.name, 512),
+    ...(item.group !== undefined
+      ? { group: sliceSurrogatePrefix(item.group, 256) }
+      : {}),
     ...(item.description !== undefined
       ? { description: sliceSurrogatePrefix(item.description, 2_048) }
       : {}),

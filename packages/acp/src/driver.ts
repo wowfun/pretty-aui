@@ -3723,6 +3723,7 @@ function areConfigOptionsEqual(
     if (
       ao.id !== bo.id ||
       ao.name !== bo.name ||
+      ao.group !== bo.group ||
       ao.description !== bo.description
     ) {
       return false;
@@ -3744,11 +3745,17 @@ function normalizeConfigOptions(raw: unknown): SessionConfigOption[] {
       typeof item["currentValue"] === "boolean"
         ? item["currentValue"]
         : (asString(item["currentValue"]) ?? "");
-    const choices: { id: string; name: string; description?: string }[] = [];
+    const choices: {
+      id: string;
+      name: string;
+      group?: string;
+      description?: string;
+    }[] = [];
     if (Array.isArray(item["options"])) {
       for (const opt of item["options"].slice(0, 256)) {
         if (!isRecord(opt)) continue;
         if (Array.isArray(opt["options"])) {
+          const groupName = asString(opt["name"]) ?? asString(opt["group"]);
           for (const sub of opt["options"].slice(0, 256)) {
             if (!isRecord(sub)) continue;
             const val = asString(sub["value"]) ?? asString(sub["id"]);
@@ -3757,6 +3764,7 @@ function normalizeConfigOptions(raw: unknown): SessionConfigOption[] {
             choices.push({
               id: val,
               name: asString(sub["name"]) ?? val,
+              ...(groupName ? { group: groupName } : {}),
               ...(desc !== undefined ? { description: desc } : {}),
             });
           }

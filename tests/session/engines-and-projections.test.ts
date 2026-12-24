@@ -627,6 +627,58 @@ describe("@pretty-aui/session composer history, triggers, queue, requestSeq conf
     ]);
     expect(qualified.items[0]?.id).toBe("opencode/hy4");
 
+    // Provider display names that differ from slug IDs, explicit groups, JSON tuple IDs, and flat provider-prefixed names
+    const providerStripped = groupSessionConfigModels([
+      {
+        id: "opencode/muse-ember-1.1-free",
+        name: "OpenCode API / Muse Ember 1.1 Free",
+      },
+      { id: "opencode/big-pickle", name: "OpenCode API / Big Pickle" },
+      { id: "github-copilot/gpt-4o", name: "GitHub Copilot: GPT-4o" },
+      {
+        id: '["opencode-go","longcat-2.5"]',
+        name: "LongCat-2.5",
+        group: "opencode-go",
+      },
+      {
+        id: '["opencode-go","mimo-v2.6"]',
+        name: '["opencode-go","mimo-v2.6"]',
+      },
+      { id: "deepseek-reasoner", name: "DeepSeek / DeepSeek Reasoner" },
+      { id: "openrouter/a", name: "OpenAI / Model A" },
+      { id: "openrouter/b", name: "Anthropic / Model B" },
+    ]);
+    expect(providerStripped.groups.map((g) => g.provider)).toEqual([
+      "OpenCode API",
+      "github-copilot",
+      "opencode-go",
+      "DeepSeek",
+      "openrouter",
+    ]);
+    expect(
+      providerStripped.groups.map((g) => g.items.map((item) => item.shortName)),
+    ).toEqual([
+      ["Muse Ember 1.1 Free", "Big Pickle"],
+      ["GPT-4o"],
+      ["LongCat-2.5", "mimo-v2.6"],
+      ["DeepSeek Reasoner"],
+      ["OpenAI / Model A", "Anthropic / Model B"],
+    ]);
+    const labeled = groupSessionConfigModels([
+      { id: "vendor/x", name: "Text / Vision" },
+      { id: "proxy/a", name: "OpenAI / GPT", group: "Hosted" },
+      { id: "proxy/b", name: "Hosted / Model B", group: "Hosted" },
+    ]);
+    expect(
+      labeled.groups.map((group) => [
+        group.provider,
+        ...group.items.map((item) => item.shortName),
+      ]),
+    ).toEqual([
+      ["vendor", "Text / Vision"],
+      ["Hosted", "OpenAI / GPT", "Model B"],
+    ]);
+
     // Image header validation: valid 640x480 PNG vs 9000x1000 oversized dimension vs malformed header vs 1.7 MiB raw (> 2 MiB base64 frame cap!)
     const validPng = makePngHeader(640, 480);
     expect(parseImageHeaderDimensions(validPng)).toEqual({

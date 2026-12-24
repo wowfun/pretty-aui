@@ -243,7 +243,7 @@ const RECIPES = {
   "code-block": {
     name: "code-block",
     uiFile: "code-block",
-    recipeDeps: ["button"],
+    recipeDeps: ["button", "icons"],
     styleDeps: ["tokens.css", "base.css", "controls.css", "markdown.css"],
     packageDeps: ["core", "session"],
   },

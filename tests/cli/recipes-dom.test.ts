@@ -297,6 +297,55 @@ describe("Canonical UI recipes DOM behavior, accessibility & teardown invariants
     expect(root.querySelector(".aui-read__line")).toBeNull();
   });
 
+  it("keeps a localized copy icon and copies raw fence text through streaming and highlighting", async () => {
+    const host = document.createElement("div");
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    vi.useFakeTimers();
+    const view = createMarkdownDomView({
+      container: host,
+      labels: { copy: "复制", copied: "已复制" },
+      delegates: {
+        highlightCode: () => document.createTextNode("highlighted"),
+      },
+    });
+    try {
+      view.updateText("~~~\nhello", false);
+      const button = host.querySelector<HTMLButtonElement>(
+        ".aui-code-block button",
+      )!;
+      expect(button.dataset["icon"]).toBe("copy");
+      expect(button.getAttribute("aria-label")).toBe("复制");
+      expect(button.textContent).toBe("");
+      button.click();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(writeText).toHaveBeenLastCalledWith("hello");
+      expect(button.dataset["icon"]).toBe("check");
+      expect(button.getAttribute("aria-label")).toBe("已复制");
+
+      view.updateText("~~~\nhello world\n~~~\n", true);
+      expect(host.querySelector(".aui-code-block button")).toBe(button);
+      expect(host.querySelector("code")?.textContent).toBe("highlighted");
+      await vi.advanceTimersByTimeAsync(1400);
+      expect(button.dataset["icon"]).toBe("copy");
+      expect(button.title).toBe("复制");
+      button.click();
+      expect(writeText).toHaveBeenLastCalledWith("hello world\n");
+      view.reset();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(button.dataset["icon"]).toBe("copy");
+    } finally {
+      view.destroy();
+      vi.useRealTimers();
+      if (original) Object.defineProperty(navigator, "clipboard", original);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
   it("keeps committed inline elements while a formatted paragraph grows", () => {
     const host = document.createElement("div");
     const view = createMarkdownDomView({ container: host });

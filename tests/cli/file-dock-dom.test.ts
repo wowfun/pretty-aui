@@ -18,6 +18,7 @@ import {
   mountFileNavigator,
   mountFilesPage,
   mountFileTree,
+  openFileBreadcrumbPicker,
 } from "../../packages/cli/registry/targets/web-dom/ui/file-tree.js";
 import {
   decodeEditableText,
@@ -29,6 +30,413 @@ import { mountSessionOrganizer } from "../../packages/cli/registry/targets/web-d
 import { mountWorkbenchShell } from "../../packages/cli/registry/targets/web-dom/ui/workbench-shell.js";
 
 describe("Workbench companion dock, pinned organizer, file tree, and file viewer", () => {
+  it("browses each breadcrumb's siblings on demand and follows the selected logical path", async () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    const selected = vi.fn();
+    const requests: string[] = [];
+    const viewer = mountFileViewer({
+      container: host,
+      relativePath: "snippets/dev/implement.md",
+      openBreadcrumbPicker: (segment) =>
+        openFileBreadcrumbPicker({
+          ...segment,
+          workspaceCwd: "/work",
+          listDirectory: async (relativePath) => {
+            requests.push(relativePath);
+            const folder = relativePath === "snippets";
+            return {
+              relativePath,
+              entries: (folder
+                ? ["dev", "common"]
+                : ["implement.md", "qa #1.md"]
+              ).map((name) => ({
+                name,
+                relativePath: relativePath + "/" + name,
+                kind: folder ? "directory" : "file",
+              })),
+            };
+          },
+          onSelectFile: (path) => {
+            selected(path);
+            viewer.setRelativePath(path);
+          },
+        }),
+    });
+    const crumbs = host.querySelectorAll<HTMLButtonElement>("nav button");
+    expect(Array.from(crumbs, (button) => button.textContent)).toEqual([
+      "snippets",
+      "dev",
+      "implement.md",
+    ]);
+    expect(requests).toEqual([]);
+    const picker = () => document.querySelector(".aui-file-breadcrumb-picker");
+    const dev = crumbs[1]!;
+    expect(Array.from(crumbs, (button) => button.tabIndex)).toEqual([
+      -1, -1, 0,
+    ]);
+    crumbs[2]!.focus();
+    crumbs[2]!.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }),
+    );
+    expect(document.activeElement).toBe(dev);
+    expect(Array.from(crumbs, (button) => button.tabIndex)).toEqual([
+      -1, 0, -1,
+    ]);
+    dev.click();
+    await vi.waitFor(() =>
+      expect(picker()?.querySelectorAll('[role="treeitem"]')).toHaveLength(4),
+    );
+    expect(requests).toEqual(["snippets", "snippets/dev"]);
+    expect(document.activeElement?.getAttribute("data-path")).toBe(
+      "snippets/dev",
+    );
+    expect(document.activeElement?.getAttribute("aria-expanded")).toBe("true");
+    expect(picker()?.querySelector("[data-tree-action]")).toBeNull();
+    dev.click();
+    expect(picker()).toBeNull();
+    crumbs[2]!.click();
+    await vi.waitFor(() =>
+      expect(document.activeElement?.getAttribute("data-path")).toBe(
+        "snippets/dev/implement.md",
+      ),
+    );
+    expect(requests).toEqual(["snippets", "snippets/dev", "snippets/dev"]);
+    picker()!
+      .querySelector<HTMLButtonElement>(
+        '[role="treeitem"][data-path="snippets/dev/qa #1.md"]',
+      )!
+      .click();
+    expect(selected).toHaveBeenCalledWith("snippets/dev/qa #1.md");
+    const current = host.querySelector("nav [aria-current]");
+    expect(current?.textContent).toBe("qa #1.md");
+    expect(document.activeElement).toBe(current);
+    expect(host.querySelectorAll("nav button")[1]).toBe(dev);
+    expect(host.querySelectorAll("nav button[tabindex='0']")).toHaveLength(1);
+    expect(picker()).toBeNull();
+    viewer.destroy();
+    host.remove();
+  });
+
+  it("retries a failed breadcrumb listing and discards stale pickers on rename and teardown", async () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    let fail = true;
+    const requests: string[] = [];
+    const viewer = mountFileViewer({
+      container: host,
+      relativePath: "README.md",
+      openBreadcrumbPicker: (segment) =>
+        openFileBreadcrumbPicker({
+          ...segment,
+          workspaceCwd: "/work",
+          listDirectory: async (relativePath) => {
+            requests.push(relativePath);
+            if (fail) throw new Error("Access denied");
+            return {
+              relativePath,
+              entries: [
+                { name: "README.md", relativePath: "README.md", kind: "file" },
+              ],
+            };
+          },
+          onSelectFile: vi.fn(),
+        }),
+    });
+    const picker = () => document.querySelector(".aui-file-breadcrumb-picker");
+    host.querySelector<HTMLButtonElement>("nav button")!.click();
+    await vi.waitFor(() =>
+      expect(picker()?.textContent).toContain("Access denied"),
+    );
+    fail = false;
+    picker()!.querySelector<HTMLButtonElement>(".aui-file-nav__retry")!.click();
+    await vi.waitFor(() =>
+      expect(picker()?.querySelector('[role="treeitem"]')).toBe(
+        document.activeElement,
+      ),
+    );
+    expect(requests).toEqual(["", ""]);
+    viewer.setRelativePath("lib/README.md");
+    expect(picker()).toBeNull();
+    host.querySelector<HTMLButtonElement>("nav button")!.click();
+    viewer.setRelativePath("src/README.md");
+    expect(picker()).toBeNull();
+    host.querySelector<HTMLButtonElement>("nav button[aria-current]")!.click();
+    viewer.destroy();
+    await Promise.resolve();
+    expect(picker()).toBeNull();
+    host.remove();
+  });
+
+  it("keeps logical link paths, blocks invalid and read-only actions and only removes the link", async () => {
+    const selected = vi.fn();
+    const removed = vi.fn();
+    const controller = createWorkspaceFileTreeController({
+      workspaceCwd: "/work/demo",
+      listDirectory: async (relativePath) => ({
+        relativePath,
+        entries:
+          relativePath === ""
+            ? [
+                {
+                  name: "lib",
+                  relativePath: "lib",
+                  kind: "directory",
+                  linkState: "resolved",
+                  readOnly: true,
+                  canUnlink: true,
+                },
+                {
+                  name: "alias",
+                  relativePath: "alias",
+                  kind: "file",
+                  linkState: "resolved",
+                  canonicalRelativePath: "src/a.ts",
+                },
+                {
+                  name: "missing",
+                  relativePath: "missing",
+                  kind: "other",
+                  linkState: "broken",
+                  readOnly: true,
+                },
+              ]
+            : [
+                {
+                  name: "back",
+                  relativePath: "lib/back",
+                  kind: "directory",
+                  linkState: "cycle",
+                  readOnly: true,
+                },
+                {
+                  name: "README.md",
+                  relativePath: "lib/README.md",
+                  kind: "file",
+                  readOnly: true,
+                },
+              ],
+      }),
+      searchFiles: async () => ({ matches: [] }),
+    });
+    await controller.loadDirectory("");
+    const host = document.body.appendChild(document.createElement("div"));
+    const tree = mountFileTree({
+      container: host,
+      controller,
+      supportsTrash: true,
+      onSelectFile: selected,
+      pinnedPaths: new Set(["src/a.ts"]),
+      onDelete: removed,
+      onRename() {},
+      onCreateFile() {},
+      onTogglePinFile() {},
+    });
+    const item = (path: string) =>
+      host.querySelector<HTMLButtonElement>(
+        `.aui-file-tree__item[data-path="${path}"]`,
+      )!;
+    expect(item("alias").parentElement?.dataset["pinned"]).toBe("true");
+    expect(item("lib").querySelector(".aui-file-tree__link")).not.toBeNull();
+    expect(item("lib").title).toContain("Read-only");
+    expect(
+      item("lib").querySelector(".aui-file-tree__readonly"),
+    ).not.toBeNull();
+    expect(item("alias").querySelector(".aui-file-tree__readonly")).toBeNull();
+    item("lib").focus();
+    item("lib").dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
+    );
+    await controller.loadDirectory("lib");
+    await controller.refreshAllExpanded();
+    expect(item("lib").getAttribute("aria-expanded")).toBe("true");
+    expect(item("lib/back").getAttribute("aria-disabled")).toBe("true");
+    item("lib/back").click();
+    item("lib/back").focus();
+    item("lib/back").dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
+    );
+    expect(item("lib/back").getAttribute("aria-expanded")).toBe("false");
+    expect(controller.getState().dirCache.has("lib/back")).toBe(false);
+    item("missing").click();
+    expect(selected).not.toHaveBeenCalled();
+    const doc = item("lib/README.md");
+    expect(doc.querySelector(".aui-file-tree__readonly")).not.toBeNull();
+    expect(
+      document.getElementById(doc.getAttribute("aria-describedby")!)
+        ?.textContent,
+    ).toBe("Read-only");
+    doc.click();
+    expect(selected).toHaveBeenCalledWith("lib/README.md");
+    expect(doc.parentElement?.draggable).toBe(false);
+    expect(
+      doc.parentElement?.querySelector('[data-tree-action="pin"]'),
+    ).toBeNull();
+    doc.focus();
+    for (const key of ["F2", "Delete"]) {
+      doc.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+    }
+    tree.startCreate("file", "lib");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(host.querySelector(".aui-file-tree__edit-wrap")).toBeNull();
+    expect(removed).not.toHaveBeenCalled();
+    item("lib").dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true }),
+    );
+    const menu = document.querySelector(".aui-menu:not([hidden])")!;
+    expect(
+      menu.querySelector('[data-menu-id="rename"], [data-menu-id="new-file"]'),
+    ).toBeNull();
+    menu.querySelector<HTMLButtonElement>('[data-menu-id="delete"]')!.click();
+    await vi.waitFor(() => {
+      expect(document.querySelector("dialog[open]")?.textContent).toContain(
+        "target",
+      );
+      expect(
+        document.querySelector('dialog[open] [data-confirm-action="delete"]')
+          ?.textContent,
+      ).toBe("Remove Link");
+      expect(document.querySelector("dialog[open]")?.textContent).not.toContain(
+        "Delete Permanently",
+      );
+    });
+    document
+      .querySelector<HTMLButtonElement>(
+        'dialog[open] [data-confirm-action="delete"]',
+      )!
+      .click();
+    await vi.waitFor(() =>
+      expect(removed).toHaveBeenCalledWith("lib", "directory", {
+        permanent: true,
+        linkOnly: true,
+      }),
+    );
+    tree.destroy();
+    controller.destroy();
+    host.remove();
+  });
+
+  it("keeps link restrictions, canonical pins and unlink confirmation in search results", async () => {
+    let canUnlink = true;
+    const controller = createWorkspaceFileTreeController({
+      workspaceCwd: "/work",
+      searchDebounceMs: 0,
+      listDirectory: async (relativePath) => ({
+        relativePath,
+        entries: [
+          {
+            name: "lib",
+            relativePath: "lib",
+            kind: "directory",
+            linkState: "resolved",
+            readOnly: true,
+            canUnlink,
+          },
+          {
+            name: "alias.ts",
+            relativePath: "alias.ts",
+            kind: "file",
+            canonicalRelativePath: "src/a.ts",
+            linkState: "resolved",
+          },
+          {
+            name: "old.ts",
+            relativePath: "old.ts",
+            kind: "file",
+            readOnly: true,
+          },
+          {
+            name: "dead",
+            relativePath: "dead",
+            kind: "directory",
+            linkState: "unavailable",
+          },
+        ],
+      }),
+      searchFiles: async () => ({
+        matches: [
+          { relativePath: "lib/child.ts" },
+          { relativePath: "old.ts" },
+          { relativePath: "alias.ts" },
+          { relativePath: "dead/child.ts" },
+          { relativePath: "uncached.ts", readOnly: true },
+        ],
+      }),
+    });
+    await controller.loadDirectory("");
+    const host = document.body.appendChild(document.createElement("div"));
+    const remove = vi.fn();
+    const confirm = vi.fn(async () => false);
+    const pin = vi.fn();
+    const tree = mountFileTree({
+      container: host,
+      controller,
+      onDelete: remove,
+      onRename() {},
+      onCreateFile() {},
+      onTogglePinFile: pin,
+      onSelectFile() {},
+      confirmPermanentDelete: confirm,
+      supportsTrash: true,
+      pinnedPaths: new Set(["src/a.ts", "old.ts"]),
+    });
+    controller.setQuery("ts");
+    await vi.waitFor(() =>
+      expect(controller.getState().searchStatus).toBe("ready"),
+    );
+    const row = (path: string) =>
+      host.querySelector<HTMLElement>(
+        '.aui-file-tree__row[data-path="' + path + '"]',
+      );
+    const press = (path: string, key: string) => {
+      const button = row(path)!.querySelector<HTMLButtonElement>(
+        ".aui-file-tree__item",
+      )!;
+      button.focus();
+      button.dispatchEvent(
+        new KeyboardEvent("keydown", { key, bubbles: true }),
+      );
+    };
+    for (const path of ["old.ts", "lib/child.ts", "uncached.ts"]) {
+      press(path, "F2");
+      expect(host.querySelector("input")).toBeNull();
+      press(path, "Delete");
+    }
+    expect(confirm).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+    expect(row("alias.ts")!.dataset["pinned"]).toBe("true");
+    expect(row("dead/child.ts")).toBeNull();
+    press("dead", "ArrowRight");
+    expect(row("dead/child.ts")).toBeNull();
+    row("old.ts")!
+      .querySelector<HTMLButtonElement>('[data-tree-action="pin"]')!
+      .click();
+    expect(pin).toHaveBeenCalledWith("old.ts", false);
+    tree.setPinnedPaths(new Set());
+    expect(row("old.ts")!.querySelector('[data-tree-action="pin"]')).toBeNull();
+    press("lib", "Delete");
+    expect(confirm).toHaveBeenCalledWith("lib", "directory", "lib", {
+      permanent: true,
+      linkOnly: true,
+    });
+    await Promise.resolve();
+    expect(remove).not.toHaveBeenCalled();
+    confirm.mockImplementationOnce(async () => {
+      canUnlink = false;
+      await controller.loadDirectory("", { force: true });
+      return true;
+    });
+    press("lib", "Delete");
+    await vi.waitFor(() =>
+      expect(host.querySelector('[role="alert"]')?.textContent).toContain(
+        "entry changed",
+      ),
+    );
+    expect(remove).not.toHaveBeenCalled();
+    tree.destroy();
+    controller.destroy();
+    host.remove();
+  });
+
   it("supports explicit narrow companion takeover (< 768px) while preserving wide->narrow parking", () => {
     const host = document.body.appendChild(document.createElement("div"));
     const shell = mountWorkbenchShell({
@@ -1761,17 +2169,36 @@ describe("Workbench companion dock, pinned organizer, file tree, and file viewer
             relativePath: "",
             entries: [
               { name: "docs", relativePath: "docs", kind: "directory" },
+              {
+                name: "library",
+                relativePath: "library",
+                kind: "directory",
+                readOnly: true,
+              },
               { name: "src", relativePath: "src", kind: "directory" },
               { name: "README.md", relativePath: "README.md", kind: "file" },
             ],
           };
         }
+        if (rel === "library")
+          return {
+            relativePath: rel,
+            entries: [
+              { name: "child", relativePath: "library/child", kind: "file" },
+            ],
+          };
         if (rel === "src") {
           return {
             relativePath: "src",
             entries: [
               { name: "sub", relativePath: "src/sub", kind: "directory" },
               { name: "index.ts", relativePath: "src/index.ts", kind: "file" },
+              {
+                name: "locked",
+                relativePath: "src/locked",
+                kind: "file",
+                readOnly: true,
+              },
             ],
           };
         }
@@ -1781,6 +2208,7 @@ describe("Workbench companion dock, pinned organizer, file tree, and file viewer
     });
     await controller.loadDirectory("");
     await controller.setDirectoryExpanded("src", true);
+    await controller.setDirectoryExpanded("library", true);
 
     const host = document.body.appendChild(document.createElement("div"));
     const tree = mountFileTree({
@@ -1826,6 +2254,16 @@ describe("Workbench companion dock, pinned organizer, file tree, and file viewer
     expect(readmeRow.draggable).toBe(true);
     expect(srcRow.draggable).toBe(true);
 
+    const outside = host.querySelector<HTMLElement>(
+      '.aui-file-tree__row[data-path="library/child"]',
+    )!;
+    readmeRow.dispatchEvent(makeDragEvent("dragstart"));
+    const rejected = makeDragEvent("dragover");
+    outside.dispatchEvent(rejected);
+    expect(rejected.defaultPrevented).toBe(false);
+    outside.dispatchEvent(makeDragEvent("drop"));
+    expect(movedEvents).toHaveLength(0);
+
     // 1. Drag README.md onto docs directory -> highlights docs and moves to docs/README.md
     readmeRow.dispatchEvent(makeDragEvent("dragstart"));
     expect(readmeRow.dataset["dragging"]).toBe("true");
@@ -1842,13 +2280,16 @@ describe("Workbench companion dock, pinned organizer, file tree, and file viewer
     expect(docsRow.dataset["dropTarget"]).toBeUndefined();
     expect(readmeRow.dataset["dragging"]).toBeUndefined();
 
-    // 2. Drag README.md onto src/index.ts (file inside src) -> highlights enclosing src folder & moves into src/README.md
+    // The read-only sibling is not the drop destination. Its parent src is writable.
+    const locked = host.querySelector<HTMLElement>(
+      '.aui-file-tree__row[data-path="src/locked"]',
+    )!;
     readmeRow.dispatchEvent(makeDragEvent("dragstart"));
     const overIndex = makeDragEvent("dragover");
-    indexRow.dispatchEvent(overIndex);
+    locked.dispatchEvent(overIndex);
     expect(overIndex.defaultPrevented).toBe(true);
     expect(srcRow.dataset["dropTarget"]).toBe("true");
-    indexRow.dispatchEvent(makeDragEvent("drop"));
+    locked.dispatchEvent(makeDragEvent("drop"));
     await vi.waitFor(() => {
       expect(movedEvents).toHaveLength(2);
       expect(movedEvents[1]).toEqual({

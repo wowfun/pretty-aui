@@ -356,7 +356,14 @@ const RECIPES = {
     name: "session-organizer",
     uiFile: "session-organizer",
     derivedFrom: ["psycheval", "deepseek-harness"],
-    recipeDeps: ["button", "icons", "state-dot", "menu", "dialog"],
+    recipeDeps: [
+      "button",
+      "icons",
+      "state-dot",
+      "menu",
+      "dialog",
+      "file-tree-controller",
+    ],
     styleDeps: [
       "tokens.css",
       "base.css",

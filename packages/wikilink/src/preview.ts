@@ -1,8 +1,10 @@
 import {
   createDisposeBag,
+  getActiveElementInScope,
   getOwnerDocument,
   getOwnerWindow,
   isComposingKeyEvent,
+  isShadowRoot,
   syncPortalTheme,
   type Destroyable,
   type DisposeBag,
@@ -343,7 +345,7 @@ export interface MountedPreviewCard {
 }
 
 export interface HoverPreviewControllerOptions {
-  root?: Document | HTMLElement;
+  root?: Document | ShadowRoot | HTMLElement;
   baseUrl?: string;
   anchorSelector?: string;
   contentSelector?: string;
@@ -386,6 +388,10 @@ export function createHoverPreviewController(
 ): HoverPreviewController {
   const root = options.root ?? document;
   const doc = root instanceof Document ? root : getOwnerDocument(root);
+  const rootScope = root.getRootNode();
+  const eventRoot: Document | ShadowRoot = isShadowRoot(rootScope)
+    ? rootScope
+    : doc;
   const win = getOwnerWindow(
     root instanceof Document ? root.documentElement : root,
   );
@@ -469,13 +475,24 @@ export function createHoverPreviewController(
     }
   };
 
+  const activeDepth = (): number => {
+    let best = depthOf(getActiveElementInScope(root));
+    for (let i = stack.length - 1; i > best; i -= 1) {
+      const surface = stack[i]!.card.surface;
+      if (surface.getRootNode() !== rootScope) {
+        best = Math.max(best, depthOf(getActiveElementInScope(surface)));
+      }
+    }
+    return best;
+  };
+
   const scheduleHide = (rel: EventTarget | null) => {
     const keep = rel instanceof Node ? depthOf(rel) : -1;
     if (keep === stack.length - 1) return;
     clearHide();
     hideTimer = setTimeout(() => {
       hideTimer = null;
-      closeFromDepth(Math.max(keep, depthOf(doc.activeElement)) + 1);
+      closeFromDepth(Math.max(keep, activeDepth()) + 1);
     }, hideMs);
   };
 
@@ -640,8 +657,9 @@ export function createHoverPreviewController(
       modal: false,
       parent: targetDepth > 0 ? (stack[targetDepth - 1]?.layer ?? null) : null,
       onDismiss: (r) => {
+        const active = getActiveElementInScope(card.surface);
         const restore =
-          r === "escape" && card.surface.contains(doc.activeElement);
+          r === "escape" && active !== null && card.surface.contains(active);
         if (restore && anchor.isConnected)
           anchor.focus({ preventScroll: true });
         closeFromDepth(targetDepth);
@@ -680,6 +698,9 @@ export function createHoverPreviewController(
     if (expand) await expandBody(item, entry, cat, focusIn);
   };
 
+  const eventTarget = (e: Event): EventTarget | null =>
+    e.composedPath()[0] ?? e.target;
+
   const anchorOf = (t: EventTarget | null) => {
     if (!t || (t as Node).nodeType !== 1) return null;
     const candidate = (t as Element).closest<HTMLElement>(sel);
@@ -688,9 +709,22 @@ export function createHoverPreviewController(
     return root.contains(candidate) ? candidate : null;
   };
 
-  bag.listen(doc, "pointerover", (e: PointerEvent) => {
+  const listenAnchorEvent = <K extends keyof DocumentEventMap>(
+    type: K,
+    handler: (event: DocumentEventMap[K]) => void,
+  ) => {
+    bag.listen(eventRoot, type, handler as EventListener);
+    if (eventRoot !== doc) {
+      bag.listen(doc, type, ((event: DocumentEventMap[K]) => {
+        if (event.composedPath().includes(eventRoot)) return;
+        handler(event);
+      }) as EventListener);
+    }
+  };
+
+  listenAnchorEvent("pointerover", (e: PointerEvent) => {
     if (e.pointerType === "touch") return;
-    const a = anchorOf(e.target);
+    const a = anchorOf(eventTarget(e));
     if (!a) return;
     const nextD = depthOf(a, true) + 1;
     if (nextD >= maxDepth) return;
@@ -708,8 +742,8 @@ export function createHoverPreviewController(
     }, hoverMs);
   });
 
-  bag.listen(doc, "pointerout", (e: PointerEvent) => {
-    const a = anchorOf(e.target);
+  listenAnchorEvent("pointerout", (e: PointerEvent) => {
+    const a = anchorOf(eventTarget(e));
     if (
       !a ||
       (e.relatedTarget instanceof Node && a.contains(e.relatedTarget))
@@ -720,8 +754,8 @@ export function createHoverPreviewController(
     scheduleHide(e.relatedTarget);
   });
 
-  bag.listen(doc, "focusin", (e: FocusEvent) => {
-    const a = anchorOf(e.target);
+  listenAnchorEvent("focusin", (e: FocusEvent) => {
+    const a = anchorOf(eventTarget(e));
     if (!a) return;
     a.setAttribute("aria-keyshortcuts", "Alt+ArrowDown");
     if (depthOf(a, true) === -1) {
@@ -729,13 +763,13 @@ export function createHoverPreviewController(
     }
   });
 
-  bag.listen(doc, "focusout", (e: FocusEvent) => {
-    if (anchorOf(e.target)) scheduleHide(e.relatedTarget);
+  listenAnchorEvent("focusout", (e: FocusEvent) => {
+    if (anchorOf(eventTarget(e))) scheduleHide(e.relatedTarget);
   });
 
-  bag.listen(doc, "keydown", (e: KeyboardEvent) => {
+  listenAnchorEvent("keydown", (e: KeyboardEvent) => {
     if (!isComposingKeyEvent(e) && e.altKey && e.key === "ArrowDown") {
-      const a = anchorOf(e.target);
+      const a = anchorOf(eventTarget(e));
       if (a) {
         e.preventDefault();
         void openForAnchor(a, { expandBody: true, focusInside: true });

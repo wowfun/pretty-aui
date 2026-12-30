@@ -557,6 +557,127 @@ describe("@pretty-aui/wikilink preview sanitizer, stream limits & nested stack",
     colB.remove();
   });
 
+  it("retains keyboard focus across hide timers and restores focus on Escape inside an open ShadowRoot", async () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    const shadow = host.attachShadow({ mode: "open" });
+    const anchor = shadow.appendChild(document.createElement("a"));
+    anchor.className = "website-link";
+    anchor.dataset["noteId"] = "note-a";
+    anchor.href = "/subpath/notes/a/";
+
+    const controller = mountHoverPreviews({
+      root: shadow,
+      hideGraceMs: 10,
+      loadCatalog: async () => catalog,
+      fetchHtml: async () =>
+        new Response(
+          '<div class="note-content"><p>Shadow body <a class="website-link" data-note-id="note-b" href="/subpath/notes/b/">Nested B</a></p></div>',
+        ),
+    });
+
+    try {
+      anchor.focus();
+      anchor.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "ArrowDown",
+          altKey: true,
+          bubbles: true,
+          composed: true,
+        }),
+      );
+      await vi.waitFor(() => expect(controller.depth).toBe(1));
+      const card = shadow.querySelector<HTMLElement>("[data-note-preview]")!;
+      expect(card).not.toBeNull();
+      const titleLink = card.querySelector<HTMLAnchorElement>(
+        ".aui-hover-preview__title-link",
+      )!;
+      await vi.waitFor(() => expect(shadow.activeElement).toBe(titleLink));
+
+      // Even after pointer leaves and hideGraceMs elapses, shadow focus inside the card must keep it open
+      card.dispatchEvent(
+        new PointerEvent("pointerleave", {
+          bubbles: false,
+          relatedTarget: document.body,
+        }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(controller.depth).toBe(1);
+
+      // Escape dismisses the shadow-mounted preview card and restores focus to the shadow anchor
+      titleLink.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          composed: true,
+        }),
+      );
+      expect(controller.depth).toBe(0);
+      expect(shadow.activeElement).toBe(anchor);
+    } finally {
+      controller.destroy();
+      host.remove();
+    }
+  });
+
+  it("opens nested previews from custom mountCard surfaces portaled to document.body outside a ShadowRoot", async () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    const shadow = host.attachShadow({ mode: "open" });
+    const anchor = shadow.appendChild(document.createElement("a"));
+    anchor.className = "website-link";
+    anchor.dataset["noteId"] = "note-a";
+    anchor.href = "/subpath/notes/a/";
+
+    const controller = createHoverPreviewController({
+      root: shadow,
+      hoverDelayMs: 0,
+      hideGraceMs: 20,
+      loadCatalog: async () => catalog,
+      fetchHtml: async (url) =>
+        new Response(
+          url.includes("/a/")
+            ? '<div class="note-content"><p><a class="website-link" data-note-id="note-b" href="/subpath/notes/b/">Nested B</a></p></div>'
+            : '<div class="note-content"><p>Body B</p></div>',
+        ),
+      mountCard({ depth }) {
+        const surface = document.body.appendChild(
+          document.createElement("div"),
+        );
+        surface.dataset["bodyCardDepth"] = String(depth);
+        return {
+          surface,
+          setBodyFragment(fragment) {
+            surface.replaceChildren(fragment);
+          },
+          setBodyError() {},
+          destroy() {
+            surface.remove();
+          },
+        };
+      },
+    });
+
+    try {
+      await controller.openForAnchor(anchor);
+      expect(controller.depth).toBe(1);
+      const nested = document.body.querySelector<HTMLAnchorElement>(
+        '[data-body-card-depth="0"] a[data-note-id="note-b"]',
+      )!;
+      expect(nested).not.toBeNull();
+      nested.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "ArrowDown",
+          altKey: true,
+          bubbles: true,
+          composed: true,
+        }),
+      );
+      await vi.waitFor(() => expect(controller.depth).toBe(2));
+    } finally {
+      controller.destroy();
+      host.remove();
+    }
+  });
+
   it("accepts null catalog descriptions and aborts pending catalog requests on non-persisted pagehide", async () => {
     let abortSignal: AbortSignal | undefined;
     const link = document.createElement("a");

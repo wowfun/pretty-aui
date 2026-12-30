@@ -1,5 +1,6 @@
 import {
   DisposeBag,
+  getActiveElementInScope,
   getOwnerDocument,
   getOwnerWindow,
   isComposingKeyEvent,
@@ -20,6 +21,7 @@ import {
   validateExclusionRulePattern,
   type FileTreeEntryKind,
   type FileTreeNode,
+  type FileTreeTextSearchMatch,
   type WorkspaceFileTreeController,
   type WorkspaceFileTreeControllerOptions,
   type WorkspaceFileTreeState,
@@ -33,12 +35,31 @@ import {
 import { createPopover, type MountedPopover } from "./popover.js";
 
 let nextDescriptionId = 0;
+const MAX_RENDERED_TREE_ROWS = 1_500;
+
+function isApplePlatform(win: Window | null): boolean {
+  const nav = win?.navigator;
+  if (!nav) return false;
+  const platform =
+    (nav as Navigator & { readonly userAgentData?: { platform?: string } })
+      .userAgentData?.platform ??
+    nav.platform ??
+    nav.userAgent ??
+    "";
+  return /mac|iphone|ipad|ipod/i.test(platform);
+}
 
 export type FileNavigatorMode = "page" | "push" | "overlay" | "fill";
 
 export interface FileTreeLabels {
   readonly treeAria?: string;
   readonly searchPlaceholder?: string;
+  readonly findInFolder?: string;
+  readonly searchResultsAria?: string;
+  readonly searchTextPlaceholder?: string;
+  readonly searchResultsHint?: string;
+  readonly exitFolderSearch?: string;
+  readonly partialSearch?: string;
   readonly searchToggle?: string;
   readonly clearSearch?: string;
   readonly searchSettings?: string;
@@ -55,6 +76,7 @@ export interface FileTreeLabels {
   readonly searching?: string;
   readonly emptyDirectory?: string;
   readonly emptySearch?: string;
+  readonly emptyTextSearch?: string;
   readonly emptySearchFilterHint?: string;
   readonly directoryTruncated?: string;
   readonly searchTruncated?: string;
@@ -158,16 +180,22 @@ export interface FileTreeMutationCallbacks {
 }
 
 export interface MountFileTreeOptions extends FileTreeMutationCallbacks {
+  readonly onFindInFolder?: (folder: string) => void;
   /** Navigation only, without row actions or context menus. */
   readonly picker?: boolean;
   readonly container: HTMLElement;
+  /** Optional host container for the inline open/mutation error alert. */
+  readonly errorHost?: HTMLElement;
   readonly doc?: Document;
   readonly controller: WorkspaceFileTreeController;
   readonly activeRelativePath?: string | null;
   readonly pinnedPaths?: ReadonlySet<string>;
   readonly readOnly?: boolean;
   readonly labels?: FileTreeLabels;
-  readonly onSelectFile: (relativePath: string) => void | Promise<void>;
+  readonly onSelectFile: (
+    relativePath: string,
+    line?: number,
+  ) => void | Promise<void>;
 }
 
 export interface MountedFileTree extends Destroyable {
@@ -176,7 +204,10 @@ export interface MountedFileTree extends Destroyable {
   setActivePath(relativePath: string | null): void;
   setPinnedPaths(pinnedPaths: ReadonlySet<string>): void;
   setSupportsTrash(supported: boolean): void;
+  focus(): void;
   focusPath(relativePath: string): void;
+  openFile(relativePath: string, line?: number): Promise<void>;
+  resetOpenState(): void;
   startCreate(kind: "file" | "directory", parentRelativePath?: string): void;
   startRename(relativePath: string): void;
   openRootContextMenu(triggerEl?: HTMLElement): void;
@@ -187,14 +218,19 @@ export interface MountFileNavigatorOptions extends FileTreeMutationCallbacks {
   readonly container: HTMLElement;
   readonly doc?: Document;
   readonly controller: WorkspaceFileTreeController;
+  readonly workspaceControl?: HTMLElement;
   readonly page?: boolean;
   readonly searchBarVisible?: boolean;
+  readonly showHiddenToggle?: boolean;
   readonly activeRelativePath?: string | null;
   readonly pinnedPaths?: ReadonlySet<string>;
   readonly readOnly?: boolean;
   readonly initialWidthPx?: number;
   readonly labels?: FileTreeLabels;
-  readonly onSelectFile: (relativePath: string) => void | Promise<void>;
+  readonly onSelectFile: (
+    relativePath: string,
+    line?: number,
+  ) => void | Promise<void>;
   readonly onClose?: () => void;
   readonly onModeChange?: (mode: FileNavigatorMode) => void;
   readonly onWidthChange?: (widthPx: number) => void;
@@ -221,11 +257,13 @@ export interface MountFilesPageOptions extends FileTreeMutationCallbacks {
   readonly container: HTMLElement;
   readonly doc?: Document;
   readonly controller: WorkspaceFileTreeController;
+  readonly workspaceControl?: HTMLElement;
+  readonly showHiddenToggle?: boolean;
   readonly activeRelativePath?: string | null;
   readonly pinnedPaths?: ReadonlySet<string>;
   readonly readOnly?: boolean;
   readonly labels?: FileTreeLabels;
-  readonly onSelectFile: (relativePath: string) => void | Promise<void>;
+  readonly onSelectFile: MountFileNavigatorOptions["onSelectFile"];
 }
 
 export interface MountedFilesPage extends Destroyable {
@@ -245,7 +283,7 @@ interface FileTreeSharedOptions extends FileTreeMutationCallbacks {
   readonly pinnedPaths?: ReadonlySet<string>;
   readonly readOnly?: boolean;
   readonly labels?: FileTreeLabels;
-  readonly onSelectFile: (relativePath: string) => void | Promise<void>;
+  readonly onSelectFile: MountFileNavigatorOptions["onSelectFile"];
 }
 
 function pickFileTreeSharedOptions(
@@ -424,6 +462,10 @@ function validateRenameInput(
   return { ok: true, name: trimmed };
 }
 
+function isNameSearch(state: WorkspaceFileTreeState): boolean {
+  return state.searchFolder === null && Boolean(state.query.trim());
+}
+
 function pickInlineEditSelectionRange(
   name: string,
   kind: FileTreeEntryKind,
@@ -456,12 +498,52 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
   actionErrorEl.setAttribute("role", "alert");
   actionErrorEl.hidden = true;
 
+  let openSequence = 0;
+  const clearActionError = () => {
+    if (!actionErrorEl.hidden) {
+      actionErrorEl.hidden = true;
+      actionErrorEl.textContent = "";
+    }
+  };
+  const resetOpenState = () => {
+    openSequence += 1;
+    clearActionError();
+  };
+  const showActionError = (err: unknown) => {
+    if (bag.isDestroyed) return;
+    const message =
+      typeof err === "string"
+        ? err
+        : err instanceof Error && err.message
+          ? err.message
+          : String(err);
+    actionErrorEl.textContent = message;
+    actionErrorEl.hidden = false;
+  };
+  const openFile = async (path: string, line?: number) => {
+    resetOpenState();
+    const sequence = openSequence;
+    try {
+      if (line === undefined) await options.onSelectFile(path);
+      else await options.onSelectFile(path, line);
+    } catch (error) {
+      if (sequence === openSequence) showActionError(error);
+    }
+  };
+
   const listEl = doc.createElement("div");
   listEl.className = "aui-file-tree__list";
   listEl.setAttribute("role", "tree");
+  listEl.tabIndex = -1;
   listEl.setAttribute("aria-label", labels?.treeAria ?? "Workspace files");
 
-  root.append(actionErrorEl, listEl, liveStatus);
+  if (options.errorHost) {
+    options.errorHost.appendChild(actionErrorEl);
+    bag.add(() => actionErrorEl.remove());
+  } else {
+    root.append(actionErrorEl);
+  }
+  root.append(listEl, liveStatus);
   options.container.appendChild(root);
 
   const canMove = !readOnly && Boolean(options.onMove || options.onRename);
@@ -533,25 +615,6 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
   let autoExpandTimer: ReturnType<typeof setTimeout> | null = null;
   let autoExpandTargetDir: string | null = null;
   let moveInFlight = false;
-
-  const clearActionError = () => {
-    if (!actionErrorEl.hidden) {
-      actionErrorEl.hidden = true;
-      actionErrorEl.textContent = "";
-    }
-  };
-
-  const showActionError = (err: unknown) => {
-    if (bag.isDestroyed) return;
-    const message =
-      typeof err === "string"
-        ? err
-        : err instanceof Error && err.message
-          ? err.message
-          : String(err);
-    actionErrorEl.textContent = message;
-    actionErrorEl.hidden = false;
-  };
 
   const clearAutoExpandTimer = () => {
     if (autoExpandTimer !== null) {
@@ -751,17 +814,17 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
     pinned: boolean;
   }
 
-  const MAX_RENDERED_TREE_ROWS = 1_500;
   const rowCache = new Map<string, CachedTreeRow>();
   const rowByElement = new WeakMap<HTMLElement, CachedTreeRow>();
   let renderedItemButtons: HTMLButtonElement[] = [];
   let overflowNoticeEl: HTMLDivElement | null = null;
   let activeRovingBtn: HTMLButtonElement | null = null;
 
-  const visibleNode = (path: string) =>
-    rowCache.get(
-      `${controller.getState().query.trim() ? "search" : "browse"}:${path}`,
-    )?.node;
+  const visibleNode = (path: string) => {
+    const state = controller.getState();
+    return rowCache.get(`${isNameSearch(state) ? "search" : "browse"}:${path}`)
+      ?.node;
+  };
 
   const hasVisiblePath = (relativePath: string): boolean => {
     if (!relativePath) return false;
@@ -788,18 +851,27 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
       targetBtn.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   };
 
+  const focusTree = () => {
+    if (dirty) render();
+    const fallback =
+      (activeRovingBtn?.isConnected ? activeRovingBtn : undefined) ??
+      renderedItemButtons[0];
+    if (fallback) {
+      focusTreeItem(fallback);
+    } else {
+      listEl.focus({ preventScroll: true });
+    }
+  };
+
   const focusPathNow = (relativePath: string) => {
     if (dirty) render();
-    for (const btn of listEl.querySelectorAll<HTMLButtonElement>(
-      ".aui-file-tree__item",
-    )) {
-      if (btn.dataset["path"] === relativePath) {
-        focusTreeItem(btn);
-        if (!navigationOnly)
-          btn.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-        break;
-      }
-    }
+    const button = renderedItemButtons.find(
+      (item) => item.dataset["path"] === relativePath,
+    );
+    if (!button) return;
+    focusTreeItem(button);
+    if (!navigationOnly)
+      button.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   };
 
   const announce = (msg: string) => {
@@ -871,7 +943,7 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
       ? removeLinkLabel
       : permanentLabel;
     return confirmDialog
-      .prompt({ title, message, opener })
+      .prompt({ title, message, opener: opener?.isConnected ? opener : root })
       .then((choice) => choice === "delete");
   };
 
@@ -1332,6 +1404,26 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
     });
   };
 
+  const canFindInFolder = (node?: FileTreeNode) =>
+    !navigationOnly &&
+    controller.canSearchText &&
+    options.onFindInFolder &&
+    (!node ||
+      (node.kind === "directory" && !node.readOnly && !isBlocked(node)));
+
+  const appendFolderSearch = (
+    items: MenuEntryDescriptor[],
+    node?: FileTreeNode,
+  ) => {
+    if (!canFindInFolder(node)) return;
+    if (items.length) items.push({ kind: "separator" });
+    items.push({
+      id: "find-in-folder",
+      label: labels?.findInFolder ?? "Find in Folder…",
+      shortcut: isApplePlatform(win) ? "⇧⌥F" : "Shift+Alt+F",
+    });
+  };
+
   const openNodeContextMenu = (
     cached: CachedTreeRow,
     triggerEl?: HTMLElement,
@@ -1384,6 +1476,7 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
       });
     }
 
+    appendFolderSearch(items, node);
     if (items.length > 0) items.push({ kind: "separator" });
     items.push(
       {
@@ -1442,10 +1535,7 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
         queueMicrotask(() => {
           if (bag.isDestroyed) return;
           if (actionId === "open") {
-            clearActionError();
-            void Promise.resolve(options.onSelectFile(relPath)).catch(
-              showActionError,
-            );
+            void openFile(relPath);
           } else if (actionId === "pin" && options.onTogglePinFile) {
             clearActionError();
             void Promise.resolve(
@@ -1463,6 +1553,8 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
             void Promise.resolve(
               options.onRevealInFileManager(relPath, node.kind),
             ).catch(showActionError);
+          } else if (actionId === "find-in-folder") {
+            options.onFindInFolder?.(relPath);
           } else if (actionId === "copy-absolute-path") {
             const absPath = joinWorkspaceAbsolutePath(
               controller.getState().workspaceCwd,
@@ -1569,6 +1661,7 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
         label: labels?.revealInFileManager ?? "Reveal in File Manager",
       });
     }
+    appendFolderSearch(items);
     if (items.length > 0) items.push({ kind: "separator" });
     items.push({
       id: "copy-absolute-path",
@@ -1604,6 +1697,8 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
             void Promise.resolve(
               options.onRevealInFileManager("", "root"),
             ).catch(showActionError);
+          } else if (actionId === "find-in-folder") {
+            options.onFindInFolder?.("");
           } else if (actionId === "copy-absolute-path") {
             copyPathToClipboard(controller.getState().workspaceCwd, "absolute");
           }
@@ -1887,16 +1982,13 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
     }
     dirty = false;
 
-    const focusedPath =
-      root.contains(doc.activeElement) &&
-      doc.activeElement instanceof HTMLElement
-        ? (doc.activeElement.closest<HTMLElement>("[data-path]")?.dataset[
-            "path"
-          ] ?? null)
-        : null;
+    const active = getActiveElementInScope(root);
+    const focusedPath = root.contains(active)
+      ? (active?.closest<HTMLElement>("[data-path]")?.dataset["path"] ?? null)
+      : null;
 
     const state = controller.getState();
-    const hasActiveQuery = state.query.trim().length > 0;
+    const hasActiveQuery = isNameSearch(state);
     const keepKeys = new Set<string>();
     const nextRows: CachedTreeRow[] = [];
 
@@ -2013,7 +2105,7 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
         nextRows.find((r) => r.node.relativePath === focusedPath)?.selectBtn ??
         null;
       const fallbackTarget = exactTarget ?? tabbableRow?.selectBtn ?? null;
-      if (fallbackTarget && doc.activeElement !== fallbackTarget) {
+      if (fallbackTarget && getActiveElementInScope(root) !== fallbackTarget) {
         fallbackTarget.focus({ preventScroll: true });
       }
     }
@@ -2053,15 +2145,13 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
       return;
     }
     if (targetEl?.closest(".aui-file-tree__item")) {
-      clearActionError();
       setRovingTabStop(cached.selectBtn);
-      if (isBlocked(cached.node)) return;
+      if (isBlocked(cached.node)) return clearActionError();
       if (cached.isDir) {
+        clearActionError();
         void controller.toggleDirectory(cached.node.relativePath);
       } else {
-        void Promise.resolve(
-          options.onSelectFile(cached.node.relativePath),
-        ).catch(showActionError);
+        void openFile(cached.node.relativePath);
       }
     }
   });
@@ -2223,6 +2313,21 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
     if (inlineEdit && inlineEdit.wrapperEl.contains(event.target as Node)) {
       return;
     }
+    if (
+      event.shiftKey &&
+      event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      (event.code === "KeyF" || event.key.toLowerCase() === "f")
+    ) {
+      const row = lookupRowFromTarget(event.target);
+      if (row && canFindInFolder(row.node)) {
+        event.preventDefault();
+        event.stopPropagation();
+        options.onFindInFolder?.(row.node.relativePath);
+      }
+      return;
+    }
     const isContextMenuKey =
       event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey);
     const isRenameKey = event.key === "F2";
@@ -2241,7 +2346,7 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
       return;
     }
 
-    const activeEl = doc.activeElement as HTMLElement | null;
+    const activeEl = getActiveElementInScope(listEl);
     const itemBtn = activeEl?.closest<HTMLButtonElement>(
       ".aui-file-tree__item",
     );
@@ -2360,7 +2465,7 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
         return;
       }
       clearDragState();
-      clearActionError();
+      resetOpenState();
       cancelInlineEdit(false);
       activeRovingBtn = null;
       rowCache.clear();
@@ -2378,7 +2483,10 @@ export function mountFileTree(options: MountFileTreeOptions): MountedFileTree {
     setSupportsTrash(supported: boolean) {
       supportsTrash = Boolean(supported);
     },
+    focus: focusTree,
     focusPath: focusPathNow,
+    openFile,
+    resetOpenState,
     startCreate,
     startRename,
     openRootContextMenu,
@@ -2527,6 +2635,48 @@ export function openFileBreadcrumbPicker(
   return bag;
 }
 
+function renderTextMatches(
+  host: HTMLElement,
+  matches: readonly FileTreeTextSearchMatch[],
+): HTMLDetailsElement[] {
+  const doc = host.ownerDocument;
+  const groups = new Map<string, HTMLDetailsElement>();
+  const limit = Math.min(matches.length, MAX_RENDERED_TREE_ROWS);
+  for (let i = 0; i < limit; i += 1) {
+    const { relativePath, hit } = matches[i]!;
+    let group = groups.get(relativePath);
+    if (!group) {
+      group = doc.createElement("details");
+      group.open = true;
+      const summary = doc.createElement("summary");
+      summary.tabIndex = groups.size ? -1 : 0;
+      summary.title = relativePath;
+      summary.append(createPathLabel(doc, relativePath));
+      group.append(summary);
+      groups.set(relativePath, group);
+    }
+    const row = doc.createElement("button");
+    row.type = "button";
+    row.className = "aui-file-nav__hit";
+    row.tabIndex = -1;
+    row.dataset["path"] = relativePath;
+    row.dataset["line"] = String(hit.line);
+    row.title = `${relativePath}:${hit.line}\n${hit.preview}`;
+    const number = doc.createElement("span");
+    number.className = "aui-file-nav__hit-line";
+    number.textContent = String(hit.line);
+    const preview = doc.createElement("span");
+    preview.className = "aui-file-nav__hit-text";
+    renderHighlightedName(doc, preview, hit.preview, [[hit.start, hit.end]]);
+    row.append(number, preview);
+    group.append(row);
+  }
+  const groupList = Array.from(groups.values());
+  host.replaceChildren(...groupList);
+  host.scrollTop = 0;
+  return groupList;
+}
+
 export function mountFileNavigator(
   options: MountFileNavigatorOptions,
 ): MountedFileNavigator {
@@ -2581,13 +2731,56 @@ export function mountFileNavigator(
   setButtonIcon(clearBtn, "close", labels?.clearSearch ?? "Clear search");
   clearBtn.hidden = !searchInput.value;
 
-  const hiddenBtn = doc.createElement("button");
-  hiddenBtn.type = "button";
-  hiddenBtn.className =
-    "aui-btn aui-btn--ghost aui-btn--quiet-icon aui-file-nav__icon-btn";
-  hiddenBtn.dataset["navAction"] = "toggle-hidden";
+  searchBar.append(settingsBtn, searchInput, clearBtn);
+  const hiddenBtn =
+    options.showHiddenToggle === false ? null : doc.createElement("button");
+  if (hiddenBtn) {
+    hiddenBtn.type = "button";
+    hiddenBtn.className =
+      "aui-btn aui-btn--ghost aui-btn--quiet-icon aui-file-nav__icon-btn";
+    hiddenBtn.dataset["navAction"] = "toggle-hidden";
+    searchBar.appendChild(hiddenBtn);
+    bag.listen(hiddenBtn, "click", () => {
+      controller.updateSearchPrefs((prev) => ({
+        ...prev,
+        showHidden: !prev.showHidden,
+      }));
+    });
+  }
+  const reloadBtn = isPage ? null : doc.createElement("button");
+  if (reloadBtn) {
+    reloadBtn.type = "button";
+    reloadBtn.className =
+      "aui-btn aui-btn--ghost aui-btn--quiet-icon aui-file-nav__icon-btn";
+    reloadBtn.dataset["navAction"] = "reload";
+    setButtonIcon(reloadBtn, "retry", labels?.reload ?? "Reload files");
+    searchBar.appendChild(reloadBtn);
+    let reloading = false;
+    bag.listen(reloadBtn, "click", () => {
+      if (reloading) return;
+      reloading = true;
+      reloadBtn.setAttribute("aria-disabled", "true");
+      void controller.refreshAllExpanded().finally(() => {
+        reloading = false;
+        if (!bag.isDestroyed) reloadBtn.removeAttribute("aria-disabled");
+      });
+    });
+  }
 
-  searchBar.append(settingsBtn, searchInput, clearBtn, hiddenBtn);
+  const scopeBar = doc.createElement("div");
+  scopeBar.className = "aui-file-nav__scope";
+  scopeBar.hidden = true;
+  const scopeLabel = doc.createElement("bdi");
+  const exitSearch = doc.createElement("button");
+  exitSearch.type = "button";
+  exitSearch.className = "aui-btn aui-btn--ghost aui-file-nav__icon-btn";
+  exitSearch.dataset["navAction"] = "exit-folder-search";
+  setButtonIcon(
+    exitSearch,
+    "close",
+    labels?.exitFolderSearch ?? "Exit folder search",
+  );
+  scopeBar.append(createIcon({ doc, name: "folder" }), scopeLabel, exitSearch);
 
   // Floating Search Settings Popover
   const settingsContent = doc.createElement("div");
@@ -2694,13 +2887,6 @@ export function mountFileNavigator(
     }));
   });
 
-  bag.listen(hiddenBtn, "click", () => {
-    controller.updateSearchPrefs((prev) => ({
-      ...prev,
-      showHidden: !prev.showHidden,
-    }));
-  });
-
   bag.listen(searchInput, "input", () => {
     controller.setQuery(searchInput.value);
   });
@@ -2725,14 +2911,142 @@ export function mountFileNavigator(
   // Scrollable tree container
   const treeHost = doc.createElement("div");
   treeHost.className = "aui-file-nav__tree-host";
+  const errorHost = doc.createElement("div");
 
   const tree = mountFileTree({
     container: treeHost,
+    errorHost,
     doc,
     controller,
     ...pickFileTreeSharedOptions(options),
+    onFindInFolder(folder) {
+      controller.setSearchFolder(folder);
+      searchInput.focus({ preventScroll: true });
+    },
   });
   bag.add(tree);
+
+  const leaveFolderSearch = () => controller.setSearchFolder(null);
+  bag.listen(exitSearch, "click", leaveFolderSearch);
+
+  const results = doc.createElement("div");
+  results.className = "aui-file-nav__tree-host aui-file-nav__results";
+  results.hidden = true;
+  results.setAttribute("role", "group");
+  results.setAttribute(
+    "aria-label",
+    labels?.searchResultsAria ??
+      (labels?.findInFolder ?? "Find in Folder").replace(/(?:\.\.\.|…)$/, ""),
+  );
+  const resultsHint = doc.createElement("span");
+  resultsHint.id = "aui-search-hint-" + ++nextDescriptionId;
+  resultsHint.hidden = true;
+  resultsHint.textContent =
+    labels?.searchResultsHint ??
+    "Use Up, Down, Home and End to move between results. Enter opens a line or toggles a file.";
+  results.setAttribute("aria-describedby", resultsHint.id);
+  let renderedMatches: readonly FileTreeTextSearchMatch[] | undefined;
+  let resultGroups: HTMLDetailsElement[] = [];
+  let navigableResultRows: HTMLElement[] = [];
+  let navigableIndexByRow = new WeakMap<HTMLElement, number>();
+  let navigableDirty = false;
+  let resultTabStop: HTMLElement | null = null;
+  const ensureNavigableResults = () => {
+    if (!navigableDirty) return;
+    navigableDirty = false;
+    navigableResultRows = [];
+    navigableIndexByRow = new WeakMap();
+    for (const group of resultGroups) {
+      for (let el = group.firstElementChild; el; el = el.nextElementSibling) {
+        if (
+          el.tagName === "SUMMARY" ||
+          (group.open && el.tagName === "BUTTON")
+        ) {
+          navigableIndexByRow.set(
+            el as HTMLElement,
+            navigableResultRows.length,
+          );
+          navigableResultRows.push(el as HTMLElement);
+        }
+      }
+    }
+  };
+  const invalidateNavigableResults = () => {
+    navigableDirty = true;
+  };
+  const setResultTabStop = (row: HTMLElement) => {
+    if (resultTabStop === row) return;
+    if (resultTabStop) resultTabStop.tabIndex = -1;
+    row.tabIndex = 0;
+    resultTabStop = row;
+  };
+  bag.listen(results, "toggle", invalidateNavigableResults, true);
+  bag.listen(results, "focusin", (event: FocusEvent) => {
+    const row = (event.target as Element).closest<HTMLElement>(
+      "summary,button",
+    );
+    if (row) setResultTabStop(row);
+  });
+  bag.listen(results, "click", (event: MouseEvent) => {
+    const row = (event.target as Element).closest<HTMLElement>(
+      "summary,button",
+    );
+    if (!row) return;
+    setResultTabStop(row);
+    if (row.tagName === "SUMMARY") {
+      navigableDirty = true;
+      return;
+    }
+    const path = row.dataset["path"];
+    if (path) void tree.openFile(path, Number(row.dataset["line"]));
+  });
+  bag.listen(results, "keydown", (event: KeyboardEvent) => {
+    const { key } = event;
+    if (
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      isComposingKeyEvent(event) ||
+      (key !== "ArrowUp" &&
+        key !== "ArrowDown" &&
+        key !== "Home" &&
+        key !== "End")
+    )
+      return;
+    ensureNavigableResults();
+    const row = (event.target as Element | null)?.closest<HTMLElement>(
+      "summary,button",
+    );
+    const index = row ? (navigableIndexByRow.get(row) ?? -1) : -1;
+    if (index < 0) return;
+    event.preventDefault();
+    const target =
+      key === "Home"
+        ? 0
+        : key === "End"
+          ? navigableResultRows.length - 1
+          : index + (key === "ArrowDown" ? 1 : -1);
+    if (target < 0) searchInput.focus();
+    else navigableResultRows[target]?.focus();
+  });
+  bag.listen(searchInput, "keydown", (event: KeyboardEvent) => {
+    if (
+      controller.getState().searchFolder === null ||
+      isComposingKeyEvent(event)
+    )
+      return;
+    if (event.key === "Enter") {
+      event.preventDefault();
+      if (!event.repeat) controller.retrySearch();
+    } else if (event.key === "ArrowDown") {
+      event.preventDefault();
+      ensureNavigableResults();
+      const firstHit = navigableResultRows.find(
+        (el) => el.tagName === "BUTTON",
+      );
+      (firstHit ?? navigableResultRows[0])?.focus();
+    }
+  });
 
   bag.listen(treeHost, "contextmenu", (event: MouseEvent) => {
     const target = event.target as HTMLElement | null;
@@ -2746,9 +3060,26 @@ export function mountFileNavigator(
     tree.openRootContextMenu(treeHost);
   });
 
+  const workspaceBar = options.workspaceControl
+    ? doc.createElement("div")
+    : null;
+  if (workspaceBar && options.workspaceControl) {
+    workspaceBar.className = "aui-file-nav__workspace";
+    workspaceBar.appendChild(options.workspaceControl);
+  }
+
   const bodyEl = doc.createElement("div");
   bodyEl.className = "aui-file-nav__body";
-  bodyEl.append(searchBar, statusBar, treeHost);
+  bodyEl.append(
+    ...(workspaceBar ? [workspaceBar] : []),
+    searchBar,
+    scopeBar,
+    statusBar,
+    errorHost,
+    resultsHint,
+    results,
+    treeHost,
+  );
 
   // Optional inline resizer
   let resizerEl: HTMLDivElement | null = null;
@@ -2914,7 +3245,16 @@ export function mountFileNavigator(
   bag.listen(root, "keydown", (event: KeyboardEvent) => {
     if (event.key !== "Escape" || isComposingKeyEvent(event)) return;
     if (settingsPopover?.behavior.isOpen) return;
-    if (doc.activeElement === searchInput && searchInput.value.length > 0) {
+    if (controller.getState().searchFolder !== null) {
+      event.preventDefault();
+      event.stopPropagation();
+      leaveFolderSearch();
+      return;
+    }
+    if (
+      getActiveElementInScope(root) === searchInput &&
+      searchInput.value.length > 0
+    ) {
       event.preventDefault();
       event.stopPropagation();
       searchInput.value = "";
@@ -3025,26 +3365,76 @@ export function mountFileNavigator(
     reconcileChildren(rulesList, orderedRows);
   };
 
+  let previousFolder: string | null = null;
   const syncChrome = () => {
     if (bag.isDestroyed) return;
     const state = controller.getState();
+    const finding = state.searchFolder !== null;
+    const previous = previousFolder;
+    previousFolder = state.searchFolder;
+    const active = getActiveElementInScope(root);
+    const leaving = previous !== null && !finding;
+    const restoreFocus = leaving && bodyEl.contains(active);
+    if (finding !== (previous !== null)) {
+      tree.resetOpenState();
+      searchBar.hidden = !searchBarVisible && !finding;
+      scopeBar.hidden = !finding;
+      treeHost.hidden = finding;
+      results.hidden = !finding;
+      const placeholder = finding
+        ? (labels?.searchTextPlaceholder ?? "Search file contents")
+        : searchPlaceholder;
+      searchInput.placeholder = placeholder;
+      searchInput.setAttribute("aria-label", placeholder);
+    }
+    if (finding) {
+      const label = state.searchFolder || state.workspaceLabel;
+      const title = state.searchFolder || state.workspaceCwd;
+      if (scopeLabel.textContent !== label) scopeLabel.textContent = label;
+      if (scopeLabel.title !== title) scopeLabel.title = title;
+    }
+    if (leaving) {
+      tree.syncNow();
+      if (restoreFocus) {
+        tree.focus();
+        if (previous) tree.focusPath(previous);
+      }
+    }
+    const matches =
+      finding &&
+      (state.searchStatus === "ready" ||
+        (state.searchStatus === "searching" && state.searchMatches.length > 0))
+        ? state.searchMatches
+        : undefined;
+    if (matches !== renderedMatches) {
+      if (finding && results.contains(active))
+        searchInput.focus({ preventScroll: true });
+      tree.resetOpenState();
+      renderedMatches = matches;
+      resultGroups = renderTextMatches(results, matches ?? []);
+      navigableDirty = true;
+      ensureNavigableResults();
+      resultTabStop = resultGroups[0]?.querySelector("summary") ?? null;
+    }
     if (
-      doc.activeElement !== searchInput &&
+      (previous !== state.searchFolder || active !== searchInput) &&
       searchInput.value !== state.query
     ) {
       searchInput.value = state.query;
     }
     clearBtn.hidden = state.query.length === 0;
 
-    const showHidden = state.prefs.showHidden;
-    hiddenBtn.setAttribute("aria-pressed", String(showHidden));
-    setButtonIcon(
-      hiddenBtn,
-      showHidden ? "eye" : "eye-off",
-      showHidden
-        ? (labels?.hideHiddenFiles ?? "Hide hidden files")
-        : (labels?.showHiddenFiles ?? "Show hidden files"),
-    );
+    if (hiddenBtn) {
+      const showHidden = state.prefs.showHidden;
+      hiddenBtn.setAttribute("aria-pressed", String(showHidden));
+      setButtonIcon(
+        hiddenBtn,
+        showHidden ? "eye" : "eye-off",
+        showHidden
+          ? (labels?.hideHiddenFiles ?? "Hide hidden files")
+          : (labels?.showHiddenFiles ?? "Show hidden files"),
+      );
+    }
 
     renderSettingsRules();
 
@@ -3065,23 +3455,35 @@ export function mountFileNavigator(
         statusText.textContent =
           state.searchError ?? labels?.searchFailed ?? "Search failed.";
         retryBtn.hidden = false;
-      } else if (state.searchMatches.length === 0) {
-        statusBar.hidden = false;
-        statusText.setAttribute("aria-live", "polite");
-        const hasCustomFilters = state.prefs.rules.some(
-          (r) => !r.builtin && r.enabled,
-        );
-        statusText.textContent = hasCustomFilters
-          ? `${labels?.emptySearch ?? "No matching files"} · ${labels?.emptySearchFilterHint ?? "Custom filters active"}`
-          : (labels?.emptySearch ?? "No matching files");
-        retryBtn.hidden = true;
       } else {
-        const countLabel = labels?.matchCount
-          ? labels.matchCount(state.searchMatches.length)
-          : `${state.searchMatches.length} matches`;
-        const notes: string[] = [countLabel];
-        if (state.searchTruncated) {
-          notes.push(labels?.searchTruncated ?? "Results capped");
+        const count = state.searchMatches.length;
+        const notes: string[] = [];
+        if (count === 0) {
+          notes.push(
+            finding
+              ? (labels?.emptyTextSearch ?? "No matching lines")
+              : (labels?.emptySearch ?? "No matching files"),
+          );
+          if (state.prefs.rules.some((rule) => !rule.builtin && rule.enabled)) {
+            notes.push(
+              labels?.emptySearchFilterHint ?? "Custom filters active",
+            );
+          }
+        } else {
+          notes.push(
+            labels?.matchCount?.(count) ??
+              (count === 1 ? "1 match" : count + " matches"),
+          );
+        }
+        if (
+          state.searchTruncated ||
+          (finding && count > MAX_RENDERED_TREE_ROWS)
+        ) {
+          notes.push(
+            finding
+              ? (labels?.partialSearch ?? "Partial results")
+              : (labels?.searchTruncated ?? "Results capped"),
+          );
         }
         if (state.searchIndexTruncated) {
           notes.push(labels?.searchIndexTruncated ?? "Partial index");
@@ -3094,7 +3496,8 @@ export function mountFileNavigator(
       return;
     }
 
-    syncDirectory(state);
+    if (finding) statusBar.hidden = true;
+    else syncDirectory(state);
   };
 
   const bindController = (nextController: WorkspaceFileTreeController) => {
@@ -3132,7 +3535,8 @@ export function mountFileNavigator(
     },
     setSearchBarVisible(visible: boolean) {
       searchBarVisible = visible;
-      searchBar.hidden = !visible;
+      searchBar.hidden =
+        !visible && controller.getState().searchFolder === null;
     },
     focusSearch() {
       searchBarVisible = true;
@@ -3154,6 +3558,12 @@ export function mountFileNavigator(
     destroy() {
       bag.destroy();
       ruleRowCache.clear();
+      if (
+        workspaceBar &&
+        options.workspaceControl?.parentElement === workspaceBar
+      ) {
+        options.workspaceControl.remove();
+      }
       root.remove();
     },
   };
@@ -3167,7 +3577,7 @@ export function mountFilesPage(
   const labels = options.labels;
 
   let controller = options.controller;
-  let searchOpen = Boolean(controller.getState().query.trim());
+  let searchOpen = isNameSearch(controller.getState());
 
   const root = doc.createElement("div");
   root.className = "aui-files-page";
@@ -3177,6 +3587,13 @@ export function mountFilesPage(
 
   const pathLabel = createPathLabel(doc, controller.getState().workspaceCwd);
   pathLabel.classList.add("aui-files-page__path");
+  const workspaceHost = options.workspaceControl
+    ? doc.createElement("div")
+    : null;
+  if (workspaceHost && options.workspaceControl) {
+    workspaceHost.className = "aui-files-page__workspace";
+    workspaceHost.appendChild(options.workspaceControl);
+  }
 
   const headerActions = doc.createElement("div");
   headerActions.className = "aui-files-page__actions";
@@ -3200,7 +3617,7 @@ export function mountFilesPage(
   setButtonIcon(reloadBtn, "retry", labels?.reload ?? "Reload files");
 
   headerActions.append(searchToggleBtn, reloadBtn);
-  headerEl.append(pathLabel, headerActions);
+  headerEl.append(workspaceHost ?? pathLabel, headerActions);
 
   const bodyEl = doc.createElement("div");
   bodyEl.className = "aui-files-page__body";
@@ -3214,6 +3631,9 @@ export function mountFilesPage(
     controller,
     page: true,
     searchBarVisible: searchOpen,
+    ...(options.showHiddenToggle !== undefined
+      ? { showHiddenToggle: options.showHiddenToggle }
+      : {}),
     ...pickFileTreeSharedOptions(options),
   });
   bag.add(navigator);
@@ -3225,7 +3645,10 @@ export function mountFilesPage(
   syncSearchToggle();
 
   bag.listen(searchToggleBtn, "click", () => {
-    searchOpen = !searchOpen;
+    if (controller.getState().searchFolder !== null) {
+      controller.setSearchFolder(null);
+      searchOpen = true;
+    } else searchOpen = !searchOpen;
     syncSearchToggle();
     if (searchOpen) {
       navigator.focusSearch();
@@ -3234,10 +3657,14 @@ export function mountFilesPage(
     }
   });
 
+  let reloading = false;
   bag.listen(reloadBtn, "click", () => {
-    reloadBtn.disabled = true;
+    if (reloading) return;
+    reloading = true;
+    reloadBtn.setAttribute("aria-disabled", "true");
     void controller.refreshAllExpanded().finally(() => {
-      if (!bag.isDestroyed) reloadBtn.disabled = false;
+      reloading = false;
+      if (!bag.isDestroyed) reloadBtn.removeAttribute("aria-disabled");
     });
   });
 
@@ -3248,7 +3675,7 @@ export function mountFilesPage(
     setController(nextController: WorkspaceFileTreeController) {
       controller = nextController;
       updatePathLabel(pathLabel, nextController.getState().workspaceCwd);
-      searchOpen = Boolean(nextController.getState().query.trim());
+      searchOpen = isNameSearch(nextController.getState());
       syncSearchToggle();
       navigator.setController(nextController);
     },
@@ -3271,6 +3698,12 @@ export function mountFilesPage(
     },
     destroy() {
       bag.destroy();
+      if (
+        workspaceHost &&
+        options.workspaceControl?.parentElement === workspaceHost
+      ) {
+        options.workspaceControl.remove();
+      }
       root.remove();
     },
   };

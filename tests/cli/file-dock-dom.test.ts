@@ -30,6 +30,426 @@ import { mountSessionOrganizer } from "../../packages/cli/registry/targets/web-d
 import { mountWorkbenchShell } from "../../packages/cli/registry/targets/web-dom/ui/workbench-shell.js";
 
 describe("Workbench companion dock, pinned organizer, file tree, and file viewer", () => {
+  it.each(["workspace", "toggle", "removed", "outside"] as const)(
+    "keeps browse rows mounted and restores the right focus on %s exit",
+    async (exit) => {
+      const container = document.body.appendChild(
+        document.createElement("div"),
+      );
+      const outside = document.body.appendChild(
+        document.createElement("button"),
+      );
+      let names = ["a", "b"];
+      const controller = createWorkspaceFileTreeController({
+        workspaceCwd: "/work",
+        listDirectory: async (relativePath) => ({
+          relativePath,
+          entries: names.map((name) => ({
+            name,
+            relativePath: name,
+            kind: "directory",
+          })),
+        }),
+        searchText: async () => ({ matches: [] }),
+      });
+      const page = mountFilesPage({
+        container,
+        controller,
+        onSelectFile: vi.fn(),
+      });
+      try {
+        await controller.loadDirectory("");
+        const first = container.querySelector(".aui-file-tree__item")!;
+        const input = page.navigator.searchInput;
+        controller.setSearchFolder(exit === "workspace" ? "" : "b/src");
+        input.focus();
+        expect(container.querySelector(".aui-file-tree__item")).toBe(first);
+        names = ["a", "c"];
+        await controller.loadDirectory("", { force: true });
+        expect(
+          container.querySelector('.aui-file-tree__item[data-path="c"]'),
+        ).toBeNull();
+        if (exit === "toggle") {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-files-action="toggle-search"]',
+            )!
+            .click();
+        } else if (exit === "workspace") {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-nav-action="exit-folder-search"]',
+            )!
+            .click();
+        } else {
+          if (exit === "outside") outside.focus();
+          controller.removeDirectoryPrefix("b");
+        }
+        expect(controller.getState().searchFolder).toBeNull();
+        expect(container.querySelectorAll(".aui-file-tree__item")).toHaveLength(
+          2,
+        );
+        expect(first.closest("[hidden]")).toBeNull();
+        expect(
+          container.querySelector('.aui-file-tree__item[data-path="c"]'),
+        ).not.toBeNull();
+        expect(document.activeElement).toBe(
+          exit === "toggle" ? input : exit === "outside" ? outside : first,
+        );
+      } finally {
+        page.destroy();
+        controller.destroy();
+        outside.remove();
+        container.remove();
+      }
+    },
+  );
+
+  it("transitions to failed search status when an untyped host omits hit metadata", async () => {
+    const controller = createWorkspaceFileTreeController({
+      workspaceCwd: "/work",
+      listDirectory: async (relativePath) => ({ relativePath, entries: [] }),
+      searchDebounceMs: 0,
+      // @ts-expect-error Simulate a JavaScript host returning a name-only match.
+      searchText: async () => ({
+        matches: [
+          { relativePath: "a" },
+          {
+            relativePath: "b",
+            hit: { line: 1, preview: "foo", start: 0, end: 3 },
+          },
+        ],
+      }),
+    });
+    controller.setSearchFolder("");
+    controller.setQuery("foo");
+    controller.retrySearch();
+    await vi.waitFor(() =>
+      expect(controller.getState().searchStatus).toBe("failed"),
+    );
+    expect(controller.getState().searchError).toContain("hit metadata");
+    expect(controller.getState().searchTruncated).toBe(false);
+    expect(controller.getState().searchMatches).toEqual([]);
+    controller.destroy();
+  });
+
+  it("normalizes the browse scope, follows renames and preserves literal text spacing", () => {
+    const searchText = vi.fn(async (_folder: string, _query: string) => ({
+      matches: [],
+    }));
+    const controller = createWorkspaceFileTreeController({
+      workspaceCwd: "/work",
+      rootRelativePath: "./src/",
+      listDirectory: async (relativePath) => ({ relativePath, entries: [] }),
+      searchDebounceMs: 0,
+      searchText,
+    });
+    controller.setSearchFolder("");
+    expect(controller.getState().searchFolder).toBe("src");
+    controller.setSearchFolder("./src/lib/");
+    controller.setQuery(" x ");
+    expect(searchText).not.toHaveBeenCalled();
+    controller.retrySearch();
+    controller.renameDirectoryPrefix("src/lib", "src/new");
+    expect(
+      searchText.mock.calls.map(([folder, query]) => [folder, query]),
+    ).toEqual([
+      ["src/lib", " x "],
+      ["src/new", " x "],
+    ]);
+    controller.removeDirectoryPrefix("src/newer");
+    expect(controller.getState().searchFolder).toBe("src/new");
+    controller.removeDirectoryPrefix("src/new");
+    expect(controller.getState()).toMatchObject({
+      searchFolder: null,
+      query: "",
+      searchStatus: "idle",
+    });
+    controller.destroy();
+  });
+
+  it("moves a single Tab stop between headings and visible lines, caps rendered hits, and keeps open errors until a new search", async () => {
+    const container = document.body.appendChild(document.createElement("div"));
+    let hitTotal = 3;
+    const controller = createWorkspaceFileTreeController({
+      workspaceCwd: "/work",
+      listDirectory: async (relativePath) => ({ relativePath, entries: [] }),
+      searchFiles: async () => ({ matches: [], indexTruncated: true }),
+      initialPrefs: {
+        rules: [{ id: "custom", pattern: "build", enabled: true }],
+      },
+      searchDebounceMs: 0,
+      searchText: async () => ({
+        matches:
+          hitTotal === 3
+            ? ["a", "a", "b"].map((relativePath, i) => ({
+                relativePath,
+                hit: { line: i + 1, preview: "foo", start: 0, end: 3 },
+              }))
+            : Array.from({ length: hitTotal }, (_, i) => ({
+                relativePath: "large.ts",
+                hit: { line: i + 1, preview: "foo", start: 0, end: 3 },
+              })),
+      }),
+    });
+    const page = mountFilesPage({
+      container,
+      controller,
+      labels: { findInFolder: "Find in Folder…" },
+      onSelectFile: async () => {
+        throw Error("Cannot open line");
+      },
+    });
+    try {
+      controller.setSearchFolder("");
+      controller.setQuery("foo");
+      // Typing alone does not trigger content search until Enter/retrySearch
+      expect(container.querySelectorAll(".aui-file-nav__hit")).toHaveLength(0);
+      controller.retrySearch();
+      await vi.waitFor(() =>
+        expect(container.querySelectorAll(".aui-file-nav__hit")).toHaveLength(
+          3,
+        ),
+      );
+      const results = container.querySelector(".aui-file-nav__results")!;
+      expect(results.getAttribute("aria-label")).toBe("Find in Folder");
+      expect(
+        results.querySelector(".aui-file-nav__hit-line")?.textContent,
+      ).toBe("1");
+      expect(
+        results.querySelector(".aui-file-nav__hit-text")?.textContent,
+      ).toBe("foo");
+      const rows = Array.from(
+        results.querySelectorAll<HTMLElement>("summary,button"),
+      );
+      const press = (key: string) =>
+        document.activeElement!.dispatchEvent(
+          new KeyboardEvent("keydown", { key, bubbles: true }),
+        );
+      page.navigator.searchInput.focus();
+      press("ArrowDown");
+      expect(document.activeElement).toBe(rows[1]);
+      press("ArrowDown");
+      expect(document.activeElement).toBe(rows[2]);
+      press("Home");
+      expect(document.activeElement).toBe(rows[0]);
+      rows[0]!.click();
+      press("ArrowDown");
+      expect(document.activeElement).toBe(rows[3]);
+      press("End");
+      expect(document.activeElement).toBe(rows[4]);
+      expect(rows.filter((row) => row.tabIndex === 0)).toEqual([rows[4]]);
+
+      // Editing the query in folder mode keeps existing results mounted without blank flicker
+      controller.setQuery("foo edited");
+      expect(container.querySelectorAll(".aui-file-nav__hit")).toHaveLength(3);
+
+      rows[4]!.click();
+      await vi.waitFor(() =>
+        expect(container.textContent).toContain("Cannot open line"),
+      );
+      page.navigator.syncNow();
+      expect(
+        container.querySelector(
+          '.aui-file-tree__error[role="alert"]:not([hidden])',
+        )?.textContent,
+      ).toBe("Cannot open line");
+      expect(
+        container.querySelector(".aui-file-nav__status")?.textContent,
+      ).not.toContain("Cannot open line");
+      expect(results.getAttribute("role")).toBe("group");
+      expect(
+        document.getElementById(results.getAttribute("aria-describedby")!)
+          ?.textContent,
+      ).toContain("Up, Down");
+
+      // Large hit result sets cap rendered DOM rows at 1,500 and report Partial results
+      hitTotal = 1_600;
+      controller.retrySearch();
+      await vi.waitFor(() =>
+        expect(container.querySelectorAll(".aui-file-nav__hit")).toHaveLength(
+          1_500,
+        ),
+      );
+      expect(
+        container.querySelector(".aui-file-nav__status")?.textContent,
+      ).toContain("1600 matches · Partial results");
+
+      controller.setSearchFolder(null);
+      expect(
+        container.querySelector(".aui-file-tree__error")?.textContent,
+      ).toBe("");
+      controller.setQuery("missing");
+      await vi.waitFor(() =>
+        expect(
+          container.querySelector(".aui-file-nav__status")?.textContent,
+        ).toContain(
+          "No matching files · Custom filters active · Partial index",
+        ),
+      );
+    } finally {
+      page.destroy();
+      controller.destroy();
+      container.remove();
+    }
+  });
+
+  it("ignores late line-open failures after another selection or leaving folder search", async () => {
+    const container = document.body.appendChild(document.createElement("div"));
+    const controller = createWorkspaceFileTreeController({
+      workspaceCwd: "/work",
+      listDirectory: async (relativePath) => ({ relativePath, entries: [] }),
+      searchDebounceMs: 0,
+      searchText: async () => ({
+        matches: [1, 2].map((line) => ({
+          relativePath: "a",
+          hit: { line, preview: "foo", start: 0, end: 3 },
+        })),
+      }),
+    });
+    let fail!: (error: Error) => void;
+    const page = mountFilesPage({
+      container,
+      controller,
+      onSelectFile: (_path, line) => {
+        if (line === 1)
+          return new Promise<void>((_, reject) => {
+            fail = reject;
+          });
+      },
+    });
+    try {
+      controller.setSearchFolder("");
+      controller.setQuery("foo");
+      controller.retrySearch();
+      await vi.waitFor(() =>
+        expect(container.querySelectorAll(".aui-file-nav__hit")).toHaveLength(
+          2,
+        ),
+      );
+      const open = (line: number) =>
+        container
+          .querySelector<HTMLButtonElement>('[data-line="' + line + '"]')!
+          .click();
+      open(1);
+      open(2);
+      fail(new Error("superseded"));
+      await Promise.resolve();
+      expect(container.textContent).not.toContain("superseded");
+      open(1);
+      controller.setSearchFolder(null);
+      fail(new Error("abandoned"));
+      await Promise.resolve();
+      expect(container.textContent).not.toContain("abandoned");
+    } finally {
+      page.destroy();
+      controller.destroy();
+      container.remove();
+    }
+  });
+
+  it("scopes text search to a focused directory and discards stale lines on exit", async () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    const select = vi.fn();
+    let release!: () => void;
+    const late = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const searchText = vi.fn(async (folder: string, query: string) => {
+      if (query === "old") await late;
+      return {
+        matches: [2, 5].map((line) => ({
+          relativePath: folder + "/note.md",
+          hit: { line, preview: query, start: 0, end: query.length },
+        })),
+      };
+    });
+    const controller = createWorkspaceFileTreeController({
+      workspaceCwd: "/work",
+      listDirectory: async (relativePath) => ({
+        relativePath,
+        entries: [
+          { name: "src", relativePath: "src", kind: "directory" },
+          {
+            name: "external",
+            relativePath: "external",
+            kind: "directory",
+            readOnly: true,
+          },
+          {
+            name: "broken",
+            relativePath: "broken",
+            kind: "directory",
+            linkState: "broken",
+          },
+          { name: "file", relativePath: "file", kind: "file" },
+        ],
+      }),
+      searchDebounceMs: 0,
+      searchText,
+    });
+    const page = mountFilesPage({
+      container: host,
+      controller,
+      onSelectFile: select,
+    });
+    await controller.loadDirectory("");
+    const find = (path: string) => {
+      const item = host.querySelector<HTMLButtonElement>(
+        `.aui-file-tree__item[data-path="${path}"]`,
+      )!;
+      item.focus();
+      item.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "f",
+          shiftKey: true,
+          altKey: true,
+          bubbles: true,
+        }),
+      );
+    };
+    find("external");
+    find("broken");
+    find("file");
+    expect(controller.getState().searchFolder).toBeNull();
+    find("src");
+    const input = page.navigator.searchInput;
+    expect(document.activeElement).toBe(input);
+    controller.setQuery("old");
+    expect(searchText).not.toHaveBeenCalled();
+    controller.retrySearch();
+    controller.setQuery("text");
+    expect(searchText).toHaveBeenCalledTimes(1);
+    input.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+    );
+    expect(searchText).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() =>
+      expect(host.querySelector("mark")?.textContent).toBe("text"),
+    );
+    expect(searchText.mock.calls[1]?.[0]).toBe("src");
+    expect(
+      host.querySelectorAll(".aui-file-nav__results details"),
+    ).toHaveLength(1);
+    expect(select).not.toHaveBeenCalled();
+    await vi.waitFor(() =>
+      expect(host.querySelector('[data-line="5"]')).not.toBeNull(),
+    );
+    host.querySelector<HTMLButtonElement>('[data-line="5"]')!.click();
+    expect(select).toHaveBeenCalledWith("src/note.md", 5);
+    input.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    release();
+    await late;
+    expect(controller.getState().searchFolder).toBeNull();
+    expect(host.querySelector(".aui-file-nav__hit")).toBeNull();
+    expect(document.activeElement?.getAttribute("data-path")).toBe("src");
+    page.destroy();
+    controller.destroy();
+    host.remove();
+  });
+
   it("browses each breadcrumb's siblings on demand and follows the selected logical path", async () => {
     const host = document.body.appendChild(document.createElement("div"));
     const selected = vi.fn();
@@ -889,8 +1309,12 @@ describe("Workbench companion dock, pinned organizer, file tree, and file viewer
     const page = mountFilesPage({
       container: pageHost,
       controller,
+      showHiddenToggle: false,
       onSelectFile() {},
     });
+    const toggle = '[data-nav-action="toggle-hidden"]';
+    expect(navHost.querySelector(toggle)).not.toBeNull();
+    expect(pageHost.querySelector(toggle)).toBeNull();
     await page.revealPath("src/app.ts");
     expect(
       pageHost.querySelector('.aui-file-tree__item[data-path="src/app.ts"]'),
@@ -3970,4 +4394,216 @@ describe("Workbench companion dock, pinned organizer, file tree, and file viewer
     }
     searchController.destroy();
   });
+  it("renders a trailing reload button in inline FileNavigator search bar that refreshes expanded folders, prunes deleted folders, refreshes active search, and preserves focus", async () => {
+    let generation = 1;
+    let releasePendingRefresh: () => void = () => {};
+    let holdNextRootRefresh = false;
+    let searchCalls = 0;
+
+    const controller = createWorkspaceFileTreeController({
+      workspaceCwd: "/repo",
+      searchDebounceMs: 0,
+      async listDirectory(rel) {
+        if (rel === "" && holdNextRootRefresh) {
+          holdNextRootRefresh = false;
+          await new Promise<void>((resolve) => {
+            releasePendingRefresh = resolve;
+          });
+        }
+        if (rel === "") {
+          return {
+            relativePath: rel,
+            entries:
+              generation === 1
+                ? [
+                    {
+                      name: "src",
+                      relativePath: "src",
+                      kind: "directory" as const,
+                    },
+                    {
+                      name: "README.md",
+                      relativePath: "README.md",
+                      kind: "file" as const,
+                    },
+                  ]
+                : [
+                    {
+                      name: "src",
+                      relativePath: "src",
+                      kind: "directory" as const,
+                    },
+                    {
+                      name: "README.md",
+                      relativePath: "README.md",
+                      kind: "file" as const,
+                    },
+                    {
+                      name: "CHANGELOG.md",
+                      relativePath: "CHANGELOG.md",
+                      kind: "file" as const,
+                    },
+                  ],
+          };
+        }
+        if (rel === "src") {
+          return {
+            relativePath: rel,
+            entries:
+              generation === 1
+                ? [
+                    {
+                      name: "legacy",
+                      relativePath: "src/legacy",
+                      kind: "directory" as const,
+                    },
+                    {
+                      name: "index.ts",
+                      relativePath: "src/index.ts",
+                      kind: "file" as const,
+                    },
+                  ]
+                : [
+                    {
+                      name: "index.ts",
+                      relativePath: "src/index.ts",
+                      kind: "file" as const,
+                    },
+                    {
+                      name: "fresh.ts",
+                      relativePath: "src/fresh.ts",
+                      kind: "file" as const,
+                    },
+                  ],
+          };
+        }
+        if (rel === "src/legacy") {
+          if (generation > 1) {
+            throw new Error("ENOENT: src/legacy deleted");
+          }
+          return {
+            relativePath: rel,
+            entries: [
+              {
+                name: "old.ts",
+                relativePath: "src/legacy/old.ts",
+                kind: "file" as const,
+              },
+            ],
+          };
+        }
+        return { relativePath: rel, entries: [] };
+      },
+      async searchFiles(query) {
+        searchCalls += 1;
+        const candidates =
+          generation === 1
+            ? ["README.md", "src/index.ts"]
+            : ["README.md", "CHANGELOG.md", "src/index.ts", "src/fresh.ts"];
+        return {
+          matches: candidates
+            .filter((p) => p.toLowerCase().includes(query.toLowerCase()))
+            .map((relativePath) => ({
+              relativePath,
+              name: relativePath.split("/").pop()!,
+              kind: "file" as const,
+            })),
+        };
+      },
+    });
+
+    const navHost = document.body.appendChild(document.createElement("div"));
+    const pageHost = document.body.appendChild(document.createElement("div"));
+    const nav = mountFileNavigator({
+      container: navHost,
+      controller,
+      page: false,
+      showHiddenToggle: false,
+      onSelectFile() {},
+    });
+    const page = mountFilesPage({
+      container: pageHost,
+      controller,
+      showHiddenToggle: false,
+      onSelectFile() {},
+    });
+
+    try {
+      await controller.loadDirectory("");
+      await controller.setDirectoryExpanded("src", true);
+      await controller.setDirectoryExpanded("src/legacy", true);
+      nav.syncNow();
+
+      // Inline navigator places reload button immediately to the right of the search control
+      const searchBar = navHost.querySelector<HTMLElement>(
+        ".aui-file-nav__search-bar",
+      )!;
+      const children = Array.from(searchBar.children);
+      expect(
+        children.map(
+          (el) =>
+            (el as HTMLElement).dataset["navAction"] ??
+            el.tagName.toLowerCase(),
+        ),
+      ).toEqual(["search-settings", "input", "clear-search", "reload"]);
+
+      // FilesPage keeps reload in its page header without duplicating it inside the page search bar
+      expect(
+        pageHost.querySelector(
+          '.aui-files-page .aui-file-nav__search-bar [data-nav-action="reload"]',
+        ),
+      ).toBeNull();
+      expect(
+        pageHost.querySelector('.aui-files-page [data-files-action="reload"]'),
+      ).not.toBeNull();
+
+      const reloadBtn = searchBar.querySelector<HTMLButtonElement>(
+        'button[data-nav-action="reload"]',
+      )!;
+      expect(reloadBtn.getAttribute("aria-label")).toBe("Reload files");
+
+      // Mutate workspace listing (new files added, expanded src/legacy deleted) and click reload
+      generation = 2;
+      holdNextRootRefresh = true;
+      reloadBtn.focus();
+      expect(document.activeElement).toBe(reloadBtn);
+      reloadBtn.click();
+      // Rapid second click while in-flight is ignored and focus stays on reloadBtn
+      expect(reloadBtn.getAttribute("aria-disabled")).toBe("true");
+      expect(document.activeElement).toBe(reloadBtn);
+      reloadBtn.click();
+
+      releasePendingRefresh();
+      await vi.waitFor(() => {
+        expect(reloadBtn.hasAttribute("aria-disabled")).toBe(false);
+      });
+      expect(document.activeElement).toBe(reloadBtn);
+
+      expect(
+        navHost.querySelector('.aui-file-tree__item[data-path="CHANGELOG.md"]'),
+      ).not.toBeNull();
+      expect(
+        navHost.querySelector('.aui-file-tree__item[data-path="src/fresh.ts"]'),
+      ).not.toBeNull();
+      expect(
+        navHost.querySelector('.aui-file-tree__item[data-path="src/legacy"]'),
+      ).toBeNull();
+      expect(controller.getState().expandedDirs.has("src/legacy")).toBe(false);
+      expect(controller.getState().dirCache.has("src/legacy")).toBe(false);
+
+      // With an active search query, clicking reload also refreshes search results
+      nav.searchInput.value = "fresh";
+      nav.searchInput.dispatchEvent(new Event("input"));
+      await vi.waitFor(() => expect(searchCalls).toBe(1));
+      reloadBtn.click();
+      await vi.waitFor(() => expect(searchCalls).toBe(2));
+    } finally {
+      page.destroy();
+      nav.destroy();
+      controller.destroy();
+      pageHost.remove();
+      navHost.remove();
+    }
+  });
+
 });

@@ -55,11 +55,36 @@
     min-inline-size: 0;
   }
 
+  .aui-files-page__workspace {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    display: flex;
+    align-items: center;
+  }
+
+  .aui-file-nav__workspace {
+    flex: none;
+    display: flex;
+    align-items: center;
+    min-inline-size: 0;
+    padding: var(--aui-space-1-5) var(--aui-space-2) 0;
+  }
+
+  .aui-file-nav__workspace > * {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+  }
+
   .aui-files-page__actions {
     flex: none;
     display: inline-flex;
     align-items: center;
     gap: var(--aui-space-0-5);
+  }
+
+  .aui-file-nav__icon-btn {
+    flex: none;
   }
 
   .aui-files-page__action.aui-btn--icon[aria-pressed="true"],
@@ -210,6 +235,65 @@
     overflow-y: auto;
     overscroll-behavior: contain;
     padding: var(--aui-space-1-5);
+  }
+
+  .aui-file-nav__scope {
+    display: flex;
+    align-items: center;
+    gap: var(--aui-space-1-5);
+    padding-inline: var(--aui-space-3) var(--aui-space-2);
+    color: var(--aui-ink-secondary);
+    font: var(--aui-font-ui-sm);
+  }
+
+  .aui-file-nav__scope bdi,
+  .aui-file-nav__hit-text {
+    flex: 1;
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .aui-file-nav__results details {
+    flex: none;
+    min-inline-size: 0;
+  }
+
+  .aui-file-nav__results summary,
+  .aui-file-nav__hit {
+    cursor: pointer;
+    border-radius: var(--aui-radius-sm);
+    padding: var(--aui-space-1) var(--aui-space-1-5);
+    color: var(--aui-ink-secondary);
+  }
+
+  .aui-file-nav__results summary {
+    list-style-position: outside;
+    margin-inline-start: var(--aui-space-4);
+  }
+
+  .aui-file-nav__results .aui-path-label {
+    vertical-align: middle;
+  }
+
+  .aui-file-nav__hit {
+    display: flex;
+    align-items: baseline;
+    gap: var(--aui-space-2);
+    inline-size: 100%;
+    min-block-size: var(--aui-space-row-compact);
+    border: 0;
+    background: transparent;
+    text-align: start;
+    font: var(--aui-font-ui-sm);
+  }
+
+  .aui-file-nav__hit-line {
+    min-inline-size: 3ch;
+    text-align: end;
+    font-variant-numeric: tabular-nums;
+    color: var(--aui-ink-tertiary);
   }
 
   .aui-file-nav__settings {
@@ -530,6 +614,11 @@
   }
 
   @media (hover: hover) {
+    .aui-file-nav__hit:hover,
+    .aui-file-nav__results summary:hover {
+      background: var(--aui-interactive-hover);
+    }
+
     .aui-file-tree__row:hover {
       background: var(--aui-interactive-hover);
     }

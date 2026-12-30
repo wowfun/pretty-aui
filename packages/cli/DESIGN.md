@@ -52,6 +52,10 @@ Hosts customize `mountSessionPanel` and `mountComposer` exclusively through docu
 - **Shortcut Settings Panel (`shortcut-settings.ts`, `shortcut-settings.css`, derived from `deepseek-harness`)**: Searchable keyboard shortcut reference and inline keybinding recorder (`mountShortcutSettings`) featuring a draggable header with close/back action, compact rounded search field with `:focus-within` ring and `24px`/`44px` clear button, canonical host setting row helper (`createShortcutSettingRow` for `slots.beforeShortcuts` / `slots.afterShortcuts`), single-button grouped command rows with hover/focus-revealed edit affordances, rounded keycap pills or `"Unbound"` badges, inline `Reset` / `Clear` / `"Press keys…"` recorder preserving `Shift+Tab` traversal with conflict validation and `aria-describedby` alert banner, a footer with `"Reset all"` and modified count, and rAF-coalesced `observeElementHeight` reporting.
 - **Brand Rebinding**: Hosts rebind Tier-2 `--aui-*` semantic variables on their root or panel container within the contrast rails defined in [`docs/design/tokens-and-theming.md`](../../docs/design/tokens-and-theming.md#contrast-rails) instead of forking managed `.css` files.
 
+### Truncated output
+
+Chat panels and inline cards show **Load more** when the host supplies `onLoadMoreTurnOutput`. Without paging, each truncated turn shows a static caption with `labels.outputTruncated` (default "Output truncated."). The card's `onOpenPanel` action remains independent of pagination.
+
 ## Elevation & Depth
 
 ### `web-dom` `@layer` Cascade

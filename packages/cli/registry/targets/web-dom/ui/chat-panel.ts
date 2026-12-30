@@ -121,6 +121,7 @@ export interface ChatPanelLabels
   }) => string;
   readonly phaseLabel?: (phase: string) => string;
   readonly connectionLabel?: (phase: string) => string;
+  readonly outputTruncated?: string;
   readonly loadMoreOutput?: string;
   readonly loadingOutput?: string;
 }
@@ -228,6 +229,7 @@ interface MountedTurn {
   readonly root: HTMLDivElement;
   processButton?: HTMLButtonElement;
   processLabelEl?: HTMLSpanElement;
+  truncationNotice?: HTMLElement;
   loadMoreButton?: HTMLButtonElement;
   loadMoreErrorBanner?: HTMLElement;
   thinking?: HTMLDivElement;
@@ -2263,6 +2265,18 @@ export function mountChatPanel(
           loadMoreBtn.textContent = nextBtnText;
         }
         orderedChildren.push(loadMoreBtn);
+      } else if (truncInfo) {
+        const captionText = labels?.outputTruncated ?? "Output truncated.";
+        const notice = (mounted.truncationNotice ??= createElement(
+          doc,
+          "p",
+          "aui-turn__outcome",
+          captionText,
+        ));
+        if (notice.textContent !== captionText) {
+          notice.textContent = captionText;
+        }
+        orderedChildren.push(notice);
       }
 
       if (settled && closing) {

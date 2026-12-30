@@ -43,6 +43,7 @@ export interface SessionCardLabels
   readonly interrupt?: string;
   readonly historyOmitted?: string;
   readonly workingFallback?: string;
+  readonly outputTruncated?: string;
   readonly loadMoreOutput?: string;
   readonly loadingOutput?: string;
   readonly turnCancelled?: string;
@@ -478,8 +479,21 @@ export function mountSessionCard(
       }
 
       const truncInfo = session.truncatedTurnOutputs?.[turn.turnId];
-      const turnBusyKey = `${session.sessionKey}\0${turn.turnId}`;
-      if (truncInfo && options.onLoadMoreTurnOutput) {
+      if (!truncInfo) continue;
+      if (!options.onLoadMoreTurnOutput) {
+        const noticeKey = `trunc:${turn.turnId}`;
+        seenItemIds.add(noticeKey);
+        const captionText = labels?.outputTruncated ?? "Output truncated.";
+        let notice = plainElements.get(noticeKey);
+        if (!notice) {
+          notice = createElement(doc, "p", "aui-turn__outcome", captionText);
+          plainElements.set(noticeKey, notice);
+        } else if (notice.textContent !== captionText) {
+          notice.textContent = captionText;
+        }
+        orderedTopNodes.push(notice);
+      } else {
+        const turnBusyKey = `${session.sessionKey}\0${turn.turnId}`;
         seenLoadMoreTurns.add(turnBusyKey);
         const errMsg = loadMoreErrors.get(turnBusyKey);
         if (errMsg) {

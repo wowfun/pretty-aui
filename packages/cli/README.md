@@ -46,7 +46,7 @@ Hosts customize chrome, localization, and menus through documented extension sea
   - `labels?: Partial<SessionPanelLabels>` — full localization override table.
   - `slashCommands?: SlashCommandProvider` & `references?: ReferenceProvider` — `/` command and `@` context popup providers.
   - `onSetConfigOption?: (sessionKey, optionId, value) => void | Promise<void>` — Promise-aware pending lock and reconciliation hook (`readOnly: true` options render as locked badges/triggers).
-  - `onSteer?: (sessionKey, submission, expectedTurnId?) => void | Promise<void>`, `onInterrupt?: (sessionKey, expectedTurnId?) => void | Promise<void>`, & `onLoadMoreTurnOutput?: (sessionKey, turnId, afterByteOffset) => void | Promise<void>` — mid-turn steering, turn-fenced interruption, and paged historical output loading.
+  - `onSteer?: (sessionKey, submission, expectedTurnId?) => void | Promise<void>`, `onInterrupt?: (sessionKey, expectedTurnId?) => void | Promise<void>`, & `onLoadMoreTurnOutput?: (sessionKey, turnId, afterByteOffset) => void | Promise<void>` — mid-turn steering, turn-fenced interruption, and paged historical output loading. See [truncated output behavior with and without paging](DESIGN.md#truncated-output).
   - `mountSessionOrganizer` (`session-organizer` recipe) — pairs `slots.sessionIdentity` inline title editing (`dblclick` / `F2`, static when `readOnly`) with `slots.beforeNewSession` modal session history, archive/pin/rename/close/delete, and native session import.
   - `markdownDelegates?: MarkdownRenderDelegates` — zero-dependency hooks (`highlightCode`, `renderMath`, `onOpenFile`, `isWorkspacePath`).
 

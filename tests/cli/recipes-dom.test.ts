@@ -1582,6 +1582,77 @@ describe("Canonical UI recipes DOM behavior, accessibility & teardown invariants
     store.destroy();
   });
 
+  it("keeps truncated card output visible without a paging capability", () => {
+    const sessionKey = "limited";
+    const store = createCardStore({ sessionKey });
+    store.beginTurn({ sessionKey, turnId: "t", userText: "Review" });
+    store.settleTurn({ sessionKey, turnId: "t", status: "completed" });
+    store.setTruncatedTurnOutput!(sessionKey, "t", {
+      turnId: "t",
+      loadedChars: 1,
+      nextByteOffset: 1,
+      totalBytes: 8,
+    });
+    const container = document.createElement("div");
+    const onOpenPanel = vi.fn();
+    const card = mountSessionCard({
+      container,
+      store,
+      sessionKey,
+      onOpenPanel,
+    });
+    card.flushNow();
+    expect(container.textContent).toContain("Output truncated.");
+    expect(container.querySelector(".aui-banner")).toBeNull();
+    expect(container.querySelector(".aui-turn__load-more")).toBeNull();
+    expect(container.querySelector(".aui-turn__outcome")?.textContent).toBe(
+      "Output truncated.",
+    );
+    Array.from(container.querySelectorAll("button"))
+      .find((b) => b.textContent === "Open panel")!
+      .click();
+    expect(onOpenPanel).toHaveBeenCalledWith(sessionKey);
+    store.setTruncatedTurnOutput!(sessionKey, "t", null);
+    card.flushNow();
+    expect(container.textContent).not.toContain("Output truncated.");
+    card.destroy();
+    store.destroy();
+  });
+
+  it("shows a non-paged truncation caption in the chat panel until truncation clears", () => {
+    const store = createConversationStore();
+    const sessionKey = store.createSession({ remoteSessionId: "limited" });
+    const container = document.createElement("div");
+    const panel = mountChatPanel({
+      container,
+      store,
+      onSend() {},
+      labels: { outputTruncated: "Partial output" },
+    });
+    try {
+      store.beginTurn({ sessionKey, turnId: "t", userText: "Read" });
+      store.settleTurn({ sessionKey, turnId: "t", status: "completed" });
+      store.setTruncatedTurnOutput(sessionKey, "t", {
+        turnId: "t",
+        loadedChars: 1,
+        nextByteOffset: 1,
+        totalBytes: 8,
+      });
+      panel.flushNow();
+      expect(container.querySelector(".aui-turn .aui-banner")).toBeNull();
+      expect(
+        container.querySelector(".aui-turn .aui-turn__outcome")?.textContent,
+      ).toBe("Partial output");
+      expect(container.querySelector(".aui-turn__load-more")).toBeNull();
+      store.setTruncatedTurnOutput(sessionKey, "t", null);
+      panel.flushNow();
+      expect(container.textContent).not.toContain("Partial output");
+    } finally {
+      panel.destroy();
+      store.destroy();
+    }
+  });
+
   it("ignores an earlier Load more request after switching away and back", async () => {
     const store = createConversationStore();
     const sessionKey = store.createSession({ remoteSessionId: "first" });

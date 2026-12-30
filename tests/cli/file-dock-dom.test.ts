@@ -4606,4 +4606,210 @@ describe("Workbench companion dock, pinned organizer, file tree, and file viewer
     }
   });
 
+  it("switches read-only and external Markdown between Preview and line-numbered Raw mode, and mounts workspaceControl above file-tree search", async () => {
+    const viewerHost = document.body.appendChild(document.createElement("div"));
+    const quotes: Array<{
+      mode: string;
+      selectedText: string;
+      startLine?: number;
+      endLine?: number;
+    }> = [];
+    const viewer = mountFileViewer({
+      container: viewerHost,
+      relativePath: ".references/pretty-aui/README.md",
+      defaultMode: "edit",
+      onSave: async () => ({ ok: false, message: "Should never save" }),
+      onQuoteSelection: (sel) => {
+        quotes.push(sel);
+      },
+    });
+    const navHost = document.body.appendChild(document.createElement("div"));
+    const pageHost = document.body.appendChild(document.createElement("div"));
+    const controller = createWorkspaceFileTreeController({
+      workspaceCwd: "/workspace/hagency-kit",
+      async listDirectory() {
+        return { relativePath: "", entries: [] };
+      },
+    });
+    const navWsControl = document.createElement("div");
+    navWsControl.className = "aui-workspace-picker";
+    navWsControl.dataset["testid"] = "nav-ws-picker";
+    const pageWsControl = document.createElement("div");
+    pageWsControl.className = "aui-workspace-picker";
+    pageWsControl.dataset["testid"] = "page-ws-picker";
+
+    const nav = mountFileNavigator({
+      container: navHost,
+      controller,
+      workspaceControl: navWsControl,
+      page: false,
+      showHiddenToggle: false,
+      onSelectFile() {},
+    });
+    const page = mountFilesPage({
+      container: pageHost,
+      controller,
+      workspaceControl: pageWsControl,
+      showHiddenToggle: false,
+      onSelectFile() {},
+    });
+
+    try {
+      // 1. Workspace control sits directly above the search bar in inline navigator, and in header of FilesPage
+      const navBody = navHost.querySelector<HTMLElement>(
+        ".aui-file-nav__body",
+      )!;
+      expect(
+        navBody.firstElementChild?.classList.contains(
+          "aui-file-nav__workspace",
+        ),
+      ).toBe(true);
+      expect(navBody.firstElementChild?.contains(navWsControl)).toBe(true);
+      expect(
+        navBody.children[1]?.classList.contains("aui-file-nav__search-bar"),
+      ).toBe(true);
+
+      const pageHeader = pageHost.querySelector<HTMLElement>(
+        ".aui-files-page__header",
+      )!;
+      expect(
+        pageHeader.firstElementChild?.classList.contains(
+          "aui-files-page__workspace",
+        ),
+      ).toBe(true);
+      expect(pageHeader.firstElementChild?.contains(pageWsControl)).toBe(true);
+      expect(pageHost.querySelector(".aui-files-page__path")).toBeNull();
+
+      // 2. External/read-only Markdown starts in Preview with enabled Raw toggle
+      viewer.setDocument({
+        kind: "markdown",
+        relativePath: ".references/pretty-aui/README.md",
+        content:
+          "# Title\r\n\r\nSecond paragraph\r\n## Details\r\nLine five\r\n",
+        size: 52,
+        eof: true,
+        editable: false,
+        notEditableReason: "Files outside the workspace are read-only.",
+      });
+      expect(viewer.getMode()).toBe("view");
+      expect(
+        viewerHost.querySelector(".aui-file-viewer__markdown"),
+      ).not.toBeNull();
+
+      const toggleBtn = viewerHost.querySelector<HTMLButtonElement>(
+        'button[data-viewer-action="toggle-mode"]',
+      )!;
+      expect(toggleBtn.hidden).toBe(false);
+      expect(toggleBtn.disabled).toBe(false);
+      expect(toggleBtn.dataset["mode"]).toBe("view");
+      expect(toggleBtn.dataset["nextMode"]).toBe("raw");
+      expect(toggleBtn.getAttribute("aria-label")).toBe("Raw");
+
+      // Switch Preview -> Raw
+      toggleBtn.click();
+      await vi.waitFor(() => expect(viewer.getMode()).toBe("raw"));
+      expect(toggleBtn.dataset["mode"]).toBe("raw");
+      expect(toggleBtn.dataset["nextMode"]).toBe("view");
+      expect(toggleBtn.getAttribute("aria-label")).toBe("Preview");
+
+      const textarea = viewerHost.querySelector<HTMLTextAreaElement>(
+        "textarea.aui-file-viewer__editor",
+      )!;
+      expect(textarea).not.toBeNull();
+      expect(textarea.readOnly).toBe(true);
+      expect(textarea.value).toBe(
+        "# Title\n\nSecond paragraph\n## Details\nLine five\n",
+      );
+
+      const gutters = Array.from(
+        viewerHost.querySelectorAll<HTMLElement>(
+          ".aui-file-viewer__editor-row > .aui-file-viewer__gutter",
+        ),
+        (el) => el.textContent,
+      );
+      expect(gutters).toEqual(["1", "2", "3", "4", "5", "6"]);
+      expect(viewer.canSave()).toBe(false);
+      expect(viewer.isDirty()).toBe(false);
+
+      // revealLine & active-line gutter highlight work identically to Edit mode
+      viewer.revealLine(3);
+      expect(
+        textarea.value.slice(textarea.selectionStart, textarea.selectionEnd),
+      ).toBe("Second paragraph");
+      expect(
+        viewerHost
+          .querySelector('.aui-file-viewer__editor-row[data-line="3"]')
+          ?.getAttribute("data-active"),
+      ).toBe("true");
+
+      // Word wrap toggle works in Raw mode
+      const wrapBtn = viewerHost.querySelector<HTMLButtonElement>(
+        'button[data-viewer-action="wrap"]',
+      )!;
+      expect(wrapBtn.hidden).toBe(false);
+      expect(wrapBtn.getAttribute("aria-pressed")).toBe("true");
+      wrapBtn.click();
+      expect(wrapBtn.getAttribute("aria-pressed")).toBe("false");
+      expect(
+        viewerHost
+          .querySelector(".aui-file-viewer__editor-wrap")
+          ?.getAttribute("data-wrap"),
+      ).toBe("false");
+
+      // Context menu in Raw mode omits edit mutations while keeping Copy Reference, Quote, Preview, and Word Wrap
+      viewer.bodyHost.dispatchEvent(
+        new MouseEvent("contextmenu", {
+          bubbles: true,
+          cancelable: true,
+          clientX: 24,
+          clientY: 24,
+        }),
+      );
+      const rawMenu = document.querySelector<HTMLElement>(
+        '.aui-menu[data-file-viewer-context-menu="raw"]',
+      )!;
+      expect(rawMenu).not.toBeNull();
+      expect(rawMenu.querySelector('[data-menu-id="cut"]')).toBeNull();
+      expect(rawMenu.querySelector('[data-menu-id="paste"]')).toBeNull();
+      expect(rawMenu.querySelector('[data-menu-id="delete"]')).toBeNull();
+      expect(rawMenu.querySelector('[data-menu-id="duplicate"]')).toBeNull();
+      expect(rawMenu.querySelector('[data-menu-id="save"]')).toBeNull();
+      expect(
+        rawMenu.querySelector('[data-menu-id="copy-reference"]'),
+      ).not.toBeNull();
+      expect(
+        rawMenu.querySelector('[data-menu-id="toggle-wrap"]'),
+      ).not.toBeNull();
+
+      rawMenu
+        .querySelector<HTMLButtonElement>('[data-menu-id="quote-to-chat"]')!
+        .click();
+      expect(quotes).toEqual([
+        {
+          relativePath: ".references/pretty-aui/README.md",
+          mode: "raw",
+          selectedText: "Second paragraph",
+          startLine: 3,
+          endLine: 3,
+        },
+      ]);
+
+      // Switch Raw -> Preview
+      toggleBtn.click();
+      await vi.waitFor(() => expect(viewer.getMode()).toBe("view"));
+      expect(
+        viewerHost.querySelector(".aui-file-viewer__markdown"),
+      ).not.toBeNull();
+    } finally {
+      page.destroy();
+      nav.destroy();
+      expect(navWsControl.parentElement).toBeNull();
+      expect(pageWsControl.parentElement).toBeNull();
+      controller.destroy();
+      viewer.destroy();
+      pageHost.remove();
+      navHost.remove();
+      viewerHost.remove();
+    }
+  });
 });

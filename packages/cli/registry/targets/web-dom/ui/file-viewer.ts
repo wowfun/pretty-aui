@@ -16,7 +16,7 @@ import {
 } from "./menu.js";
 
 export type FileViewerKind = "markdown" | "text" | "image" | "binary" | "error";
-export type FileViewerMode = "view" | "edit";
+export type FileViewerMode = "view" | "raw" | "edit";
 export type FileViewerCloseDecision = "saved" | "discard" | "cancel";
 export type FileViewerConfirmReason =
   "close" | "switch" | "reload" | "conflict-reload";
@@ -105,6 +105,7 @@ export type FileViewerSaveResult =
 export interface FileViewerLabels {
   readonly previewMode?: string;
   readonly viewMode?: string;
+  readonly rawMode?: string;
   readonly editMode?: string;
   readonly wrapLines?: string;
   readonly copyContent?: string;
@@ -139,6 +140,7 @@ export interface FileViewerLabels {
   readonly unsavedCancel?: string;
   readonly editorAria?: string;
   readonly editorAriaForFile?: (fileName: string) => string;
+  readonly rawAriaForFile?: (fileName: string) => string;
   readonly cut?: string;
   readonly copy?: string;
   readonly paste?: string;
@@ -212,6 +214,7 @@ export interface MountedFileViewer extends Destroyable {
   revealLine(lineNumber: number): void;
   scrollToHeading(slug: string): void;
   enterEditMode(): Promise<boolean>;
+  enterRawMode(): Promise<boolean>;
   toggleMode(): Promise<void>;
   save(force?: boolean): Promise<boolean>;
   discardChanges(): void;
@@ -257,6 +260,13 @@ function scanLineEndings(
 
 export function hasMixedLineEndings(raw: string): boolean {
   return scanLineEndings({}, raw, true);
+}
+
+function normalizeDisplayText(raw: string): string {
+  const withoutBom = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
+  return withoutBom.includes("\r")
+    ? withoutBom.replace(/\r\n?/g, "\n")
+    : withoutBom;
 }
 
 export function decodeEditableText(raw: string): DecodedEditableText {
@@ -978,18 +988,26 @@ export function mountFileViewer(
       currentDoc !== null &&
       (currentDoc.kind === "text" || currentDoc.kind === "markdown");
     const isMarkdown = currentDoc?.kind === "markdown";
-    const canToggleMode =
-      isTextLike && !readOnly && Boolean(options.onSave) && !loading;
+    const editableControls = !readOnly && Boolean(options.onSave);
+    const canToggleEdit = isTextLike && editableControls && !loading;
+    const canToggleRaw =
+      isMarkdown && (!editableControls || !sourceEditable) && !loading;
 
-    if (canToggleMode) {
+    if (canToggleEdit || canToggleRaw) {
       modeToggleBtn.hidden = false;
-      if (mode === "edit") {
+      if (mode === "edit" || mode === "raw") {
         const viewLabel = isMarkdown
           ? (labels?.previewMode ?? "Preview")
           : (labels?.viewMode ?? "View");
         setButtonIcon(modeToggleBtn, "preview", viewLabel);
-        modeToggleBtn.dataset["mode"] = "edit";
+        modeToggleBtn.dataset["mode"] = mode;
         modeToggleBtn.dataset["nextMode"] = "view";
+        modeToggleBtn.disabled = loadingEdit;
+      } else if (canToggleRaw) {
+        const rawLabel = labels?.rawMode ?? "Raw";
+        setButtonIcon(modeToggleBtn, "file-code", rawLabel);
+        modeToggleBtn.dataset["mode"] = "view";
+        modeToggleBtn.dataset["nextMode"] = "raw";
         modeToggleBtn.disabled = loadingEdit;
       } else {
         const editLabel = labels?.editMode ?? "Edit";
@@ -1015,9 +1033,13 @@ export function mountFileViewer(
 
     const inSourceView =
       !loading && currentDoc?.kind === "text" && mode === "view";
-    const inEditMode = !loading && isTextLike && mode === "edit";
-    wrapBtn.hidden = !inSourceView && !inEditMode;
-    wrapBtn.setAttribute("aria-pressed", String(inEditMode ? editWrap : wrap));
+    const inEditorSurface =
+      !loading && isTextLike && (mode === "edit" || mode === "raw");
+    wrapBtn.hidden = !inSourceView && !inEditorSurface;
+    wrapBtn.setAttribute(
+      "aria-pressed",
+      String(inEditorSurface ? editWrap : wrap),
+    );
     copyBtn.hidden = !(isTextLike && !loading && mode === "view");
     if (loadMoreBtnEl) {
       loadMoreBtnEl.disabled = loadingMore || loadingEdit;
@@ -1319,7 +1341,7 @@ export function mountFileViewer(
 
   const applyPendingReveal = () => {
     if (pendingRevealLine === null) return;
-    if (mode === "edit" && editorEl) {
+    if ((mode === "edit" || mode === "raw") && editorEl) {
       if (revealLineInEditor(pendingRevealLine)) {
         pendingRevealLine = null;
       }
@@ -1353,7 +1375,7 @@ export function mountFileViewer(
       return;
     }
     const targetSlug = pendingHeadingSlug.toLowerCase();
-    if (mode === "edit" && editorEl) {
+    if ((mode === "edit" || mode === "raw") && editorEl) {
       const matchedLine = findMarkdownHeadingLine(editorEl.value, targetSlug);
       if (matchedLine !== null) {
         pendingHeadingSlug = null;
@@ -1525,11 +1547,15 @@ export function mountFileViewer(
       return;
     }
 
-    // Text / Markdown Edit Mode (with VS Code-style synchronized line-number gutter)
-    if (mode === "edit") {
+    // Text / Markdown Edit or Raw Mode (with VS Code-style synchronized line-number gutter)
+    if (mode === "edit" || mode === "raw") {
+      const isRaw = mode === "raw";
       const editorWrap = doc.createElement("div");
       editorWrap.className = "aui-file-viewer__editor-wrap";
       editorWrap.dataset["wrap"] = String(editWrap);
+      if (isRaw) {
+        editorWrap.dataset["readonly"] = "true";
+      }
 
       const editorSurface = doc.createElement("div");
       editorSurface.className = "aui-file-viewer__editor-surface";
@@ -1542,27 +1568,35 @@ export function mountFileViewer(
       textarea.className = "aui-file-viewer__editor";
       textarea.dataset["auiFocusSuppress"] = "true";
       textarea.spellcheck = false;
+      textarea.readOnly = isRaw;
       textarea.wrap = editWrap ? "soft" : "off";
       const fileName = splitPathParts(relativePath).fileName;
       textarea.setAttribute(
         "aria-label",
-        labels?.editorAria ??
-          (labels?.editorAriaForFile
-            ? labels.editorAriaForFile(fileName)
-            : `Edit ${fileName}`),
+        isRaw
+          ? labels?.rawAriaForFile
+            ? labels.rawAriaForFile(fileName)
+            : `${labels?.rawMode ?? "Raw"} ${fileName}`
+          : (labels?.editorAria ??
+              (labels?.editorAriaForFile
+                ? labels.editorAriaForFile(fileName)
+                : `Edit ${fileName}`)),
       );
       textarea.value = baselineNormalized;
-      textarea.addEventListener("input", () => {
-        const val = textarea.value;
-        setDirtyState(
-          val.length !== baselineNormalized.length ||
-            val !== baselineNormalized,
-        );
-        syncEditorGutter(val);
-      });
+      if (!isRaw) {
+        textarea.addEventListener("input", () => {
+          const val = textarea.value;
+          setDirtyState(
+            val.length !== baselineNormalized.length ||
+              val !== baselineNormalized,
+          );
+          syncEditorGutter(val);
+        });
+      }
       textarea.addEventListener("click", syncEditorActiveLine);
       textarea.addEventListener("keyup", syncEditorActiveLine);
       textarea.addEventListener("focus", syncEditorActiveLine);
+      textarea.addEventListener("select", syncEditorActiveLine);
       textarea.addEventListener("keydown", (event: KeyboardEvent) => {
         if (isComposingKeyEvent(event)) return;
         if (
@@ -1571,7 +1605,9 @@ export function mountFileViewer(
         ) {
           event.preventDefault();
           event.stopPropagation();
-          void performSave(false);
+          if (!isRaw) {
+            void performSave(false);
+          }
           return;
         }
         if (event.key === "Escape") {
@@ -1591,6 +1627,10 @@ export function mountFileViewer(
       editorLinesEl = editorLines;
       editorSurface.append(editorLines, textarea);
       editorWrap.appendChild(editorSurface);
+      if (isRaw && !sourceEof && options.onLoadMore) {
+        loadMoreWrapEl = buildLoadMoreFooter();
+        editorWrap.appendChild(loadMoreWrapEl);
+      }
       syncEditorGutter(baselineNormalized);
       bodyHost.replaceChildren(editorWrap);
       syncHeaderControls();
@@ -1698,12 +1738,21 @@ export function mountFileViewer(
             sourceVersion = chunk.version;
           }
           updateEditability(chunk);
-          if (currentDoc?.kind === "markdown" && mdView) {
+          if (mode === "raw" && editorEl) {
+            baselineNormalized = normalizeDisplayText(sourceText);
+            editorEl.value = baselineNormalized;
+            syncEditorGutter(baselineNormalized);
+          } else if (currentDoc?.kind === "markdown" && mdView) {
             mdView.updateText(sourceText, true);
           } else {
             appendSourceLines(chunk.content, false);
           }
-          if (sourceEof || sourceLinesCapped) {
+          if (
+            sourceEof ||
+            (mode === "raw"
+              ? editorSurfaceEl?.dataset["gutter"] === "off"
+              : sourceLinesCapped)
+          ) {
             footer.remove();
             if (loadMoreBtnEl === btn) loadMoreBtnEl = null;
           }
@@ -1825,9 +1874,67 @@ export function mountFileViewer(
     return true;
   };
 
+  const enterRawMode = async (enterOptions?: {
+    readonly focusEditor?: boolean;
+  }): Promise<boolean> => {
+    const focusEditor = enterOptions?.focusEditor !== false;
+    if (
+      !currentDoc ||
+      (currentDoc.kind !== "text" && currentDoc.kind !== "markdown")
+    ) {
+      syncHeaderControls();
+      return false;
+    }
+    if (mode === "raw") return true;
+    if (mode === "edit" && dirty) {
+      const decision = await confirmClose("switch");
+      if (decision === "cancel") {
+        syncHeaderControls();
+        return false;
+      }
+      if (decision === "discard") {
+        setDirtyState(false);
+      }
+    }
+    if (loading || loadingEdit) return false;
+    clearBanners();
+    if (
+      (!sourceEof || sourceLoadedViaPaging) &&
+      Boolean(options.loadFullForEdit)
+    ) {
+      const genAtStart = ++docGeneration;
+      loadingMore = false;
+      loadingEdit = true;
+      syncHeaderControls();
+      try {
+        const fullDoc = await options.loadFullForEdit!();
+        if (bag.isDestroyed || genAtStart !== docGeneration) return false;
+        currentDoc = fullDoc;
+        replaceSource(fullDoc);
+      } catch {
+        if (bag.isDestroyed || genAtStart !== docGeneration) return false;
+      } finally {
+        if (!bag.isDestroyed && genAtStart === docGeneration) {
+          loadingEdit = false;
+          syncHeaderControls();
+        }
+      }
+      if (bag.isDestroyed || genAtStart !== docGeneration) return false;
+    }
+
+    baselineNormalized = normalizeDisplayText(sourceText);
+    mode = "raw";
+    setDirtyState(false);
+    renderBody();
+    if (focusEditor && navigatorHost.hidden) {
+      editorEl?.focus({ preventScroll: true });
+    }
+    return true;
+  };
+
   const exitEditModeToView = async (): Promise<void> => {
-    if (mode !== "edit") return;
-    if (dirty) {
+    if (mode !== "edit" && mode !== "raw") return;
+    if (mode === "edit" && dirty) {
       const decision = await confirmClose("switch");
       if (decision === "cancel") {
         syncHeaderControls();
@@ -1843,8 +1950,13 @@ export function mountFileViewer(
   };
 
   const toggleMode = async (): Promise<void> => {
-    if (mode === "edit") {
+    if (mode === "edit" || mode === "raw") {
       await exitEditModeToView();
+    } else if (
+      currentDoc?.kind === "markdown" &&
+      (readOnly || !options.onSave || !sourceEditable)
+    ) {
+      await enterRawMode();
     } else {
       await enterEditMode();
     }
@@ -2040,7 +2152,7 @@ export function mountFileViewer(
   });
 
   const toggleWordWrap = () => {
-    if (mode === "edit") {
+    if (mode === "edit" || mode === "raw") {
       editWrap = !editWrap;
       wrapBtn.setAttribute("aria-pressed", String(editWrap));
       if (editorWrapEl) {
@@ -2143,7 +2255,8 @@ export function mountFileViewer(
   };
 
   const restoreEditorSelection = (start: number, end: number) => {
-    if (!editorEl || bag.isDestroyed || mode !== "edit") return;
+    if (!editorEl || bag.isDestroyed || (mode !== "edit" && mode !== "raw"))
+      return;
     const len = editorEl.value.length;
     const s = Math.max(0, Math.min(start, len));
     const e = Math.max(s, Math.min(end, len));
@@ -2217,9 +2330,11 @@ export function mountFileViewer(
     }
 
     const isEditMode = mode === "edit" && editorEl !== null;
+    const isRawMode = mode === "raw" && editorEl !== null;
+    const isEditorSurface = isEditMode || isRawMode;
     const isMarkdownView = mode === "view" && currentDoc.kind === "markdown";
     const isSourceView = mode === "view" && currentDoc.kind === "text";
-    if (!isEditMode && !isMarkdownView && !isSourceView) return;
+    if (!isEditorSurface && !isMarkdownView && !isSourceView) return;
 
     const target = event.target instanceof Element ? event.target : null;
     if (target?.closest(".aui-file-viewer__load-more")) return;
@@ -2233,7 +2348,7 @@ export function mountFileViewer(
     let savedDomRange: Range | null = null;
     let linkHref: string | null = null;
 
-    if (isEditMode && editorEl) {
+    if (isEditorSurface && editorEl) {
       selStart = editorEl.selectionStart ?? 0;
       selEnd = editorEl.selectionEnd ?? selStart;
       if (selEnd > selStart) {
@@ -2372,6 +2487,8 @@ export function mountFileViewer(
     }
 
     const modeGroup: MenuEntryDescriptor[] = [];
+    const canToggleRaw =
+      currentDoc.kind === "markdown" && (!canEdit || !sourceEditable);
     if (isEditMode && canEdit) {
       modeGroup.push(
         {
@@ -2389,18 +2506,33 @@ export function mountFileViewer(
           disabled: loadingEdit,
         },
       );
-    } else if (!isEditMode && canEdit) {
+    } else if (isRawMode) {
+      modeGroup.push({
+        id: "toggle-mode",
+        label:
+          currentDoc.kind === "markdown"
+            ? (labels?.previewMode ?? "Preview")
+            : (labels?.viewMode ?? "View"),
+        disabled: loadingEdit,
+      });
+    } else if (!isEditorSurface && canToggleRaw) {
+      modeGroup.push({
+        id: "toggle-mode",
+        label: labels?.rawMode ?? "Raw",
+        disabled: loadingEdit,
+      });
+    } else if (!isEditorSurface && canEdit) {
       modeGroup.push({
         id: "toggle-mode",
         label: labels?.editMode ?? "Edit",
         disabled: !sourceEditable || loadingEdit,
       });
     }
-    if (isEditMode || isSourceView) {
+    if (isEditorSurface || isSourceView) {
       modeGroup.push({
         id: "toggle-wrap",
         label: labels?.wordWrap ?? "Word Wrap",
-        checked: isEditMode ? editWrap : wrap,
+        checked: isEditorSurface ? editWrap : wrap,
       });
     }
     if (modeGroup.length > 0) {
@@ -2438,7 +2570,7 @@ export function mountFileViewer(
         if (!isOpen) {
           menuAnchor.hidden = true;
           if (reason === "escape") {
-            if (isEditMode && editorEl) {
+            if (isEditorSurface && editorEl) {
               restoreEditorSelection(selStart, selEnd);
             } else {
               restoreDomSelection(savedDomRange);
@@ -2465,7 +2597,7 @@ export function mountFileViewer(
             if (bag.isDestroyed || !copied) return;
             announce(labels?.selectionCopied ?? "Selection copied.");
           });
-          if (isEditMode) {
+          if (isEditorSurface) {
             restoreEditorSelection(selStart, selEnd);
           } else {
             restoreDomSelection(savedDomRange);
@@ -2482,7 +2614,7 @@ export function mountFileViewer(
           return;
         }
         if (actionId === "select-all") {
-          if (isEditMode && editorEl) {
+          if (isEditorSurface && editorEl) {
             restoreEditorSelection(0, editorEl.value.length);
           } else {
             const targetRoot = isSourceView
@@ -2559,7 +2691,7 @@ export function mountFileViewer(
             if (bag.isDestroyed || !copied) return;
             announce(labels?.referenceCopied ?? "Reference copied.");
           });
-          if (isEditMode) {
+          if (isEditorSurface) {
             restoreEditorSelection(selStart, selEnd);
           } else {
             restoreDomSelection(savedDomRange);
@@ -2573,7 +2705,7 @@ export function mountFileViewer(
               announce(labels?.copiedPath ?? "Path copied.");
             },
           );
-          if (isEditMode) {
+          if (isEditorSurface) {
             restoreEditorSelection(selStart, selEnd);
           } else {
             restoreDomSelection(savedDomRange);
@@ -2585,7 +2717,7 @@ export function mountFileViewer(
             if (bag.isDestroyed || !copied) return;
             announce(labels?.copiedPath ?? "Path copied.");
           });
-          if (isEditMode) {
+          if (isEditorSurface) {
             restoreEditorSelection(selStart, selEnd);
           } else {
             restoreDomSelection(savedDomRange);
@@ -2602,7 +2734,7 @@ export function mountFileViewer(
         }
         if (actionId === "toggle-wrap") {
           toggleWordWrap();
-          if (isEditMode) {
+          if (isEditorSurface) {
             restoreEditorSelection(selStart, selEnd);
           } else {
             restoreDomSelection(savedDomRange);
@@ -2655,12 +2787,8 @@ export function mountFileViewer(
     let shouldAutoUpgradeToEdit = false;
     if (nextDoc.kind === "text" || nextDoc.kind === "markdown") {
       replaceSource(nextDoc);
-      if (
-        defaultMode === "edit" &&
-        !readOnly &&
-        Boolean(options.onSave) &&
-        sourceEditable
-      ) {
+      const editableControls = !readOnly && Boolean(options.onSave);
+      if (defaultMode === "edit" && editableControls && sourceEditable) {
         if (sourceEof) {
           const decoded = decodeEditableText(sourceText);
           baselineNormalized = decoded.normalized;
@@ -2669,6 +2797,9 @@ export function mountFileViewer(
         } else if (options.loadFullForEdit) {
           shouldAutoUpgradeToEdit = true;
         }
+      } else if (defaultMode === "raw") {
+        baselineNormalized = normalizeDisplayText(sourceText);
+        mode = "raw";
       }
     } else {
       sourceText = "";
@@ -2728,6 +2859,7 @@ export function mountFileViewer(
       applyPendingHeading();
     },
     enterEditMode: () => enterEditMode(),
+    enterRawMode: () => enterRawMode(),
     toggleMode,
     save: (force = false) => performSave(force),
     discardChanges,

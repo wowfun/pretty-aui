@@ -126,6 +126,11 @@
     padding-inline-end: var(--aui-space-1-5);
   }
 
+  .aui-menu[data-config-menu] .aui-menu__item[aria-checked] {
+    gap: var(--aui-space-2);
+    padding-inline-end: var(--aui-space-1);
+  }
+
   .aui-menu__item[aria-checked] > .aui-icon:last-child {
     flex: none;
     margin-inline-start: auto;

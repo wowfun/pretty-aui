@@ -46,6 +46,13 @@ export interface SearchPanelNotice {
   readonly focusAction?: boolean;
 }
 
+export interface SearchPanelSlots {
+  readonly beforeInput?: (host: HTMLElement) => void;
+  readonly afterInput?: (host: HTMLElement) => void;
+  readonly belowHeader?: (host: HTMLElement) => void;
+  readonly footerLeading?: (host: HTMLElement) => void;
+}
+
 export interface MountSearchPanelOptions {
   readonly container: HTMLElement;
   readonly items?: readonly SearchPanelItem[];
@@ -55,6 +62,7 @@ export interface MountSearchPanelOptions {
   readonly allowCreate?: boolean;
   readonly enableShiftEnterCreate?: boolean;
   readonly clearButtonDismisses?: boolean;
+  readonly slots?: SearchPanelSlots;
   readonly headerActions?: readonly SearchPanelHeaderAction[];
   readonly shortcuts?: readonly SearchPanelShortcutHint[];
   readonly labels?: SearchPanelLabels;
@@ -183,11 +191,17 @@ export function mountSearchPanel(
     panel.dataset["auiTheme"] = options.theme;
   }
 
-  // Header: single search input + circular clear/dismiss button
   const header = doc.createElement("div");
   header.className = "aui-search-panel__header";
   if (options.onDragStart) {
     header.dataset["draggable"] = "true";
+  }
+
+  if (options.slots?.beforeInput) {
+    const slot = doc.createElement("div");
+    slot.dataset["searchPanelSlot"] = "before-input";
+    options.slots.beforeInput(slot);
+    header.append(slot);
   }
 
   const srLabel = doc.createElement("label");
@@ -221,6 +235,13 @@ export function mountSearchPanel(
   clearBtn.append(createIcon({ doc, name: "close", size: 12 }));
 
   header.append(srLabel, input, clearBtn);
+
+  if (options.slots?.afterInput) {
+    const slot = doc.createElement("div");
+    slot.dataset["searchPanelSlot"] = "after-input";
+    options.slots.afterInput(slot);
+    header.append(slot);
+  }
 
   if (options.headerActions && options.headerActions.length > 0) {
     const actionsWrap = doc.createElement("div");
@@ -274,36 +295,69 @@ export function mountSearchPanel(
   emptyEl.textContent = labels.emptyText ?? "No matching items.";
 
   resultsWrap.append(listbox, emptyEl);
-  panel.append(header, noticeEl, resultsWrap, alertLiveEl);
+  panel.append(header);
+  if (options.slots?.belowHeader) {
+    const slot = doc.createElement("div");
+    slot.dataset["searchPanelSlot"] = "below-header";
+    options.slots.belowHeader(slot);
+    panel.append(slot);
+  }
+  panel.append(noticeEl, resultsWrap, alertLiveEl);
 
-  // Optional compact footer shortcut hints (also acts as frameless drag handle when onDragStart is set)
+  // Optional compact footer shortcut hints and leading host controls (also acts as frameless drag handle)
   const footerEl = doc.createElement("footer");
   footerEl.className = "aui-search-panel__footer";
   footerEl.dataset["searchPanelFooter"] = "true";
   if (options.onDragStart) {
     footerEl.dataset["draggable"] = "true";
   }
+
+  let footerLeadingSlot: HTMLDivElement | null = null;
+  if (options.slots?.footerLeading) {
+    footerLeadingSlot = doc.createElement("div");
+    footerLeadingSlot.dataset["searchPanelSlot"] = "footer-leading";
+    options.slots.footerLeading(footerLeadingSlot);
+    footerEl.append(footerLeadingSlot);
+  }
+
+  const shortcutsWrap = doc.createElement("div");
+  shortcutsWrap.className = "aui-search-panel__shortcuts";
+  shortcutsWrap.dataset["searchPanelShortcuts"] = "true";
+  footerEl.append(shortcutsWrap);
   footerEl.hidden = true;
   panel.append(footerEl);
+
+  let hasShortcutHints = false;
+  const syncFooterVisibility = (): void => {
+    const hasLeading = Boolean(
+      footerLeadingSlot && footerLeadingSlot.childNodes.length > 0,
+    );
+    if (hasLeading) {
+      footerEl.dataset["hasLeading"] = "true";
+    } else {
+      delete footerEl.dataset["hasLeading"];
+    }
+    shortcutsWrap.hidden = !hasShortcutHints;
+    footerEl.hidden = !hasLeading && !hasShortcutHints;
+  };
 
   const renderShortcuts = (
     hints: readonly SearchPanelShortcutHint[] | undefined,
   ): void => {
-    footerEl.replaceChildren();
-    if (!hints || hints.length === 0) {
-      footerEl.hidden = true;
-      return;
+    shortcutsWrap.replaceChildren();
+    hasShortcutHints = Boolean(hints && hints.length > 0);
+    if (hints && hints.length > 0) {
+      for (const hint of hints) {
+        const span = doc.createElement("span");
+        span.className = "aui-search-panel__shortcut";
+        const kbd = doc.createElement("kbd");
+        kbd.className = "aui-search-panel__kbd";
+        kbd.textContent = hint.keys;
+        span.append(kbd, doc.createTextNode(hint.label));
+        shortcutsWrap.append(span);
+      }
     }
-    for (const hint of hints) {
-      const span = doc.createElement("span");
-      span.className = "aui-search-panel__shortcut";
-      const kbd = doc.createElement("kbd");
-      kbd.className = "aui-search-panel__kbd";
-      kbd.textContent = hint.keys;
-      span.append(kbd, doc.createTextNode(hint.label));
-      footerEl.append(span);
-    }
-    footerEl.hidden = false;
+    syncFooterVisibility();
   };
   renderShortcuts(options.shortcuts);
 
@@ -320,6 +374,18 @@ export function mountSearchPanel(
     : null;
   if (heightObserver) {
     bag.add(heightObserver);
+  }
+
+  if (
+    footerLeadingSlot &&
+    typeof doc.defaultView?.MutationObserver === "function"
+  ) {
+    const slotObserver = new doc.defaultView.MutationObserver(() => {
+      syncFooterVisibility();
+      heightObserver?.scheduleMeasure();
+    });
+    slotObserver.observe(footerLeadingSlot, { childList: true });
+    bag.add(() => slotObserver.disconnect());
   }
 
   const syncClearButton = (): void => {
@@ -704,7 +770,7 @@ export function mountSearchPanel(
 
   // Panel-level Escape works regardless of whether focus is on input, clearBtn, or notice action.
   bag.listen(panel, "keydown", (ev: KeyboardEvent) => {
-    if (isComposingKeyEvent(ev)) return;
+    if (ev.defaultPrevented || isComposingKeyEvent(ev)) return;
     if (
       ev.key === "Escape" &&
       !ev.ctrlKey &&
@@ -730,18 +796,17 @@ export function mountSearchPanel(
 
   if (options.onDragStart) {
     const startDrag = options.onDragStart;
+    const isInteractiveTarget = (target: EventTarget | null): boolean =>
+      target instanceof Element &&
+      target.closest(
+        "input, button, select, textarea, a, [data-search-panel-slot]",
+      ) !== null;
     bag.listen(footerEl, "pointerdown", (ev: PointerEvent) => {
-      if (ev.button !== 0) return;
+      if (ev.button !== 0 || isInteractiveTarget(ev.target)) return;
       startDrag(ev);
     });
     bag.listen(header, "pointerdown", (ev: PointerEvent) => {
-      if (ev.button !== 0) return;
-      if (
-        ev.target instanceof Element &&
-        ev.target.closest("input, button") !== null
-      ) {
-        return;
-      }
+      if (ev.button !== 0 || isInteractiveTarget(ev.target)) return;
       startDrag(ev);
     });
   }

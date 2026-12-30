@@ -92,6 +92,137 @@ describe("web-dom search-panel & search-dialog recipes", () => {
     scheduler.destroy();
   });
 
+  it("places optional host inputs below the header and outside search navigation", () => {
+    const host = document.createElement("div");
+    const field = document.createElement("input");
+    const onCreate = vi.fn();
+    const panel = mountSearchPanel({
+      container: host,
+      initialQuery: "Draft",
+      slots: { belowHeader: (slot) => slot.append(field) },
+      onCreate,
+    });
+    expect(panel.input.parentElement?.nextElementSibling).toBe(
+      field.parentElement,
+    );
+    field.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+    );
+    expect(onCreate).not.toHaveBeenCalled();
+    panel.destroy();
+    expect(host.contains(field)).toBe(false);
+  });
+
+  it("keeps a leading scope control outside the draggable header area", () => {
+    const host = document.createElement("div");
+    const scope = document.createElement("select");
+    const onDragStart = vi.fn();
+    const onDismiss = vi.fn();
+    const panel = mountSearchPanel({
+      container: host,
+      slots: { beforeInput: (slot) => slot.append(scope) },
+      onDragStart,
+      onDismiss,
+    });
+    expect(scope.parentElement).toBe(
+      panel.input.parentElement?.firstElementChild,
+    );
+    scope.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    expect(onDragStart).not.toHaveBeenCalled();
+    panel.input.parentElement!.dispatchEvent(
+      new PointerEvent("pointerdown", { bubbles: true }),
+    );
+    expect(onDragStart).toHaveBeenCalledOnce();
+    scope.addEventListener("keydown", (event) => event.preventDefault());
+    scope.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    expect(onDismiss).not.toHaveBeenCalled();
+    panel.destroy();
+    expect(host.contains(scope)).toBe(false);
+  });
+
+  it("mounts afterInput and footerLeading slots while protecting slot controls from drag gestures", async () => {
+    const host = document.createElement("div");
+    const trailingControl = document.createElement("button");
+    trailingControl.type = "button";
+    const footerSettingsBtn = document.createElement("button");
+    footerSettingsBtn.type = "button";
+    const onDragStart = vi.fn();
+
+    const panel = mountSearchPanel({
+      container: host,
+      slots: {
+        afterInput: (slot) => slot.append(trailingControl),
+        footerLeading: (slot) => slot.append(footerSettingsBtn),
+      },
+      headerActions: [
+        { id: "hide", label: "Hide", icon: "close", onClick: () => {} },
+      ],
+      onDragStart,
+    });
+
+    const afterSlot = host.querySelector<HTMLElement>(
+      '[data-search-panel-slot="after-input"]',
+    )!;
+    const actionsWrap = host.querySelector<HTMLElement>(
+      "[data-search-panel-actions]",
+    )!;
+    expect(afterSlot.nextElementSibling).toBe(actionsWrap);
+
+    const footer = host.querySelector<HTMLElement>(
+      "[data-search-panel-footer]",
+    )!;
+    expect(footer.hidden).toBe(false);
+    expect(footer.dataset["hasLeading"]).toBe("true");
+
+    trailingControl.dispatchEvent(
+      new PointerEvent("pointerdown", { button: 0, bubbles: true }),
+    );
+    footerSettingsBtn.dispatchEvent(
+      new PointerEvent("pointerdown", { button: 0, bubbles: true }),
+    );
+    expect(onDragStart).not.toHaveBeenCalled();
+
+    footer.dispatchEvent(
+      new PointerEvent("pointerdown", { button: 0, bubbles: true }),
+    );
+    expect(onDragStart).toHaveBeenCalledTimes(1);
+
+    panel.setShortcuts([{ keys: "↵", label: "to open" }]);
+    expect(
+      footer.querySelector<HTMLElement>("[data-search-panel-shortcuts]")
+        ?.hidden,
+    ).toBe(false);
+    panel.destroy();
+
+    // Deferred/asynchronous footerLeading population keeps dataset.hasLeading and visibility synchronized
+    const asyncHost = document.createElement("div");
+    let capturedLeadingSlot!: HTMLElement;
+    const asyncPanel = mountSearchPanel({
+      container: asyncHost,
+      slots: {
+        footerLeading: (slot) => {
+          capturedLeadingSlot = slot;
+        },
+      },
+    });
+    const asyncFooter = asyncHost.querySelector<HTMLElement>(
+      "[data-search-panel-footer]",
+    )!;
+    expect(asyncFooter.hidden).toBe(true);
+    expect(asyncFooter.dataset["hasLeading"]).toBeUndefined();
+    capturedLeadingSlot.append(document.createElement("button"));
+    await Promise.resolve();
+    expect(asyncFooter.hidden).toBe(false);
+    expect(asyncFooter.dataset["hasLeading"]).toBe("true");
+    asyncPanel.destroy();
+  });
+
   it("mounts adaptive Obsidian-style quick switcher with delegated pointer handling, height reporting, drag, Escape off-input, and safe remount", () => {
     const host = document.createElement("div");
     document.body.append(host);

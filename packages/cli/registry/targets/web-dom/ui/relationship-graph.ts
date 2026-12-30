@@ -650,7 +650,6 @@ export function mountRelationshipGraph(
   const baseScreenR = new Float32Array(nCount);
   const screenR = new Float32Array(nCount);
   const searchMatches = new Uint8Array(nCount);
-  const prevSearchMatches = new Uint8Array(nCount);
   let normalizedTitles: string[] | null = null;
   let normalizedIds: string[] | null = null;
   const ensureSearchIndex = (): void => {
@@ -758,42 +757,29 @@ export function mountRelationshipGraph(
       searchInputEl.value = rawQuery;
     }
     const norm = trimmed.normalize("NFC").toLowerCase();
-    searchMatches.fill(0);
     searchMatchCount = 0;
     searchPrimaryIndex = -1;
     hasActiveSearch = norm.length > 0;
     if (hasActiveSearch) {
       ensureSearchIndex();
       pinnedFocusIndex = -1;
-      let bestRank = 99;
-      let bestDeg = -1;
-      for (let i = 0; i < nCount; i += 1) {
+    }
+    let bestRank = 99;
+    let bestDeg = -1;
+    for (let i = 0; i < nCount; i += 1) {
+      let rank = 99;
+      if (hasActiveSearch) {
         const nt = normalizedTitles![i]!;
         const ni = normalizedIds![i]!;
-        let rank = 99;
         if (nt === norm || ni === norm) rank = 0;
         else if (nt.startsWith(norm)) rank = 1;
         else if (ni.startsWith(norm)) rank = 2;
         else if (nt.includes(norm)) rank = 3;
         else if (ni.includes(norm)) rank = 4;
-
-        if (rank < 99) {
-          searchMatches[i] = 1;
-          searchMatchCount += 1;
-          const deg = engine.nodes[i]!.degree;
-          if (rank < bestRank || (rank === bestRank && deg > bestDeg)) {
-            bestRank = rank;
-            bestDeg = deg;
-            searchPrimaryIndex = i;
-          }
-        }
       }
-    }
-
-    for (let i = 0; i < linkEls.length; i += 1) {
-      const nextFlag = hasActiveSearch && searchMatches[i] === 1 ? 1 : 0;
-      if (prevSearchMatches[i] !== nextFlag) {
-        prevSearchMatches[i] = nextFlag;
+      const nextFlag = rank < 99 ? 1 : 0;
+      if (searchMatches[i] !== nextFlag) {
+        searchMatches[i] = nextFlag;
         const el = linkEls[i]!;
         if (nextFlag === 1) {
           el.dataset["searchMatch"] = "true";
@@ -801,22 +787,26 @@ export function mountRelationshipGraph(
           delete el.dataset["searchMatch"];
         }
       }
+      if (!nextFlag) continue;
+      searchMatchCount += 1;
+      const deg = engine.nodes[i]!.degree;
+      if (rank < bestRank || (rank === bestRank && deg > bestDeg)) {
+        bestRank = rank;
+        bestDeg = deg;
+        searchPrimaryIndex = i;
+      }
     }
 
     const countText = hasActiveSearch
-      ? (options.labels?.searchCount ?? "{matches} of {total} notes")
-          .replace("{matches}", String(searchMatchCount))
-          .replace("{total}", String(nCount))
+      ? formatTemplate(
+          options.labels?.searchCount ?? "{matches} of {total} notes",
+          { matches: searchMatchCount, total: nCount },
+        )
       : "";
 
     if (searchCountEl) {
-      if (hasActiveSearch) {
-        searchCountEl.hidden = false;
-        searchCountEl.textContent = countText;
-      } else {
-        searchCountEl.hidden = true;
-        searchCountEl.textContent = "";
-      }
+      searchCountEl.hidden = !hasActiveSearch;
+      searchCountEl.textContent = countText;
     }
 
     if (searchLiveEl) {

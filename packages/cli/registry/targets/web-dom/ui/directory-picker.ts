@@ -1,5 +1,7 @@
 import {
   DisposeBag,
+  getDialogRoot,
+  getActiveElementInScope,
   getOwnerDocument,
   isComposingKeyEvent,
   type Destroyable,
@@ -33,6 +35,8 @@ export interface DirectoryPickerLabels {
   readonly editPathHint?: string;
   readonly parentFolder?: string;
   readonly emptyDirectory?: string;
+  readonly folders?: string;
+  readonly navigationHint?: string;
   readonly truncatedNotice?: string;
   readonly showHidden?: string;
   readonly newFolder?: string;
@@ -44,7 +48,7 @@ export interface DirectoryPickerLabels {
 
 export interface MountDirectoryPickerOptions {
   readonly doc?: Document;
-  readonly dialogHost?: HTMLElement;
+  readonly overlayParent?: ParentNode | null;
   readonly labels?: DirectoryPickerLabels;
   readonly listDirectory: (params: {
     readonly path?: string;
@@ -64,12 +68,16 @@ export interface MountedDirectoryPicker extends Destroyable {
   close(): void;
 }
 
+let nextDirectoryPickerHintId = 0;
+
 export function mountDirectoryPicker(
   options: MountDirectoryPickerOptions,
 ): MountedDirectoryPicker {
   const doc =
     options.doc ??
-    (options.dialogHost ? getOwnerDocument(options.dialogHost) : document);
+    (options.overlayParent
+      ? getOwnerDocument(options.overlayParent)
+      : document);
   const bag = new DisposeBag();
   const labels = options.labels;
 
@@ -100,7 +108,8 @@ export function mountDirectoryPicker(
   editPathBtn.type = "button";
   editPathBtn.className =
     "aui-btn aui-btn--ghost aui-directory-picker__path-edit";
-  editPathBtn.textContent = labels?.editPathHint ?? "Edit path";
+  const editPathLabel = labels?.editPathHint ?? "Edit path";
+  setButtonIcon(editPathBtn, "square-pen", editPathLabel);
 
   const pathForm = doc.createElement("form");
   pathForm.className = "aui-directory-picker__path-form";
@@ -123,11 +132,16 @@ export function mountDirectoryPicker(
 
   const listEl = doc.createElement("div");
   listEl.className = "aui-directory-picker__list";
-  listEl.setAttribute("role", "listbox");
-  listEl.setAttribute(
-    "aria-label",
-    labels?.dialogTitle ?? "Select workspace directory",
-  );
+  listEl.setAttribute("role", "group");
+  listEl.setAttribute("aria-label", labels?.folders ?? "Folders");
+
+  const navHint = doc.createElement("span");
+  navHint.id = `aui-directory-picker-hint-${++nextDirectoryPickerHintId}`;
+  navHint.hidden = true;
+  navHint.textContent =
+    labels?.navigationHint ??
+    "Use Up, Down, Home and End to move between folders. Enter opens a folder. Backspace goes up.";
+  listEl.setAttribute("aria-describedby", navHint.id);
 
   const truncatedNote = doc.createElement("p");
   truncatedNote.className = "aui-directory-picker__note";
@@ -195,18 +209,23 @@ export function mountDirectoryPicker(
   body.append(
     pathBar,
     errorBanner,
+    navHint,
     listEl,
     truncatedNote,
     newFolderForm,
     footer,
   );
   dialog.append(header, body);
-  (options.dialogHost ?? doc.body).appendChild(dialog);
+  const resolveMountHost = (opener?: HTMLElement | null) =>
+    getDialogRoot(opener?.isConnected ? opener : doc, options.overlayParent);
+  resolveMountHost().appendChild(dialog);
 
   let listing: DirectoryPickerListing | null = null;
-  let selectedEntryPath: string | null = null;
+  const entries: HTMLButtonElement[] = [];
+  let activeTabStop: HTMLButtonElement | null = null;
   let showHidden = false;
   let editingPath = false;
+  let pathEditOpener = editPathBtn;
   let creatingFolder = false;
   let openSessionSeq = 0;
   let requestSeq = 0;
@@ -214,9 +233,21 @@ export function mountDirectoryPicker(
   let opSeq = 0;
   let activeOpTicket = 0;
 
+  const setEntryTabStop = (target: HTMLButtonElement | undefined) => {
+    if (activeTabStop && activeTabStop !== target) {
+      activeTabStop.tabIndex = -1;
+    }
+    if (target) {
+      target.tabIndex = 0;
+      activeTabStop = target;
+    } else {
+      activeTabStop = null;
+    }
+  };
+
   const syncControls = () => {
     const busyOrLoading = activeOpTicket !== 0 || activeListTicket !== 0;
-    createConfirmBtn.disabled = activeOpTicket !== 0;
+    createConfirmBtn.disabled = busyOrLoading;
     newFolderBtn.disabled = busyOrLoading || !listing;
     editPathBtn.disabled = busyOrLoading || !listing;
     openBtn.disabled = busyOrLoading || !listing?.currentPath;
@@ -247,14 +278,25 @@ export function mountDirectoryPicker(
     }
   };
 
-  const renderListing = () => {
+  const navigate = (targetPath: string, event?: MouseEvent) => {
+    if (activeListTicket) return;
+    // Ignore the second click of a double-click, both while a listing is in flight
+    // and when a fast response has already swapped a child folder row under the cursor.
+    if (event && event.detail > 1) return;
+    void loadPath(targetPath, true);
+  };
+
+  const renderListing = (returnPath?: string): HTMLElement => {
     breadcrumbsNav.replaceChildren();
+    entries.length = 0;
+    activeTabStop = null;
     listEl.replaceChildren();
 
     if (!listing) {
       truncatedNote.hidden = true;
+      listEl.tabIndex = -1;
       syncControls();
-      return;
+      return listEl;
     }
 
     listing.breadcrumbs.forEach((crumb, idx) => {
@@ -262,7 +304,7 @@ export function mountDirectoryPicker(
         const sep = doc.createElement("span");
         sep.className = "aui-directory-picker__crumb-sep";
         sep.setAttribute("aria-hidden", "true");
-        sep.textContent = "/";
+        sep.textContent = ">";
         breadcrumbsNav.appendChild(sep);
       }
       const btn = doc.createElement("button");
@@ -272,10 +314,13 @@ export function mountDirectoryPicker(
       btn.title = crumb.path;
       if (idx === listing!.breadcrumbs.length - 1) {
         btn.setAttribute("aria-current", "location");
+        btn.setAttribute("aria-label", `${crumb.label} — ${editPathLabel}`);
+      } else {
+        btn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          navigate(crumb.path, event);
+        });
       }
-      btn.addEventListener("click", () => {
-        void loadPath(crumb.path);
-      });
       breadcrumbsNav.appendChild(btn);
     });
 
@@ -287,8 +332,7 @@ export function mountDirectoryPicker(
       const upBtn = doc.createElement("button");
       upBtn.type = "button";
       upBtn.className = "aui-menu__item aui-directory-picker__entry";
-      upBtn.setAttribute("role", "option");
-      upBtn.setAttribute("aria-selected", "false");
+      upBtn.tabIndex = -1;
       const upLabel = labels?.parentFolder ?? "Parent folder";
       upBtn.dataset["dirPath"] = listing.parentPath;
       upBtn.dataset["isParent"] = "true";
@@ -299,9 +343,10 @@ export function mountDirectoryPicker(
       upName.className = "aui-picker-name";
       upName.textContent = "..";
       upBtn.append(upIcon, upName);
-      upBtn.addEventListener("click", () => {
-        void loadPath(listing!.parentPath);
+      upBtn.addEventListener("click", (event) => {
+        navigate(upBtn.dataset["dirPath"]!, event);
       });
+      entries.push(upBtn);
       listEl.appendChild(upBtn);
     }
 
@@ -312,12 +357,10 @@ export function mountDirectoryPicker(
       listEl.appendChild(emptyEl);
     } else {
       for (const entry of visibleEntries) {
-        const isSelected = selectedEntryPath === entry.path;
         const row = doc.createElement("button");
         row.type = "button";
         row.className = "aui-menu__item aui-directory-picker__entry";
-        row.setAttribute("role", "option");
-        row.setAttribute("aria-selected", String(isSelected));
+        row.tabIndex = -1;
         row.dataset["dirPath"] = entry.path;
         row.title = entry.path;
 
@@ -328,38 +371,34 @@ export function mountDirectoryPicker(
         const stepIcon = createIcon({ doc, name: "chevron-right", size: 12 });
         row.append(icon, nameEl, stepIcon);
 
-        row.addEventListener("click", () => {
-          selectedEntryPath = entry.path;
-          renderListing();
-          const refreshed = Array.from(
-            listEl.querySelectorAll<HTMLButtonElement>("button[data-dir-path]"),
-          ).find((btn) => btn.dataset["dirPath"] === entry.path);
-          refreshed?.focus({ preventScroll: true });
+        row.addEventListener("click", (event) => {
+          navigate(entry.path, event);
         });
-        row.addEventListener("dblclick", () => {
-          void loadPath(entry.path);
-        });
+        entries.push(row);
         listEl.appendChild(row);
       }
     }
 
     truncatedNote.hidden = !listing.truncated;
     syncControls();
-    const optionEls = Array.from(
-      listEl.querySelectorAll<HTMLButtonElement>('button[role="option"]'),
-    );
-    const activeOpt =
-      optionEls.find((b) => b.getAttribute("aria-selected") === "true") ??
-      optionEls[0];
-    for (const opt of optionEls) {
-      opt.tabIndex = opt === activeOpt ? 0 : -1;
-    }
+    const focusTarget =
+      entries.find(
+        (button) =>
+          !button.dataset["isParent"] &&
+          button.dataset["dirPath"] === returnPath,
+      ) ??
+      entries.find((button) => !button.dataset["isParent"]) ??
+      entries[0];
+    setEntryTabStop(focusTarget);
+    listEl.tabIndex = focusTarget ? -1 : 0;
+    return focusTarget ?? listEl;
   };
 
   async function loadPath(
     targetPath?: string,
-    preselectChildPath?: string,
+    focusList = false,
   ): Promise<void> {
+    if (activeOpTicket) return;
     const sessionTicket = openSessionSeq;
     const ticket = ++requestSeq;
     activeListTicket = ticket;
@@ -380,11 +419,14 @@ export function mountDirectoryPicker(
       }
       activeListTicket = 0;
       listEl.removeAttribute("aria-busy");
+      const returnPath = listing?.currentPath;
       listing = next;
-      selectedEntryPath = preselectChildPath ?? null;
       editingPath = false;
       syncPathMode();
-      renderListing();
+      syncNewFolderMode(false);
+      const focusTarget = renderListing(returnPath);
+      listEl.scrollTop = 0;
+      if (focusList) focusTarget.focus();
     } catch (err) {
       if (
         ticket !== requestSeq ||
@@ -407,7 +449,7 @@ export function mountDirectoryPicker(
 
   async function confirmPick(): Promise<void> {
     if (activeOpTicket !== 0 || activeListTicket !== 0 || !listing) return;
-    const chosen = selectedEntryPath ?? listing.currentPath;
+    const chosen = listing.currentPath;
     if (!chosen) return;
     const sessionTicket = openSessionSeq;
     const myOp = ++opSeq;
@@ -442,6 +484,7 @@ export function mountDirectoryPicker(
   }
 
   const dialogBehavior = mountDialog(dialog, {
+    resolveMountHost,
     contentHost: body,
     closeButtons: [closeBtn, cancelBtn],
     closeOnBackdrop: true,
@@ -454,7 +497,6 @@ export function mountDirectoryPicker(
         activeListTicket = 0;
         activeOpTicket = 0;
         listing = null;
-        selectedEntryPath = null;
         editingPath = false;
         listEl.removeAttribute("aria-busy");
         syncPathMode();
@@ -466,7 +508,10 @@ export function mountDirectoryPicker(
   });
   bag.add(dialogBehavior);
 
-  bag.listen(editPathBtn, "click", () => {
+  bag.listen(pathBar, "click", (event: MouseEvent) => {
+    if (editingPath || editPathBtn.disabled || event.detail > 1) return;
+    const target = event.target as Element;
+    pathEditOpener = target.closest("button") ?? editPathBtn;
     editingPath = true;
     syncPathMode();
   });
@@ -475,7 +520,7 @@ export function mountDirectoryPicker(
     event.preventDefault();
     const next = pathInput.value.trim();
     if (next) {
-      void loadPath(next);
+      void loadPath(next, true);
     } else {
       editingPath = false;
       syncPathMode();
@@ -484,13 +529,6 @@ export function mountDirectoryPicker(
 
   bag.listen(hiddenCheckbox, "change", () => {
     showHidden = hiddenCheckbox.checked;
-    if (
-      selectedEntryPath &&
-      !showHidden &&
-      listing?.entries.find((e) => e.path === selectedEntryPath)?.isHidden
-    ) {
-      selectedEntryPath = null;
-    }
     renderListing();
   });
 
@@ -515,7 +553,7 @@ export function mountDirectoryPicker(
     }
     const name = newFolderInput.value.trim();
     if (!name) return;
-    const targetParent = selectedEntryPath ?? listing.currentPath;
+    const targetParent = listing.currentPath;
     const sessionTicket = openSessionSeq;
     const myOp = ++opSeq;
     activeOpTicket = myOp;
@@ -536,7 +574,7 @@ export function mountDirectoryPicker(
         }
         activeOpTicket = 0;
         syncNewFolderMode(false);
-        await loadPath(targetParent, created.path);
+        await loadPath(created.path, true);
       } catch (err) {
         if (
           !bag.isDestroyed &&
@@ -563,44 +601,55 @@ export function mountDirectoryPicker(
   });
 
   bag.listen(listEl, "focusin", (event: FocusEvent) => {
-    const target = event.target as HTMLElement | null;
-    if (
-      target?.tagName === "BUTTON" &&
-      target.getAttribute("role") === "option"
-    ) {
-      for (const opt of Array.from(
-        listEl.querySelectorAll<HTMLButtonElement>('button[role="option"]'),
-      )) {
-        opt.tabIndex = opt === target ? 0 : -1;
-      }
+    const row = (event.target as Element | null)?.closest<HTMLButtonElement>(
+      ".aui-directory-picker__entry",
+    );
+    if (row && entries.includes(row)) {
+      setEntryTabStop(row);
     }
   });
 
   bag.listen(listEl, "keydown", (event: KeyboardEvent) => {
     if (isComposingKeyEvent(event)) return;
-    const optionsEls = Array.from(
-      listEl.querySelectorAll<HTMLButtonElement>('button[role="option"]'),
+    if (
+      event.repeat &&
+      ["Enter", " ", "ArrowRight", "Backspace"].includes(event.key)
+    ) {
+      event.preventDefault();
+      return;
+    }
+    if (entries.length === 0) return;
+    const idx = entries.indexOf(
+      getActiveElementInScope(listEl) as HTMLButtonElement,
     );
-    if (optionsEls.length === 0) return;
-    const idx = optionsEls.indexOf(doc.activeElement as HTMLButtonElement);
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       const next =
         event.key === "ArrowDown"
           ? idx + 1
-          : (idx < 0 ? optionsEls.length : idx) - 1;
-      const btn = optionsEls[(next + optionsEls.length) % optionsEls.length];
+          : (idx < 0 ? entries.length : idx) - 1;
+      const btn = entries[(next + entries.length) % entries.length];
+      setEntryTabStop(btn);
       btn?.focus();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      setEntryTabStop(entries[0]);
+      entries[0]?.focus();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      const last = entries[entries.length - 1];
+      setEntryTabStop(last);
+      last?.focus();
     } else if (event.key === "ArrowRight" && idx >= 0) {
-      const target = optionsEls[idx];
+      const target = entries[idx];
       const dir = target?.dataset["dirPath"];
       if (dir && target?.dataset["isParent"] !== "true") {
         event.preventDefault();
-        void loadPath(dir);
+        navigate(dir);
       }
     } else if (event.key === "Backspace" && listing?.parentPath) {
       event.preventDefault();
-      void loadPath(listing.parentPath);
+      navigate(listing.parentPath);
     }
   });
 
@@ -624,7 +673,8 @@ export function mountDirectoryPicker(
       event.stopPropagation();
       editingPath = false;
       syncPathMode();
-      editPathBtn.focus({ preventScroll: true });
+      const opener = pathEditOpener.isConnected ? pathEditOpener : editPathBtn;
+      opener.focus({ preventScroll: true });
       return;
     }
     event.preventDefault();
@@ -644,7 +694,6 @@ export function mountDirectoryPicker(
       activeListTicket = 0;
       activeOpTicket = 0;
       listing = null;
-      selectedEntryPath = null;
       editingPath = false;
       setError(null);
       syncPathMode();

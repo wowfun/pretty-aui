@@ -562,6 +562,10 @@
     border: var(--aui-border-hairline) solid var(--aui-border-l2);
   }
 
+  .aui-directory-picker__pathbar:has(.aui-directory-picker__path-edit:enabled) {
+    cursor: text;
+  }
+
   .aui-directory-picker__breadcrumbs {
     flex: 1 1 auto;
     min-inline-size: 0;
@@ -582,6 +586,7 @@
   .aui-directory-picker__crumb[aria-current="location"] {
     color: var(--aui-ink-primary);
     font: var(--aui-font-ui-sm-medium);
+    cursor: text;
   }
 
   .aui-directory-picker__crumb-sep {
@@ -593,7 +598,6 @@
   .aui-directory-picker__path-edit {
     flex: none;
     border: 0;
-    font: var(--aui-font-ui-xs);
   }
 
   .aui-directory-picker__path-form {
@@ -627,10 +631,6 @@
     align-items: center;
     justify-content: flex-start;
     gap: var(--aui-space-2);
-  }
-
-  .aui-directory-picker__entry[aria-selected="true"] {
-    background: var(--aui-interactive-selected);
   }
 
   .aui-directory-picker__note {

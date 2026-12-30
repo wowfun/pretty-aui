@@ -526,7 +526,7 @@ describe("Upstream workbench-shell, workspace/directory pickers, settings-dialog
     await vi.waitFor(() =>
       expect(
         dirPicker.dialog.querySelectorAll(
-          '.aui-directory-picker__list [role="option"]',
+          ".aui-directory-picker__list button[data-dir-path]",
         ).length,
       ).toBe(2),
     );
@@ -538,29 +538,46 @@ describe("Upstream workbench-shell, workspace/directory pickers, settings-dialog
     hiddenToggle.dispatchEvent(new Event("change"));
     expect(
       dirPicker.dialog.querySelectorAll(
-        '.aui-directory-picker__list [role="option"]',
+        ".aui-directory-picker__list button[data-dir-path]",
       ),
     ).toHaveLength(3);
     const dirOpts = Array.from(
       dirPicker.dialog.querySelectorAll<HTMLButtonElement>(
-        '.aui-directory-picker__list [role="option"]',
+        ".aui-directory-picker__list button[data-dir-path]",
       ),
     );
     expect(dirOpts[0]?.querySelector(".aui-picker-name")?.textContent).toBe(
       "..",
     );
     expect(dirOpts[0]?.getAttribute("aria-label")).toBe("Parent folder");
-    expect(dirOpts.map((o) => o.tabIndex)).toEqual([0, -1, -1]);
-    dirOpts[2]!.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    expect(dirOpts.map((o) => o.tabIndex)).toEqual([-1, 0, -1]);
+    dirOpts[1]!.focus();
+    dirOpts[1]!.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+    );
+    expect(document.activeElement).toBe(dirOpts[2]);
     expect(dirOpts.map((o) => o.tabIndex)).toEqual([-1, -1, 0]);
 
-    // Confirm Open picks currentPath when no child is selected
-    dirPicker.dialog
-      .querySelector<HTMLButtonElement>(
-        ".aui-directory-picker__footer .aui-btn--primary",
-      )!
-      .click();
-    await vi.waitFor(() => expect(picked).toEqual(["/work"]));
+    const openBtn = dirPicker.dialog.querySelector<HTMLButtonElement>(
+      ".aui-directory-picker__footer .aui-btn--primary",
+    )!;
+    dirOpts[1]!.focus();
+    dirOpts[1]!.querySelector<HTMLElement>(".aui-picker-name")!.click();
+    expect(openBtn.disabled).toBe(true);
+    await vi.waitFor(() =>
+      expect(
+        dirPicker.dialog
+          .querySelector('[aria-current="location"]')
+          ?.getAttribute("title"),
+      ).toBe("/work/repo-a"),
+    );
+    expect(dirPicker.isOpen).toBe(true);
+    expect(picked).toEqual([]);
+    expect(document.activeElement?.getAttribute("data-dir-path")).toBe(
+      "/work/repo-a",
+    );
+    openBtn.click();
+    await vi.waitFor(() => expect(picked).toEqual(["/work/repo-a"]));
     dirPicker.destroy();
     expect(scopeChanges).toEqual([]);
     expect(generalChanges).toEqual([]);
@@ -1295,6 +1312,18 @@ describe("Upstream workbench-shell, workspace/directory pickers, settings-dialog
     }
   });
 
+  it("keeps a workspace unselected when history is available", () => {
+    const items = [{ id: "recent", path: "/work/recent" }];
+    const picker = mountWorkspacePicker({ items, onSelect: () => {} });
+    expect(picker.trigger.textContent).toContain("Choose workspace");
+    picker.update({ items, selectedPath: "/work/recent" });
+    expect(picker.trigger.title).toBe("/work/recent");
+    picker.update({ items, selectedPath: null });
+    expect(picker.trigger.textContent).toContain("Choose workspace");
+    expect(picker.trigger.title).toBe("Choose workspace");
+    picker.destroy();
+  });
+
   it("preserves open search input identity and focus across live update() calls in mountWorkspacePicker and mountModelPicker", () => {
     const wsHost = document.body.appendChild(document.createElement("div"));
     const wsPicker = mountWorkspacePicker({
@@ -2019,6 +2048,172 @@ describe("Upstream workbench-shell, workspace/directory pickers, settings-dialog
     }
   });
 
+  it("edits the full path from the current segment, separators, empty space and the icon", async () => {
+    const calls: string[] = [];
+    const picker = mountDirectoryPicker({
+      labels: { editPathHint: "修改路径" },
+      listDirectory: async ({ path = "/home/dev" }) => {
+        calls.push(path);
+        return {
+          currentPath: path,
+          breadcrumbs: [
+            { label: "/", path: "/" },
+            { label: "home", path: "/home" },
+            { label: path.slice(6), path },
+          ],
+          entries: [],
+        };
+      },
+      onPick() {},
+    });
+    const part = (name: string) =>
+      picker.dialog.querySelector<HTMLElement>(
+        ".aui-directory-picker__" + name,
+      )!;
+    try {
+      picker.open();
+      await Promise.resolve();
+      const current = part('crumb[aria-current="location"]');
+      const icon = part("path-edit");
+      expect(icon.textContent).toBe("");
+      expect(icon.getAttribute("aria-label")).toBe("修改路径");
+      expect(icon.title).toBe("修改路径");
+      expect(icon.querySelector("svg")).not.toBeNull();
+      expect(part("crumb-sep").textContent).toBe(">");
+      const input = part("path-form").querySelector("input")!;
+      for (const target of [
+        current,
+        part("crumb-sep"),
+        part("breadcrumbs"),
+        part("pathbar"),
+        icon,
+      ]) {
+        target.click();
+        expect(document.activeElement).toBe(input);
+        expect(input.value).toBe("/home/dev");
+        expect([input.selectionStart, input.selectionEnd]).toEqual([0, 9]);
+        input.value = "/home/next";
+        input.click();
+        expect(input.value).toBe("/home/next");
+        input.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+        );
+        expect(document.activeElement).toBe(
+          target === current ? current : icon,
+        );
+        expect(picker.isOpen).toBe(true);
+      }
+      expect(calls).toEqual(["/home/dev"]);
+      current.click();
+      input.value = "/home/next";
+      input.form!.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+      await Promise.resolve();
+      expect(calls).toEqual(["/home/dev", "/home/next"]);
+      expect(part('crumb[aria-current="location"]').textContent).toBe("next");
+      expect(part("path-form").hidden).toBe(true);
+    } finally {
+      picker.destroy();
+    }
+  });
+
+  it("navigates once for double-clicks and restores focus on child, parent and breadcrumb navigation", async () => {
+    const calls: string[] = [];
+    let resume!: () => void;
+    const picker = mountDirectoryPicker({
+      listDirectory: async ({ path = "/work" }) => {
+        calls.push(path);
+        if (calls.length === 2)
+          await new Promise<void>((resolve) => {
+            resume = resolve;
+          });
+        return {
+          currentPath: path,
+          breadcrumbs: [
+            { label: "work", path: "/work" },
+            ...(path === "/work" ? [] : [{ label: "b", path }]),
+          ],
+          parentPath: path === "/work" ? "/" : "/work",
+          entries: ["a", "b"].map((name) => ({
+            name,
+            path: path + "/" + name,
+          })),
+        };
+      },
+      onPick() {},
+    });
+    const find = (path: string) =>
+      picker.dialog.querySelector<HTMLButtonElement>(
+        '[data-dir-path="' + path + '"]',
+      )!;
+    const pointer = (detail = 1) =>
+      new MouseEvent("click", {
+        detail,
+        clientX: 180,
+        clientY: 100,
+        bubbles: true,
+      });
+    try {
+      picker.open("/work");
+      await Promise.resolve();
+      find("/work/b").dispatchEvent(pointer());
+      expect(
+        picker.dialog
+          .querySelector(".aui-directory-picker__list")
+          ?.getAttribute("aria-busy"),
+      ).toBe("true");
+      expect(find("/work/a").hasAttribute("aria-disabled")).toBe(false);
+      picker.dialog
+        .querySelector<HTMLElement>(".aui-directory-picker__pathbar")!
+        .click();
+      expect(
+        picker.dialog.querySelector<HTMLFormElement>(
+          ".aui-directory-picker__path-form",
+        )!.hidden,
+      ).toBe(true);
+      find("/work/a").click();
+      find("/work/b").click();
+      expect(calls).toEqual(["/work", "/work/b"]);
+      resume();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(document.activeElement).toBe(find("/work/b/a"));
+      find("/work/b/b").dispatchEvent(pointer(2));
+      find("/work/b/a").dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "ArrowRight",
+          repeat: true,
+          bubbles: true,
+        }),
+      );
+      expect(calls).toHaveLength(2);
+      find("/work/b/a").dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Backspace", bubbles: true }),
+      );
+      await Promise.resolve();
+      expect(document.activeElement).toBe(find("/work/b"));
+      find("/work/b").dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
+      );
+      await Promise.resolve();
+      const crumb = picker.dialog.querySelector<HTMLButtonElement>(
+        ".aui-directory-picker__crumb",
+      )!;
+      crumb.focus();
+      crumb.click();
+      await Promise.resolve();
+      expect(document.activeElement).toBe(find("/work/b"));
+      expect(calls).toEqual(["/work", "/work/b", "/work", "/work/b", "/work"]);
+      find("/work/b").dispatchEvent(pointer());
+      await Promise.resolve();
+      find("/work/b/b").dispatchEvent(pointer());
+      expect(calls.slice(-2)).toEqual(["/work/b", "/work/b/b"]);
+    } finally {
+      picker.destroy();
+    }
+  });
+
   it("fences stale directory-picker requests across reopen/navigation and immediately enables Open after creating a folder (#09)", async () => {
     const pendingLists = new Map<
       string,
@@ -2123,7 +2318,10 @@ describe("Upstream workbench-shell, workspace/directory pickers, settings-dialog
         )?.textContent,
       ).toContain("fresh-dir");
 
-      // Create folder via inline New folder -> after reload completes, Open is immediately enabled and picks the newly created folder
+      expect(document.activeElement?.getAttribute("data-dir-path")).toBe(
+        "/work/third/fresh-dir",
+      );
+      // Create folder via inline New folder -> even a hidden folder becomes the displayed directory
       const newFolderBtn = Array.from(
         picker.dialog.querySelectorAll<HTMLButtonElement>(
           ".aui-directory-picker__footer button",
@@ -2135,30 +2333,33 @@ describe("Upstream workbench-shell, workspace/directory pickers, settings-dialog
       )!;
       const createInput =
         newFolderForm.querySelector<HTMLInputElement>("input")!;
-      createInput.value = "created-sub";
+      createInput.value = ".config";
       pendingLists.delete("/work/third");
       newFolderForm.dispatchEvent(
         new Event("submit", { bubbles: true, cancelable: true }),
       );
       await Promise.resolve();
       await Promise.resolve();
-      pendingLists.get("/work/third")!({
-        currentPath: "/work/third",
-        parentPath: "/work",
-        breadcrumbs: [{ label: "third", path: "/work/third" }],
-        entries: [
-          { name: "created-sub", path: "/work/third/created-sub" },
-          { name: "fresh-dir", path: "/work/third/fresh-dir" },
-        ],
+      pendingLists.get("/work/third/.config")!({
+        currentPath: "/work/third/.config",
+        parentPath: "/work/third",
+        breadcrumbs: [{ label: ".config", path: "/work/third/.config" }],
+        entries: [],
       });
       await Promise.resolve();
       await Promise.resolve();
       await Promise.resolve();
 
+      expect(document.activeElement?.getAttribute("data-is-parent")).toBe(
+        "true",
+      );
+      expect(
+        picker.dialog.querySelector('[aria-current="location"]')?.textContent,
+      ).toBe(".config");
       expect(openBtn.disabled).toBe(false);
       openBtn.click();
       await Promise.resolve();
-      expect(pickedPaths).toEqual(["/work/third/created-sub"]);
+      expect(pickedPaths).toEqual(["/work/third/.config"]);
     } finally {
       picker.destroy();
     }

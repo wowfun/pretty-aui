@@ -1,5 +1,7 @@
 import {
   DisposeBag,
+  getOverlayRoot,
+  getActiveElementInScope,
   getOwnerDocument,
   isComposingKeyEvent,
   type Destroyable,
@@ -29,6 +31,8 @@ export interface WorkspacePickerLabels {
 
 export interface MountWorkspacePickerOptions {
   readonly container?: HTMLElement;
+  /** Parent that owns the popover surface; defaults to the trigger's dialog, shadow root, or document body. */
+  readonly overlayParent?: ParentNode | null;
   readonly doc?: Document;
   readonly items?: readonly WorkspacePickerItem[];
   readonly selectedPath?: string | null;
@@ -244,9 +248,8 @@ export function mountWorkspacePicker(
   if (options.container) {
     options.container.appendChild(element);
   }
-  const mountHost =
-    (options.container ?? element).closest("dialog") ?? doc.body;
-  mountHost.appendChild(popover);
+  const resolveMountHost = () => getOverlayRoot(trigger, options.overlayParent);
+  resolveMountHost().appendChild(popover);
 
   interface NormalizedWorkspaceEntry {
     readonly entry: DistinguishedWorkspaceItem;
@@ -275,6 +278,7 @@ export function mountWorkspacePicker(
   const overlay = bindPopoverBehavior({
     trigger,
     surface: popover,
+    resolveMountHost,
     side: options.side ?? "top",
     align: options.align ?? "start",
     closeOnEscape: false,
@@ -295,7 +299,7 @@ export function mountWorkspacePicker(
 
   function findSelectedEntry(): DistinguishedWorkspaceItem | undefined {
     const target = normalizeComparePath(selectedPath);
-    if (!target) return normalizedEntries[0]?.entry;
+    if (!target) return undefined;
     return normalizedEntries.find((record) => record.normalizedPath === target)
       ?.entry;
   }
@@ -366,9 +370,9 @@ export function mountWorkspacePicker(
 
     const drawList = () => {
       const activeNorm = normalizeComparePath(selectedPath);
-      const focusedPath = (doc.activeElement as HTMLElement | null)?.dataset[
-        "workspacePath"
-      ];
+      const focusedPath = (
+        getActiveElementInScope(popover) as HTMLElement | null
+      )?.dataset["workspacePath"];
       list.replaceChildren();
       const needle = query.trim().toLowerCase();
       const terms = needle ? needle.split(/\s+/).filter(Boolean) : [];
@@ -529,7 +533,7 @@ export function mountWorkspacePicker(
     }
 
     const currentIdx = focusables.indexOf(
-      doc.activeElement as HTMLButtonElement,
+      getActiveElementInScope(popover) as HTMLButtonElement,
     );
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();

@@ -10,6 +10,7 @@ export type IconName =
   | "check"
   | "close"
   | "edit"
+  | "square-pen"
   | "plus"
   | "image"
   | "stop"
@@ -103,6 +104,8 @@ const ICON_PATHS: Record<IconName, string> = {
   check: "M3.5 8.5l3 3 6-6.5",
   close: "M4.5 4.5l7 7M11.5 4.5l-7 7",
   edit: "M3 13h2.4l7.1-7.1a1.4 1.4 0 0 0 0-2l-.4-.4a1.4 1.4 0 0 0-2 0L3 10.6V13zM9.2 4.4l2.4 2.4M8.5 13H13.5",
+  "square-pen":
+    "M8 2H4a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V8M8 8l6-6",
   plus: "M8 3.5v9M3.5 8h9",
   image: "M2.5 3.5h11v9h-11zM2.5 10l3-3 2.5 2.5 2-2 3.5 3.5",
   stop: "M5.25 3.5h5.5A1.75 1.75 0 0 1 12.5 5.25v5.5a1.75 1.75 0 0 1-1.75 1.75h-5.5A1.75 1.75 0 0 1 3.5 10.75v-5.5A1.75 1.75 0 0 1 5.25 3.5z",

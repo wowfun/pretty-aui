@@ -86,6 +86,65 @@ test("loads all vendored browser ESM bundles under strict no-eval CSP on port 41
   await guards.assertZeroViolations();
 });
 
+test("directory picker keeps a single Tab stop for folders and only navigates once on a double click during a slow listing", async ({
+  page,
+}) => {
+  const guards = attachCspAndErrorGuards(page);
+  await page.goto("/parity.html");
+  await page.evaluate(async () => {
+    const url = "/assets/peval/ui/directory-picker.js";
+    const { mountDirectoryPicker } = (await import(
+      url
+    )) as typeof import("../../packages/cli/registry/targets/web-dom/ui/directory-picker.js");
+    const paths: string[] = [];
+    const picker = mountDirectoryPicker({
+      async listDirectory({ path = "/root" }) {
+        paths.push(path);
+        document.body.dataset["paths"] = paths.join(",");
+        if (path !== "/root")
+          await new Promise<void>((resolve) =>
+            document.addEventListener("finish-listing", () => resolve(), {
+              once: true,
+            }),
+          );
+        return {
+          currentPath: path,
+          breadcrumbs: [],
+          entries: ["first", "second"].map((name) => ({
+            name,
+            path: path + "/" + name,
+          })),
+        };
+      },
+      onPick() {},
+    });
+    picker.open();
+  });
+  const row = (path: string) =>
+    page.locator('.aui-directory-picker__list [data-dir-path="' + path + '"]');
+  await row("/root/first").focus();
+  await page.keyboard.press("ArrowDown");
+  await expect(row("/root/second")).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(
+    page.locator('.aui-directory-picker__hidden-toggle input[type="checkbox"]'),
+  ).toBeFocused();
+  await row("/root/first").dblclick();
+  await expect(page.locator(".aui-directory-picker__list")).toHaveAttribute(
+    "aria-busy",
+    "true",
+  );
+  await page.evaluate(() =>
+    document.dispatchEvent(new Event("finish-listing")),
+  );
+  await expect(row("/root/first/first")).toBeFocused();
+  await expect(page.locator("body")).toHaveAttribute(
+    "data-paths",
+    "/root,/root/first",
+  );
+  await guards.assertZeroViolations();
+});
+
 test("maintains DOM structure and interaction parity between package and vendor modes", async ({
   page,
 }) => {

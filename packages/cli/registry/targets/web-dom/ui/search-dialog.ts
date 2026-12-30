@@ -61,7 +61,7 @@ const activeEnhancements = /* @__PURE__ */ new WeakMap<
   DisposeBag
 >();
 
-function toSafeHref(rawUrl: string, baseUri: string): string | null {
+function toSafeHref(rawUrl: string, doc: Document): string | null {
   // Reject any ASCII control characters (newlines/tabs/NULs that URL parsers silently strip).
   if (/[\u0000-\u001f\u007f]/.test(rawUrl)) return null;
   const trimmed = rawUrl.trim();
@@ -71,17 +71,20 @@ function toSafeHref(rawUrl: string, baseUri: string): string | null {
 
   const isExplicitHttp = /^https?:\/\//i.test(trimmed);
   try {
-    const resolvedBase =
-      baseUri && baseUri !== "about:blank" ? baseUri : "http://localhost/";
-    const baseParsed = new URL(resolvedBase);
-    const parsed = isExplicitHttp
-      ? new URL(trimmed)
-      : new URL(trimmed, baseParsed);
+    const base = new URL(
+      doc.baseURI && doc.baseURI !== "about:blank"
+        ? doc.baseURI
+        : "http://localhost/",
+    );
+    const parsed = isExplicitHttp ? new URL(trimmed) : new URL(trimmed, base);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       return null;
     }
-    // Relative inputs must stay strictly same-origin with the document base.
-    if (!isExplicitHttp && parsed.origin !== baseParsed.origin) {
+    // Dot-segment removal can leave a path that becomes a network reference in href.
+    if (
+      !isExplicitHttp &&
+      (parsed.origin !== base.origin || parsed.pathname.startsWith("//"))
+    ) {
       return null;
     }
     return isExplicitHttp
@@ -98,7 +101,7 @@ function renderDefaultEnhancedResult(
 ): HTMLLIElement {
   const item = doc.createElement("li");
   item.className = "aui-search-dialog__result";
-  const safeHref = toSafeHref(result.url, doc.baseURI || "");
+  const safeHref = toSafeHref(result.url, doc);
   let wrapper: HTMLElement;
   if (safeHref) {
     const link = doc.createElement("a");
@@ -199,7 +202,6 @@ export function enhanceSearchPanel(
     return override || fromData || fallback;
   };
 
-  const renderResult = options.onResultRender ?? renderDefaultEnhancedResult;
   let latestDispatchedQuery = "";
   let imeComposing = false;
 
@@ -286,8 +288,13 @@ export function enhanceSearchPanel(
       const isLatest = scheduler.complete(payload.id);
       if (!isLatest) return false;
       const resolvedQuery = latestDispatchedQuery;
+      const customRender = options.onResultRender;
       results.replaceChildren(
-        ...payload.results.map((entry) => renderResult(entry, doc)),
+        ...payload.results.map((entry) =>
+          customRender
+            ? customRender(entry, doc)
+            : renderDefaultEnhancedResult(entry, doc),
+        ),
       );
       const total = payload.total ?? payload.results.length;
       let baseText: string;

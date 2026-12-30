@@ -485,7 +485,7 @@ describe("web-dom search-panel & search-dialog recipes", () => {
     expect(
       handle.applyResults({
         id: handle.latestQueryId,
-        total: 4,
+        total: 5,
         results: [
           {
             title: "Docs Guide",
@@ -502,6 +502,10 @@ describe("web-dom search-panel & search-dialog recipes", () => {
             url: "/\n/evil.example/b",
           },
           {
+            title: "Path normalized to a protocol-relative reference",
+            url: "/docs/..//example.invalid/guide",
+          },
+          {
             title: "Safe Same Origin",
             url: "/docs/guide",
           },
@@ -513,13 +517,13 @@ describe("web-dom search-panel & search-dialog recipes", () => {
     );
     expect(links).toHaveLength(1);
     expect(links[0]?.getAttribute("href")).toMatch(/\/docs\/guide$/);
-    expect(dialog.querySelectorAll("[data-search-results] li")).toHaveLength(4);
+    expect(dialog.querySelectorAll("[data-search-results] li")).toHaveLength(5);
     expect(dialog.querySelector("script")).toBeNull();
 
     // Typing a new query does NOT blank previous results before debounce fires
     input.value = "missing";
     input.dispatchEvent(new Event("input", { bubbles: true }));
-    expect(dialog.querySelectorAll("[data-search-results] li")).toHaveLength(4);
+    expect(dialog.querySelectorAll("[data-search-results] li")).toHaveLength(5);
     await vi.advanceTimersByTimeAsync(120);
     const missingId = handle.latestQueryId;
 

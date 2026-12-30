@@ -1516,6 +1516,11 @@ describe("Upstream workbench-shell, workspace/directory pickers, settings-dialog
             type: "select",
             currentValue: "opencode/muse-ember-1.1-free",
             options: [
+              { id: "together/x", name: "Together AI / Llama 3" },
+              { id: "proxy/x", name: "Unrelated API / Free" },
+              { id: "source/x", name: "Source API / Free", group: "source" },
+              { id: "hub/x", name: "Hub API / Model" },
+              { id: "hub/y", name: "Other / Model" },
               {
                 id: "opencode/muse-ember-1.1-free",
                 name: "OpenCode API / Muse Ember 1.1 Free",
@@ -1581,6 +1586,10 @@ describe("Upstream workbench-shell, workspace/directory pickers, settings-dialog
       ),
     ).map((el) => el.textContent);
     expect(headings).toEqual([
+      "Together AI",
+      "proxy",
+      "source",
+      "hub",
       "OpenCode API",
       "opencode-go",
       "OpenAI",
@@ -1593,6 +1602,11 @@ describe("Upstream workbench-shell, workspace/directory pickers, settings-dialog
       ),
     ).map((el) => el.textContent);
     expect(optionNames).toEqual([
+      "Llama 3",
+      "Unrelated API / Free",
+      "Source API / Free",
+      "Hub API / Model",
+      "Other / Model",
       "Muse Ember 1.1 Free",
       "Big Pickle",
       "LongCat-2.5",

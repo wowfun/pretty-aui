@@ -637,6 +637,9 @@ export function groupSessionConfigModels(
       !bucket.explicit &&
       label &&
       (normalizeProviderKey(label) === normalizeProviderKey(bucket.key) ||
+        (bucket.items.length === 1 &&
+          /^([^\s/:]+)\s+[A-Z]{2,}$/.exec(label)?.[1]?.toLowerCase() ===
+            bucket.key.toLowerCase()) ||
         (bucket.items.length > 1 &&
           bucket.items.every(
             (item) => item.prefix?.toLowerCase() === label.toLowerCase(),

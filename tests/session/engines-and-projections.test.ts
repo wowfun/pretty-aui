@@ -40,6 +40,102 @@ function makePngHeader(width: number, height: number): Uint8Array {
   return buf;
 }
 
+it("groups model catalogs by explicit group or matching provider prefix without aliasing multi-vendor aggregators", () => {
+  const grouped = groupSessionConfigModels(
+    Array.from({ length: 13 }, (_, i) => ({
+      id: `${i % 2 === 0 ? "anthropic" : "openai"}/model-${i}`,
+      name: `anthropic/model-${i}`,
+    })),
+  );
+  expect(grouped.searchable).toBe(true);
+  expect(grouped.groups.map((g) => g.provider)).toEqual([
+    "anthropic",
+    "openai",
+  ]);
+
+  const qualified = groupSessionConfigModels([
+    { id: "opencode/hy4", name: "OpenCode / Hy4 flash Free" },
+    { id: "opencode/vendor/model", name: "OpenCode / Vendor/Model" },
+    { id: "opencode/custom", name: "Other/Model" },
+  ]).groups[0]!;
+  expect(qualified.items.map((choice) => choice.shortName)).toEqual([
+    "Hy4 flash Free",
+    "Vendor/Model",
+    "Other/Model",
+  ]);
+  expect(qualified.items[0]?.id).toBe("opencode/hy4");
+
+  // Provider display names that differ from slug IDs, explicit groups, JSON tuple IDs, and flat provider-prefixed names
+  const providerStripped = groupSessionConfigModels([
+    {
+      id: "opencode/muse-ember-1.1-free",
+      name: "OpenCode API / Muse Ember 1.1 Free",
+    },
+    { id: "opencode/big-pickle", name: "OpenCode API / Big Pickle" },
+    { id: "github-copilot/gpt-4o", name: "GitHub Copilot: GPT-4o" },
+    {
+      id: '["opencode-go","longcat-2.5"]',
+      name: "LongCat-2.5",
+      group: "opencode-go",
+    },
+    {
+      id: '["opencode-go","mimo-v2.6"]',
+      name: '["opencode-go","mimo-v2.6"]',
+    },
+    { id: "deepseek-reasoner", name: "DeepSeek / DeepSeek Reasoner" },
+    { id: "openrouter/a", name: "OpenAI / Model A" },
+    { id: "openrouter/b", name: "Anthropic / Model B" },
+  ]);
+  expect(providerStripped.groups.map((g) => g.provider)).toEqual([
+    "OpenCode API",
+    "github-copilot",
+    "opencode-go",
+    "DeepSeek",
+    "openrouter",
+  ]);
+  expect(
+    providerStripped.groups.map((g) => g.items.map((item) => item.shortName)),
+  ).toEqual([
+    ["Muse Ember 1.1 Free", "Big Pickle"],
+    ["GPT-4o"],
+    ["LongCat-2.5", "mimo-v2.6"],
+    ["DeepSeek Reasoner"],
+    ["OpenAI / Model A", "Anthropic / Model B"],
+  ]);
+  const single = groupSessionConfigModels([
+    { id: "opencode/free", name: "OpenCode API / Free" },
+    { id: "local/free", name: "Local AI / Free", group: "Local" },
+    { id: "proxy/free", name: "Unrelated API / Free" },
+    { id: "provider/a", name: "Provider API / A" },
+    { id: "provider/b", name: "Other/Model" },
+    { id: "vendor/free", name: "Vendor API / Free", group: "Vendor API" },
+  ]);
+  expect(
+    single.groups.map(({ provider, items }) => [provider, items[0]?.shortName]),
+  ).toEqual([
+    ["OpenCode API", "Free"],
+    ["Local", "Local AI / Free"],
+    ["proxy", "Unrelated API / Free"],
+    ["provider", "Provider API / A"],
+    ["Vendor API", "Free"],
+  ]);
+
+  const labeled = groupSessionConfigModels([
+    { id: "vendor/x", name: "Text / Vision" },
+    { id: "proxy/a", name: "OpenAI / GPT", group: "Hosted" },
+    { id: "proxy/b", name: "Hosted / Model B", group: "Hosted" },
+  ]);
+  expect(
+    labeled.groups.map((group) => [
+      group.provider,
+      ...group.items.map((item) => item.shortName),
+    ]),
+  ).toEqual([
+    ["vendor", "Text / Vision"],
+    ["Hosted", "OpenAI / GPT", "Model B"],
+  ]);
+});
+
 describe("@pretty-aui/session ANSI terminal line replay & incremental stream buffer", () => {
   it("consumes long OSC hyperlinks split inside the URL or the string terminator", () => {
     const buffer = createAnsiTerminalBuffer();
@@ -601,83 +697,6 @@ describe("@pretty-aui/session composer history, triggers, queue, requestSeq conf
       true,
     );
     expect(store.composer.getSnapshot(sk).pendingConfigIds).toEqual([]);
-
-    // Model grouping and searchable catalogs
-    const grouped = groupSessionConfigModels(
-      Array.from({ length: 13 }, (_, i) => ({
-        id: `${i % 2 === 0 ? "anthropic" : "openai"}/model-${i}`,
-        name: `anthropic/model-${i}`,
-      })),
-    );
-    expect(grouped.searchable).toBe(true);
-    expect(grouped.groups.map((g) => g.provider)).toEqual([
-      "anthropic",
-      "openai",
-    ]);
-
-    const qualified = groupSessionConfigModels([
-      { id: "opencode/hy4", name: "OpenCode / Hy4 flash Free" },
-      { id: "opencode/vendor/model", name: "OpenCode / Vendor/Model" },
-      { id: "opencode/custom", name: "Other/Model" },
-    ]).groups[0]!;
-    expect(qualified.items.map((choice) => choice.shortName)).toEqual([
-      "Hy4 flash Free",
-      "Vendor/Model",
-      "Other/Model",
-    ]);
-    expect(qualified.items[0]?.id).toBe("opencode/hy4");
-
-    // Provider display names that differ from slug IDs, explicit groups, JSON tuple IDs, and flat provider-prefixed names
-    const providerStripped = groupSessionConfigModels([
-      {
-        id: "opencode/muse-ember-1.1-free",
-        name: "OpenCode API / Muse Ember 1.1 Free",
-      },
-      { id: "opencode/big-pickle", name: "OpenCode API / Big Pickle" },
-      { id: "github-copilot/gpt-4o", name: "GitHub Copilot: GPT-4o" },
-      {
-        id: '["opencode-go","longcat-2.5"]',
-        name: "LongCat-2.5",
-        group: "opencode-go",
-      },
-      {
-        id: '["opencode-go","mimo-v2.6"]',
-        name: '["opencode-go","mimo-v2.6"]',
-      },
-      { id: "deepseek-reasoner", name: "DeepSeek / DeepSeek Reasoner" },
-      { id: "openrouter/a", name: "OpenAI / Model A" },
-      { id: "openrouter/b", name: "Anthropic / Model B" },
-    ]);
-    expect(providerStripped.groups.map((g) => g.provider)).toEqual([
-      "OpenCode API",
-      "github-copilot",
-      "opencode-go",
-      "DeepSeek",
-      "openrouter",
-    ]);
-    expect(
-      providerStripped.groups.map((g) => g.items.map((item) => item.shortName)),
-    ).toEqual([
-      ["Muse Ember 1.1 Free", "Big Pickle"],
-      ["GPT-4o"],
-      ["LongCat-2.5", "mimo-v2.6"],
-      ["DeepSeek Reasoner"],
-      ["OpenAI / Model A", "Anthropic / Model B"],
-    ]);
-    const labeled = groupSessionConfigModels([
-      { id: "vendor/x", name: "Text / Vision" },
-      { id: "proxy/a", name: "OpenAI / GPT", group: "Hosted" },
-      { id: "proxy/b", name: "Hosted / Model B", group: "Hosted" },
-    ]);
-    expect(
-      labeled.groups.map((group) => [
-        group.provider,
-        ...group.items.map((item) => item.shortName),
-      ]),
-    ).toEqual([
-      ["vendor", "Text / Vision"],
-      ["Hosted", "OpenAI / GPT", "Model B"],
-    ]);
 
     // Image header validation: valid 640x480 PNG vs 9000x1000 oversized dimension vs malformed header vs 1.7 MiB raw (> 2 MiB base64 frame cap!)
     const validPng = makePngHeader(640, 480);

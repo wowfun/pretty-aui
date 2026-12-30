@@ -22,6 +22,7 @@ omitted:
 
 Hosts customize `mountSessionPanel` and `mountComposer` exclusively through documented composition seams so `pretty-aui diff --check` maintains **`0` modified managed files**:
 
+- **Model picker**. Use the provider headings and short names from [the session grouping engine](../session/README.md).
 - **Chrome Slots**: The session title bar shares the panel background. `slots.{headerLeading, sessionIdentity, beforeNewSession, headerTrailing, composerWorkspace, composerHeader, composerAccessory, composerLeading, composerTrailing}` (plus `topbar` and `actionsHost` convenience mounts) for host session pickers, workspace pickers, breadcrumbs, status badges, seeded context chips, or organizer triggers. Inside `.aui-composer__header-actions`, child order is strictly `[composerWorkspace, ...agentSelectors, composerHeader]` so workspace selection sits immediately to the left of the agent selector without losing focus across config reconciliations.
 - **Configuration menus**: The chat panel mounts its configuration menus inside its own root so mode, agent, and other choices stay above the conversation when embedded in a drawer or dialog. Checkable `.aui-menu` rows (`menuitemradio` / `menuitemcheckbox`) pair start-aligned labels with a trailing right-side `14px` `check` SVG icon matching `model-picker`. Custom model IDs and selections awaiting catalog loading use the same short-name formatting as catalog choices.
 - **Responsive Workbench Shell (`workbench-shell.ts` / `workbench.css`)**:

@@ -116,7 +116,6 @@ interface DockTabEntry {
   readonly statusDot: HTMLSpanElement;
   readonly tabEndEl: HTMLSpanElement;
   readonly pinBadge: HTMLSpanElement;
-  readonly tabActionEl: HTMLSpanElement;
   readonly dirtyDot: HTMLSpanElement;
   readonly closeBtn: HTMLButtonElement;
   readonly panelEl: HTMLDivElement;
@@ -400,7 +399,7 @@ export function mountCompanionDock(
     entry.chipEl.dataset["status"] = entry.status;
     entry.pinBadge.hidden = !entry.pinned;
     entry.dirtyDot.hidden = !entry.dirty;
-    entry.tabActionEl.hidden = !entry.closable && !entry.dirty;
+    entry.closeBtn.hidden = !entry.closable;
     entry.tabEndEl.hidden = !entry.closable && !entry.pinned && !entry.dirty;
     if (entry.status === "idle") {
       entry.statusDot.hidden = true;
@@ -417,7 +416,6 @@ export function mountCompanionDock(
             : (labels?.statusAttention ?? "Updated");
       entry.statusDot.setAttribute("aria-label", statusLabel);
     }
-    entry.closeBtn.hidden = !entry.closable;
     const closeAria = labels?.closeTab
       ? labels.closeTab(entry.label)
       : `Close ${entry.label}`;
@@ -498,11 +496,8 @@ export function mountCompanionDock(
     pinBadge.className = "aui-dock__tab-pin";
     pinBadge.setAttribute("role", "img");
     pinBadge.setAttribute("aria-label", labels?.pinnedIndicator ?? "Pinned");
-    pinBadge.appendChild(createIcon({ doc, name: "pin", size: 13 }));
+    pinBadge.appendChild(createIcon({ doc, name: "pin", size: 16 }));
     pinBadge.hidden = true;
-
-    const tabActionEl = doc.createElement("span");
-    tabActionEl.className = "aui-dock__tab-action";
 
     const dirtyDot = doc.createElement("span");
     dirtyDot.className = "aui-dock__tab-dirty";
@@ -520,8 +515,7 @@ export function mountCompanionDock(
     closeBtn.setAttribute("focusgroup", "none");
     closeBtn.dataset["tabClose"] = tab.id;
 
-    tabActionEl.append(dirtyDot, closeBtn);
-    tabEndEl.append(pinBadge, tabActionEl);
+    tabEndEl.append(pinBadge, dirtyDot, closeBtn);
     chipEl.append(tabBtn, tabEndEl);
 
     const panelEl = doc.createElement("div");
@@ -543,7 +537,6 @@ export function mountCompanionDock(
       statusDot,
       tabEndEl,
       pinBadge,
-      tabActionEl,
       dirtyDot,
       closeBtn,
       panelEl,

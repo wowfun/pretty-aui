@@ -83,7 +83,7 @@
     align-items: center;
     gap: var(--aui-space-1-5);
     block-size: 100%;
-    padding-inline: var(--aui-space-2);
+    padding-inline: var(--aui-space-2) var(--aui-space-1);
     border: 0;
     border-radius: var(--aui-radius-sm);
     background: transparent;
@@ -91,15 +91,6 @@
     font: var(--aui-font-ui-sm-medium);
     cursor: pointer;
     user-select: none;
-  }
-
-  .aui-dock__chip:is(
-      [data-closable="true"],
-      [data-pinned="true"],
-      [data-dirty="true"]
-    )
-    .aui-dock__tab {
-    padding-inline-end: var(--aui-space-1);
   }
 
   .aui-dock__tab[aria-selected="true"]::after {
@@ -164,25 +155,30 @@
   }
 
   .aui-dock__tab-end {
-    position: relative;
     flex: none;
-    display: inline-flex;
-    align-items: center;
+    display: inline-grid;
+    grid-template-columns: minmax(var(--aui-space-2), auto);
+    place-items: center;
+    column-gap: var(--aui-space-1);
     margin-inline-end: var(--aui-space-1);
   }
 
+  .aui-dock__tab-pin,
+  .aui-dock__tab-dirty {
+    grid-area: 1 / 1;
+    pointer-events: none;
+    transition: opacity var(--aui-duration-state-change)
+      var(--aui-ease-state-change);
+  }
+
   .aui-dock__tab-pin {
-    flex: none;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     inline-size: var(--aui-space-5);
     block-size: var(--aui-space-5);
     color: var(--aui-ink-secondary);
-    pointer-events: none;
     opacity: 0.9;
-    transition: opacity var(--aui-duration-state-change)
-      var(--aui-ease-state-change);
   }
 
   .aui-dock__chip[data-active="true"] .aui-dock__tab-pin {
@@ -190,41 +186,41 @@
     opacity: 1;
   }
 
-  .aui-dock__chip[data-pinned="true"][data-dirty="false"][data-closable="true"]
-    .aui-dock__tab-pin {
-    position: absolute;
-    inset-inline-end: 0;
-    inset-block: 0;
-    margin-block: auto;
-  }
-
-  .aui-dock__tab-action {
-    position: relative;
-    flex: none;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    inline-size: var(--aui-space-5);
-    block-size: var(--aui-space-5);
-  }
-
   .aui-dock__tab-dirty {
-    position: absolute;
-    inset: 0;
-    margin: auto;
     inline-size: var(--aui-space-2);
     block-size: var(--aui-space-2);
     border-radius: var(--aui-radius-full);
     background: var(--aui-ink-primary);
-    pointer-events: none;
-    transition: opacity var(--aui-duration-state-change)
-      var(--aui-ease-state-change);
+  }
+
+  /* Centering in the 1 / 1 grid cell halves a single-side margin, so `2 * offset` aligns the dot with `+offset` in the mask cutout while keeping tab width fixed across edit/save. */
+  .aui-dock__chip[data-pinned="true"] {
+    --aui-pin-dot-offset: var(--aui-space-1);
+  }
+
+  .aui-dock__chip[data-pinned="true"] .aui-dock__tab-dirty {
+    inline-size: var(--aui-space-1-5);
+    block-size: var(--aui-space-1-5);
+    margin-inline-start: calc(2 * var(--aui-pin-dot-offset));
+    margin-block-start: calc(2 * var(--aui-pin-dot-offset));
+  }
+
+  .aui-dock__chip[data-dirty="true"] .aui-dock__tab-pin {
+    --dot-offset: var(--aui-pin-dot-offset, var(--aui-space-1));
+    mask-image: radial-gradient(
+      circle at calc(50% + var(--dot-offset))
+        calc(50% + var(--aui-pin-dot-offset, var(--aui-space-1))),
+      transparent var(--aui-space-1),
+      currentcolor var(--aui-space-1)
+    );
+  }
+
+  .aui-dock__chip[data-dirty="true"] .aui-dock__tab-pin:dir(rtl) {
+    --dot-offset: calc(-1 * var(--aui-pin-dot-offset, var(--aui-space-1)));
   }
 
   .aui-dock__tab-close.aui-btn--icon {
-    position: relative;
-    z-index: 1;
-    flex: none;
+    grid-area: 1 / 2;
     min-inline-size: var(--aui-space-5);
     min-block-size: var(--aui-space-5);
     inline-size: var(--aui-space-5);
@@ -245,14 +241,6 @@
 
   .aui-dock__tab-close.aui-btn--icon:focus-visible {
     opacity: 1;
-  }
-
-  .aui-dock__chip:has(.aui-dock__tab-close:focus-visible) .aui-dock__tab-dirty,
-  .aui-dock__chip[data-pinned="true"][data-dirty="false"][data-closable="true"]:has(
-      .aui-dock__tab-close:focus-visible
-    )
-    .aui-dock__tab-pin {
-    opacity: 0;
   }
 
   .aui-dock__strip-actions {
@@ -508,13 +496,19 @@
       background: var(--aui-surface-base);
     }
 
+    .aui-dock__tab-close.aui-btn--icon {
+      grid-area: 1 / 1;
+    }
+
     .aui-dock__chip:hover .aui-dock__tab-close.aui-btn--icon {
       opacity: 1;
     }
 
-    .aui-dock__chip:hover .aui-dock__tab-dirty,
-    .aui-dock__chip[data-pinned="true"][data-dirty="false"][data-closable="true"]:hover
-      .aui-dock__tab-pin {
+    .aui-dock__chip[data-closable="true"]:is(
+        :hover,
+        :has(.aui-dock__tab-close:focus-visible)
+      )
+      :is(.aui-dock__tab-pin, .aui-dock__tab-dirty) {
       opacity: 0;
     }
 
@@ -535,22 +529,6 @@
   }
 
   @media (hover: none) {
-    .aui-dock__chip[data-pinned="true"][data-dirty="false"][data-closable="true"]
-      .aui-dock__tab-pin {
-      position: static;
-      margin: 0;
-    }
-
-    .aui-dock__tab-action {
-      inline-size: auto;
-      gap: var(--aui-space-1);
-    }
-
-    .aui-dock__tab-dirty {
-      position: static;
-      margin: 0;
-    }
-
     .aui-dock__tab-close.aui-btn--icon {
       opacity: 0.85;
     }
@@ -563,13 +541,6 @@
     }
 
     .aui-dock__chip {
-      block-size: var(--aui-space-touch-min);
-    }
-
-    .aui-dock__tab-action {
-      min-inline-size: var(--aui-space-touch-min);
-      min-block-size: var(--aui-space-touch-min);
-      inline-size: auto;
       block-size: var(--aui-space-touch-min);
     }
 

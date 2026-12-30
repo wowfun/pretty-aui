@@ -1561,6 +1561,12 @@ describe("Workbench companion dock, pinned organizer, file tree, and file viewer
     )!;
     expect(fileChip.dataset["pinned"]).toBe("true");
     expect(fileChip.dataset["dirty"]).toBe("true");
+    const end = fileChip.querySelector(".aui-dock__tab-end")!;
+    expect(
+      end.querySelectorAll(
+        ":scope > .aui-dock__tab-pin, :scope > .aui-dock__tab-dirty",
+      ),
+    ).toHaveLength(2);
     expect(
       fileChip.querySelector<HTMLElement>(".aui-dock__tab-pin")?.hidden,
     ).toBe(false);

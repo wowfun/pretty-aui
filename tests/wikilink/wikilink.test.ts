@@ -127,6 +127,51 @@ describe("@pretty-aui/wikilink preview sanitizer, stream limits & nested stack",
     ],
   ]);
 
+  it("retains only known property kinds on terms in preview metadata", () => {
+    const { fragment } = sanitizePreviewFragment(
+      '<dl><dt data-property-kind="list" onclick="bad()">links</dt><dd data-property-kind="list">[]</dd><dt data-property-kind="other">name</dt><dd>A</dd></dl><article class="note-content"><dl><dt data-property-kind="text">B</dt></dl></article>',
+      { metadataSelector: "dl", preserveLeadingBlocks: true },
+    );
+    expect(fragment.querySelectorAll("[data-property-kind]")).toHaveLength(1);
+    expect(fragment.querySelector("dt")?.outerHTML).toBe(
+      '<dt data-property-kind="list">links</dt>',
+    );
+  });
+
+  it("opts into published metadata under the same sanitizer and body budget", () => {
+    const html = `<dl onclick="bad()"><dt>alias</dt><dd><img src="x"><a href="javascript:bad()">A</a></dd></dl><article class="note-content"><h1>T</h1><p>Body</p></article>`;
+    const options = { metadataSelector: "dl" };
+    expect(sanitizePreviewFragment(html).fragment.textContent).toBe("Body");
+    const { fragment, nodeCount, metadataOmitted } = sanitizePreviewFragment(
+      html,
+      options,
+    );
+    expect(metadataOmitted).toBe(false);
+    expect(fragment.firstElementChild?.outerHTML).toBe(
+      '<dl data-preview-metadata=""><dt>alias</dt><dd>A</dd></dl>',
+    );
+    expect(fragment.textContent).toBe("aliasABody");
+    expect(nodeCount).toBe(7);
+    const limited = sanitizePreviewFragment(html, { ...options, maxNodes: 5 });
+    expect(limited.metadataOmitted).toBe(true);
+    expect(limited.truncated).toBe(false);
+    expect(limited.fragment.textContent).toBe("Body");
+    expect(limited.nodeCount).toBe(2);
+    expect(limited.fragment.querySelector("dl")).toBeNull();
+    const bodyTruncated = sanitizePreviewFragment(html, {
+      ...options,
+      maxNodes: 1,
+    });
+    expect(bodyTruncated.metadataOmitted).toBe(true);
+    expect(bodyTruncated.truncated).toBe(true);
+    const exact = sanitizePreviewFragment(html, { ...options, maxNodes: 15 });
+    expect(exact.fragment.textContent).toBe("aliasABody");
+    expect(exact.metadataOmitted).toBe(false);
+    expect(exact.truncated).toBe(false);
+    const invalid = sanitizePreviewFragment(html, { metadataSelector: "dt" });
+    expect(invalid.fragment.textContent).toBe("Body");
+  });
+
   it("enforces exact element/attribute allowlist and reconstructs only catalog-verified nested anchors", () => {
     const html = `
       <html><body>

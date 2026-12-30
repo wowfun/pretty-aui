@@ -34,6 +34,7 @@ const BLOCKED_TAGS = /* @__PURE__ */ new Set(
     ",",
   ),
 );
+const BLOCKED_SELECTOR = Array.from(BLOCKED_TAGS).join(",");
 const CODE_LANG_RE = /^language-[a-z0-9_+-]+$/i;
 const TH_SCOPES = /* @__PURE__ */ new Set([
   "row",
@@ -54,6 +55,7 @@ export interface SanitizePreviewOptions {
   baseUrl?: string;
   catalogBaseUrl?: string;
   contentSelector?: string;
+  metadataSelector?: string;
   maxNodes?: number;
   preserveLeadingBlocks?: boolean;
 }
@@ -62,6 +64,7 @@ export interface SanitizedPreviewResult {
   readonly fragment: DocumentFragment;
   readonly nodeCount: number;
   readonly truncated: boolean;
+  readonly metadataOmitted: boolean;
 }
 
 function lookupCatalog(
@@ -107,6 +110,9 @@ export function sanitizePreviewFragment(
     options.contentSelector ?? ".note-content, [data-note-content]",
   );
   if (!src) throw new TypeError("Missing preview content");
+  const metadata = options.metadataSelector
+    ? tpl.content.querySelector(options.metadataSelector)
+    : null;
 
   if (!options.preserveLeadingBlocks) {
     if (src.firstElementChild?.tagName === "H1") src.firstElementChild.remove();
@@ -121,8 +127,11 @@ export function sanitizePreviewFragment(
     }
   }
 
+  let nodeLimit = maxNodes;
   let nodeCount = 0;
   let truncated = false;
+  let metadataOmitted = false;
+  let inMetadata = false;
   let sameOrigin = true;
   try {
     sameOrigin = new URL(baseUrl).origin === new URL(catalogBaseUrl).origin;
@@ -134,7 +143,7 @@ export function sanitizePreviewFragment(
 
   const walkChildren = (from: Node, into: Node, depth: number): void => {
     for (let c = from.firstChild; c; c = c.nextSibling) {
-      if (nodeCount >= maxNodes) {
+      if (nodeCount >= nodeLimit) {
         truncated = true;
         break;
       }
@@ -143,7 +152,7 @@ export function sanitizePreviewFragment(
   };
 
   const appendSanitized = (node: Node, into: Node, depth: number): void => {
-    if (nodeCount >= maxNodes || depth > MAX_PREVIEW_DOM_DEPTH) {
+    if (nodeCount >= nodeLimit || depth > MAX_PREVIEW_DOM_DEPTH) {
       truncated = true;
       return;
     }
@@ -193,6 +202,11 @@ export function sanitizePreviewFragment(
     if (tag === "CODE") {
       const cls = Array.from(el.classList).filter((c) => CODE_LANG_RE.test(c));
       if (cls.length) out.className = cls.join(" ");
+    } else if (tag === "DT" && inMetadata) {
+      const kind = el.getAttribute("data-property-kind");
+      if (kind === "aliases" || kind === "list" || kind === "text") {
+        out.setAttribute("data-property-kind", kind);
+      }
     } else if (tag === "TH") {
       const sc = el.getAttribute("scope");
       if (sc && TH_SCOPES.has(sc)) out.setAttribute("scope", sc);
@@ -210,8 +224,29 @@ export function sanitizePreviewFragment(
   };
 
   const fragment = doc.createDocumentFragment();
+  if (
+    metadata?.tagName === "DL" &&
+    !metadata.contains(src) &&
+    !src.contains(metadata) &&
+    !metadata.closest(BLOCKED_SELECTOR)
+  ) {
+    // Keep complete properties together and reserve most of the preview for the note.
+    nodeLimit = Math.floor(maxNodes / 3);
+    inMetadata = true;
+    appendSanitized(metadata, fragment, 0);
+    inMetadata = false;
+    if (truncated) {
+      fragment.replaceChildren();
+      nodeCount = 0;
+      truncated = false;
+      metadataOmitted = true;
+    } else {
+      fragment.firstElementChild?.setAttribute("data-preview-metadata", "");
+    }
+    nodeLimit = maxNodes;
+  }
   walkChildren(src, fragment, 0);
-  return { fragment, nodeCount, truncated };
+  return { fragment, nodeCount, truncated, metadataOmitted };
 }
 
 export async function readBoundedHtmlResponse(
@@ -312,6 +347,7 @@ export interface HoverPreviewControllerOptions {
   baseUrl?: string;
   anchorSelector?: string;
   contentSelector?: string;
+  metadataSelector?: string;
   loadCatalog: (signal: AbortSignal) => Promise<PreviewCatalog>;
   fetchHtml?: (url: string, signal: AbortSignal) => Promise<Response>;
   mountCard: (context: PreviewCardMountContext) => MountedPreviewCard;
@@ -503,6 +539,9 @@ export function createHoverPreviewController(
           maxNodes,
           ...(options.contentSelector !== undefined
             ? { contentSelector: options.contentSelector }
+            : {}),
+          ...(options.metadataSelector !== undefined
+            ? { metadataSelector: options.metadataSelector }
             : {}),
         });
         if (

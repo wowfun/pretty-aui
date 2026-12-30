@@ -18,6 +18,7 @@ Headless knowledge navigation engines: OFM syntax scanner, hover-preview lifecyc
   - **Blocked subtrees**: `AUDIO, BUTTON, CANVAS, EMBED, FORM, IFRAME, IMG, INPUT, MATH, NOSCRIPT, OBJECT, OPTION, PICTURE, SCRIPT, SELECT, SOURCE, STYLE, SVG, TEMPLATE, TEXTAREA, TRACK, VIDEO`.
   - **Allowed attributes**: `CODE[class]` matching `/^language-[a-z0-9_+-]+$/i`; `TH[scope]` in `{"row","col","rowgroup","colgroup"}`; `TH/TD[colspan|rowspan]` integer `1..100`.
 - Weighted LRU cache (`maxEntries = 20`, `maxTotalNodes = 12_000`) stores template fragments and clones on mount so cache eviction never detaches live open parent cards.
+- Hosts can set `metadataSelector` to include a separate published `dl` before the body. The sanitizer marks the rebuilt list with `data-preview-metadata` and applies the same allowlist, catalog checks and shared node budget to both sections. Only a separate `dl` is accepted. Within it, `dt` may preserve `data-property-kind` with the value `aliases`, `list` or `text` so hosts can render trusted icons even for empty lists. Metadata may use up to one third of the node budget; an incomplete list is omitted (`metadataOmitted: true`), leaving the entire budget for the body while `truncated` reflects only body truncation. The default preview extracts only the body.
 
 ## Force Graph Solver (`./graph`)
 

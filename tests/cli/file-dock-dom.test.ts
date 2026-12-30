@@ -1730,8 +1730,10 @@ describe("Workbench companion dock, pinned organizer, file tree, and file viewer
 
     const guideHost = document.createElement("div");
     const pickedGuideEntries: string[] = [];
+    const controls = document.createElement("button");
     const guide = mountCompanionGuide({
       container: guideHost,
+      controls,
       entries: [
         {
           id: "side-chat",
@@ -1765,6 +1767,9 @@ describe("Workbench companion dock, pinned organizer, file tree, and file viewer
     expect(guideBtns).toHaveLength(2);
     guideBtns[1]!.click();
     expect(pickedGuideEntries).toEqual(["files"]);
+    guide.setEntries([]);
+    expect(controls.parentElement).toBe(guide.root);
+    expect(controls.nextElementSibling?.className).toBe("aui-dock-guide__list");
     guide.destroy();
     dock.destroy();
     dockHost.remove();

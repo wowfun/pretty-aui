@@ -749,6 +749,7 @@ export interface MountCompanionGuideOptions {
   readonly entries: readonly CompanionGuideEntry[];
   readonly ariaLabel?: string;
   readonly heroIcon?: IconName;
+  readonly controls?: HTMLElement;
   readonly onSelect: (entryId: string) => void | Promise<void>;
   readonly onError?: (error: unknown) => void;
 }
@@ -785,7 +786,9 @@ export function mountCompanionGuide(
   const listEl = doc.createElement("div");
   listEl.className = "aui-dock-guide__list";
 
-  root.append(hero, listEl);
+  root.appendChild(hero);
+  if (options.controls) root.appendChild(options.controls);
+  root.appendChild(listEl);
   options.container.appendChild(root);
 
   const renderEntries = (entries: readonly CompanionGuideEntry[]) => {

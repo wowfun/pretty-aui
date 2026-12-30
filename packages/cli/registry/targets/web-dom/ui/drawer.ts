@@ -1,3 +1,4 @@
+import { getOverlayRoot, getOwnerDocument } from "@pretty-aui/core/dom";
 import {
   syncColorScheme,
   type ColorSchemeHandle,
@@ -18,6 +19,7 @@ export interface CreateDrawerOptions extends Omit<
   "drawer" | "backdrop"
 > {
   readonly doc?: Document;
+  readonly overlayParent?: ParentNode | null;
   readonly title?: string;
   readonly ariaLabel?: string;
   readonly theme?: ThemePreference;
@@ -41,7 +43,9 @@ export function mountDrawer(
 }
 
 export function createDrawer(options: CreateDrawerOptions = {}): MountedDrawer {
-  const doc = options.doc ?? document;
+  const anchor = options.triggers?.[0];
+  const doc = options.doc ?? getOwnerDocument(options.overlayParent ?? anchor);
+  const parent = getOverlayRoot(anchor ?? doc, options.overlayParent);
   const modal = options.modal ?? true;
 
   let backdrop: HTMLElement | null = null;
@@ -49,7 +53,7 @@ export function createDrawer(options: CreateDrawerOptions = {}): MountedDrawer {
     backdrop = doc.createElement("div");
     backdrop.className = "aui-root aui-drawer-backdrop";
     backdrop.hidden = true;
-    doc.body.appendChild(backdrop);
+    parent.appendChild(backdrop);
   }
 
   const drawer = doc.createElement("aside");
@@ -82,7 +86,7 @@ export function createDrawer(options: CreateDrawerOptions = {}): MountedDrawer {
   const body = doc.createElement("div");
   body.className = "aui-drawer__body";
   drawer.appendChild(body);
-  doc.body.appendChild(drawer);
+  parent.appendChild(drawer);
 
   const colorScheme = options.theme
     ? syncColorScheme({ root: drawer, theme: options.theme })

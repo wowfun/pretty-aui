@@ -322,6 +322,42 @@ describe("web-dom shortcut-settings recipe", () => {
     panel.destroy();
   });
 
+  it("keeps a recorder open for nested shadow controls only inside its panel", () => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    const panel = mountShortcutSettings({
+      container: host,
+      commands: sampleCommands(),
+      platform: "windows",
+    });
+    host
+      .querySelector<HTMLButtonElement>(
+        '[data-shortcut-row-trigger="open_settings"]',
+      )!
+      .click();
+    const editor = host.querySelector(
+      '[data-shortcut-editor="open_settings"]',
+    )!;
+    const wrapper = document.createElement("div");
+    editor.parentElement!.append(wrapper);
+    const button = document.createElement("button");
+    const icon = document.createElement("span");
+    button.append(icon);
+    wrapper.attachShadow({ mode: "open" }).append(button);
+    const press = () =>
+      icon.dispatchEvent(
+        new MouseEvent("pointerdown", { bubbles: true, composed: true }),
+      );
+    press();
+    expect(editor.isConnected).toBe(true);
+    document.body.append(wrapper);
+    press();
+    expect(editor.isConnected).toBe(false);
+    panel.destroy();
+    wrapper.remove();
+    host.remove();
+  });
+
   it("hides search bar when showSearch is false and omits Clear when allowClear is false", () => {
     const host = document.createElement("div");
     document.body.append(host);

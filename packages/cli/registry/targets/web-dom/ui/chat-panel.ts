@@ -16,7 +16,9 @@ import {
 } from "./model-picker.js";
 import {
   DisposeBag,
+  getActiveElementInScope,
   getOwnerDocument,
+  hasBlockingModal,
   reconcileChildren,
   trackInputModality,
   type Destroyable,
@@ -326,7 +328,7 @@ export function mountChatPanel(
   const bag = new DisposeBag();
   const labels = options.labels;
 
-  bag.add(trackInputModality(doc));
+  bag.add(trackInputModality(container));
 
   const createButton = (text: string, hidden = false) => {
     const button = createElement(doc, "button", "aui-btn", text);
@@ -813,12 +815,13 @@ export function mountChatPanel(
       return;
     }
 
+    const active = getActiveElementInScope(container);
     const focused =
       key === configSessionKey &&
-      (configHost.contains(doc.activeElement) ||
-        composerHeaderHost.contains(doc.activeElement) ||
-        modeHost.contains(doc.activeElement))
-        ? (doc.activeElement as HTMLElement)
+      (configHost.contains(active) ||
+        composerHeaderHost.contains(active) ||
+        modeHost.contains(active))
+        ? (active as HTMLElement)
         : null;
 
     if (configSessionKey !== key) resetConfigUi(key);
@@ -1132,7 +1135,11 @@ export function mountChatPanel(
     reconcileChildren(modeHost, fieldsByHost.get(modeHost)!);
     modelPicker.update(pickerFields, busy);
 
-    if (focused && focused.isConnected && doc.activeElement !== focused) {
+    if (
+      focused &&
+      focused.isConnected &&
+      getActiveElementInScope(container) !== focused
+    ) {
       focused.focus({ preventScroll: true });
     }
   };
@@ -2074,12 +2081,13 @@ export function mountChatPanel(
         }
         const button = mounted.processButton;
         const labelEl = mounted.processLabelEl!;
+        const active = getActiveElementInScope(container);
         const expanded =
           button.getAttribute("aria-expanded") === "true" ||
           controlled.some((node) => {
             const group = groupDoms.get(node.dataset["groupKey"] ?? "");
             return (
-              node.contains(doc.activeElement) ||
+              node.contains(active) ||
               (group?.userToggled && group.details.open)
             );
           });
@@ -2354,7 +2362,9 @@ export function mountChatPanel(
       session.activeTurnId,
     );
 
-    const hadFocusInInteractions = interactionsHost.contains(doc.activeElement);
+    const hadFocusInInteractions = interactionsHost.contains(
+      getActiveElementInScope(container),
+    );
     const seenInteractionIds = new Set<string>();
     const orderedInteractionNodes: HTMLElement[] = [];
     let newestInteraction: {
@@ -2444,10 +2454,10 @@ export function mountChatPanel(
     });
 
     const isPanelActiveForFocus = () => {
-      if (container.closest("[hidden]") || doc.querySelector("dialog[open]")) {
+      if (container.closest("[hidden]") || hasBlockingModal(container)) {
         return false;
       }
-      const active = doc.activeElement;
+      const active = getActiveElementInScope(container);
       return (
         !active ||
         active === doc.body ||
@@ -2484,7 +2494,8 @@ export function mountChatPanel(
     } else if (prevInteractionCount > 0 && seenInteractionIds.size === 0) {
       lastAnnouncedInteractionId = null;
       if (
-        (hadFocusInInteractions || doc.activeElement === doc.body) &&
+        (hadFocusInInteractions ||
+          getActiveElementInScope(container) === doc.body) &&
         isPanelActiveForFocus()
       ) {
         composer.textarea.focus();

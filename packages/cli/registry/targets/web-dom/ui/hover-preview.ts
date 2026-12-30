@@ -1,3 +1,4 @@
+import { getOverlayRoot } from "@pretty-aui/core/dom";
 import {
   createHoverPreviewController,
   type HoverPreviewController,
@@ -105,7 +106,7 @@ export function mountHoverPreviews(
       });
     }
     surface.dataset["open"] = "true";
-    (ctx.anchor.closest("dialog[open]") ?? doc.body).appendChild(surface);
+    getOverlayRoot(ctx.anchor).appendChild(surface);
 
     return {
       surface,

@@ -111,7 +111,7 @@ export function mountSessionCard(
   const bag = new DisposeBag();
   const labels = options.labels;
 
-  bag.add(trackInputModality(doc));
+  bag.add(trackInputModality(container));
 
   container.classList.add("aui-root", "aui-session");
   if (options.theme) container.dataset["auiTheme"] = options.theme;

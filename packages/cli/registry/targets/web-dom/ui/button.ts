@@ -2,8 +2,11 @@ import { writeClipboard } from "@pretty-aui/core/controls";
 
 function legacyDomCopy(text: string, doc: Document): boolean {
   if (!doc.body) return false;
-  const previousFocus =
-    doc.activeElement instanceof HTMLElement ? doc.activeElement : null;
+  let active: Element | null = doc.activeElement;
+  while (active?.shadowRoot?.activeElement) {
+    active = active.shadowRoot.activeElement;
+  }
+  const previousFocus = active instanceof HTMLElement ? active : null;
   const textarea = doc.createElement("textarea");
   textarea.value = text;
   textarea.setAttribute("readonly", "");

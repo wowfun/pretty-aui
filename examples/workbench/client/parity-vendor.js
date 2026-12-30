@@ -59,7 +59,7 @@ export function mountParityColumnVendor(columnEl) {
     const identitySlot = document.createElement("div");
     const historySlot = document.createElement("div");
     mountSessionOrganizer({
-      dialogHost: columnEl,
+      overlayParent: columnEl,
       identityHost: identitySlot,
       triggerHost: historySlot,
       initialData: {

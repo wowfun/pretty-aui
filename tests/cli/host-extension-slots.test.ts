@@ -15,6 +15,47 @@ import { mountSessionPanel } from "../../packages/cli/registry/targets/web-dom/u
 import { createToolCard } from "../../packages/cli/registry/targets/web-dom/ui/tool-card.js";
 
 describe("web-dom host extension slots, ProcessGroups, TrajectoryView & rich tool/takeover panels", () => {
+  it("keeps a shadow-hosted composer popup open on internal pointer and focus changes", async () => {
+    const store = createConversationStore();
+    store.createSession({ remoteSessionId: "popup" });
+    const host = document.body.appendChild(document.createElement("div"));
+    const shadow = host.attachShadow({ mode: "open" });
+    const container = shadow.appendChild(document.createElement("div"));
+    const panel = mountSessionPanel({
+      container,
+      store,
+      onSend() {},
+      references: () => [{ id: "a", label: "@abc", insertText: "@abc " }],
+    });
+    try {
+      panel.flushNow();
+      const input = container.querySelector("textarea")!;
+      input.focus();
+      input.value = "@a";
+      input.dispatchEvent(new Event("input"));
+      const popup = container.querySelector<HTMLElement>(
+        ".aui-composer__popup",
+      )!;
+      await vi.waitFor(() => expect(popup.hidden).toBe(false));
+      const option = popup.querySelector("button")!;
+      option.dispatchEvent(
+        new MouseEvent("pointerdown", { composed: true, bubbles: true }),
+      );
+      option.focus();
+      await Promise.resolve();
+      expect(shadow.activeElement).toBe(option);
+      expect(popup.hidden).toBe(false);
+      document.body.dispatchEvent(
+        new MouseEvent("pointerdown", { bubbles: true }),
+      );
+      expect(popup.hidden).toBe(true);
+    } finally {
+      panel.destroy();
+      store.destroy();
+      host.remove();
+    }
+  });
+
   it("mounts host extension slots, groups model choices by provider, awaits async onSetConfigOption, and completes / slash & @ reference triggers", async () => {
     const store = createConversationStore();
     const sk = store.createSession({

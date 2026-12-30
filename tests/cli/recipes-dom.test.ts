@@ -10,7 +10,11 @@ import {
 import { mountChoiceGrid } from "../../packages/cli/registry/targets/web-dom/ui/choice-grid.js";
 import { createMarkdownDomView } from "../../packages/cli/registry/targets/web-dom/ui/code-block.js";
 import { mountComposer } from "../../packages/cli/registry/targets/web-dom/ui/composer.js";
-import { createDialog } from "../../packages/cli/registry/targets/web-dom/ui/dialog.js";
+import {
+  createDialog,
+  createConfirmDialog,
+} from "../../packages/cli/registry/targets/web-dom/ui/dialog.js";
+import { createDrawer } from "../../packages/cli/registry/targets/web-dom/ui/drawer.js";
 import { createInteractionCard } from "../../packages/cli/registry/targets/web-dom/ui/interaction-card.js";
 import { formatSettledOutcome } from "../../packages/cli/registry/targets/web-dom/ui/interaction-outcome.js";
 import { createMenu } from "../../packages/cli/registry/targets/web-dom/ui/menu.js";
@@ -35,6 +39,84 @@ function deferredLoad() {
 }
 
 describe("Canonical UI recipes DOM behavior, accessibility & teardown invariants", () => {
+  it("keeps native dialogs out of outer <dialog> subtrees and re-parents them across shadow roots on open", async () => {
+    const outerDialog = document.body.appendChild(
+      document.createElement("dialog"),
+    );
+    const opener = outerDialog.appendChild(document.createElement("button"));
+    const childDialog = createDialog({
+      title: "Detail",
+      triggers: [opener],
+    });
+    const confirm = createConfirmDialog({
+      title: "Remove",
+      cancelValue: "cancel",
+      actions: [{ id: "cancel", label: "Cancel", isCancel: true }],
+    });
+    const shadowHost = document.body.appendChild(document.createElement("div"));
+    const shadow = shadowHost.attachShadow({ mode: "open" });
+    try {
+      childDialog.behavior.open(opener);
+      expect(childDialog.element.parentNode).toBe(document.body);
+      childDialog.behavior.close();
+
+      const response = confirm.prompt({ opener, message: "First" });
+      expect(confirm.element.parentNode).toBe(document.body);
+      outerDialog.remove();
+      expect(confirm.element.isConnected).toBe(true);
+      confirm.close();
+      expect(await response).toBe("cancel");
+
+      shadow.append(opener);
+      childDialog.behavior.open(opener);
+      expect(childDialog.element.parentNode).toBe(shadow);
+      childDialog.behavior.close();
+
+      const again = confirm.prompt({ opener, message: "Next" });
+      expect(confirm.element.parentNode).toBe(shadow);
+      expect(confirm.element.isConnected).toBe(true);
+      confirm.close();
+      expect(await again).toBe("cancel");
+    } finally {
+      childDialog.destroy();
+      confirm.destroy();
+      outerDialog.remove();
+      shadowHost.remove();
+    }
+  });
+
+  it("resolves menu, sheet backdrop and popover parents at open time", () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    const shadow = host.attachShadow({ mode: "open" });
+    const trigger = document.createElement("button");
+    const menu = createMenu({ trigger, items: [{ id: "x", label: "X" }] });
+    const other = document.createElement("button");
+    const pop = createPopover({ trigger: other, content: "Options" });
+    try {
+      shadow.append(trigger, other);
+      trigger.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+      );
+      expect(menu.menu.parentNode).toBe(shadow);
+      expect(
+        menu.menu.previousElementSibling?.classList.contains(
+          "aui-sheet-backdrop",
+        ),
+      ).toBe(true);
+      menu.behavior.close();
+      pop.behavior.open();
+      expect(pop.surface.parentNode).toBe(shadow);
+      pop.behavior.close();
+      host.append(other);
+      other.click();
+      expect(pop.surface.parentNode).toBe(document.body);
+    } finally {
+      pop.destroy();
+      menu.destroy();
+      host.remove();
+    }
+  });
+
   it("replaces graph mounts and restores host content after errors or truncation", () => {
     const container = document.createElement("div");
     container.innerHTML =
@@ -1086,6 +1168,49 @@ describe("Canonical UI recipes DOM behavior, accessibility & teardown invariants
     innerPop.destroy();
     dlg.destroy();
 
+    // 4b. Overlays stay inside a host shadow root instead of escaping to document.body.
+    const shadowHost = document.createElement("div");
+    document.body.appendChild(shadowHost);
+    const shadow = shadowHost.attachShadow({ mode: "open" });
+    const shadowTrigger = document.createElement("button");
+    shadow.appendChild(shadowTrigger);
+    const shadowMenu = createMenu({
+      trigger: shadowTrigger,
+      items: [{ id: "rename", label: "Rename" }],
+    });
+    const shadowPopover = createPopover({
+      trigger: shadowTrigger,
+      content: "Shadow help",
+    });
+    const shadowDialog = createDialog({
+      title: "Embedded settings",
+      overlayParent: shadow,
+    });
+    expect(shadowMenu.menu.getRootNode()).toBe(shadow);
+    expect(shadowPopover.surface.getRootNode()).toBe(shadow);
+    expect(shadowDialog.element.getRootNode()).toBe(shadow);
+    const drawer = createDrawer({ triggers: [shadowTrigger] });
+    expect(drawer.element.getRootNode()).toBe(shadow);
+    expect(drawer.backdrop?.getRootNode()).toBe(shadow);
+    drawer.destroy();
+    expect(shadow.querySelector('[role="menuitem"]')).toBeTruthy();
+    shadowMenu.destroy();
+    shadowPopover.destroy();
+    shadowDialog.destroy();
+    shadowHost.remove();
+
+    // 4c. An explicit overlayParent wins over the trigger's shadow root.
+    const overlayParent = document.createElement("div");
+    document.body.appendChild(overlayParent);
+    const explicitPopover = createPopover({
+      trigger: shadowTrigger,
+      content: "Hosted help",
+      overlayParent,
+    });
+    expect(explicitPopover.surface.parentElement).toBe(overlayParent);
+    explicitPopover.destroy();
+    overlayParent.remove();
+
     // 5. Single-choice grid puts tabIndex=0 on initial selected radio and updates selection on ArrowRight
     const gridHost = document.createElement("div");
     document.body.appendChild(gridHost);
@@ -1650,6 +1775,61 @@ describe("Canonical UI recipes DOM behavior, accessibility & teardown invariants
     } finally {
       panel.destroy();
       store.destroy();
+    }
+  });
+
+  it("suppresses chat-panel interaction auto-focus while a modal dialog is open in a sibling shadow root", () => {
+    const panelHostEl = document.body.appendChild(
+      document.createElement("div"),
+    );
+    const panelShadow = panelHostEl.attachShadow({ mode: "open" });
+    const container = panelShadow.appendChild(document.createElement("div"));
+
+    const modalHostEl = document.body.appendChild(
+      document.createElement("div"),
+    );
+    const modalShadow = modalHostEl.attachShadow({ mode: "open" });
+    const modalDialog = createDialog({
+      title: "Sibling Modal",
+      overlayParent: modalShadow,
+    });
+
+    const store = createConversationStore();
+    const sessionKey = store.createSession({
+      remoteSessionId: "s-modal",
+      select: true,
+    });
+    const panel = mountChatPanel({
+      container,
+      store,
+      onSend() {},
+    });
+    try {
+      modalDialog.behavior.open();
+      const closeBtn = modalDialog.element.querySelector("button")!;
+      expect(modalShadow.activeElement).toBe(closeBtn);
+
+      store.beginTurn({ sessionKey, turnId: "t-1", userText: "Ask" });
+      store.registerInteraction({
+        sessionKey,
+        interaction: {
+          id: "perm-1",
+          sessionId: "s-modal",
+          turnId: "t-1",
+          type: "permission",
+          title: "Run command",
+          options: [],
+        },
+      });
+      panel.flushNow();
+      expect(modalShadow.activeElement).toBe(closeBtn);
+      expect(panelShadow.activeElement).toBeNull();
+    } finally {
+      modalDialog.destroy();
+      panel.destroy();
+      store.destroy();
+      panelHostEl.remove();
+      modalHostEl.remove();
     }
   });
 
@@ -3918,5 +4098,48 @@ describe("Canonical UI recipes DOM behavior, accessibility & teardown invariants
     chatPanel.destroy();
     chatHost.remove();
     store.destroy();
+  });
+
+  it("auto-focuses a new chat interaction while focus is inside a host shadow root", () => {
+    const store = createConversationStore();
+    const key = store.createSession({ remoteSessionId: "s-shadow" });
+    store.setConnectionState({ phase: "connected" });
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const shadow = host.attachShadow({ mode: "open" });
+    const container = document.createElement("div");
+    shadow.appendChild(container);
+    const panel = mountChatPanel({ container, store, onSend() {} });
+    try {
+      panel.flushNow();
+      const composer = container.querySelector<HTMLTextAreaElement>(
+        ".aui-composer__textarea",
+      );
+      expect(composer).not.toBeNull();
+      composer!.focus();
+      expect(shadow.activeElement).toBe(composer);
+
+      store.beginTurn({ sessionKey: key, turnId: "t-shadow" });
+      store.registerInteraction({
+        sessionKey: key,
+        interaction: {
+          id: "int-shadow",
+          sessionId: "s-shadow",
+          turnId: "t-shadow",
+          type: "user_input",
+          title: "Choose a branch",
+          questions: [{ id: "branch", question: "Branch" }],
+        },
+      });
+      panel.flushNow();
+      const interaction =
+        container.querySelector<HTMLElement>(".aui-interaction");
+      expect(interaction).not.toBeNull();
+      expect(interaction!.contains(shadow.activeElement)).toBe(true);
+    } finally {
+      panel.destroy();
+      host.remove();
+      store.destroy();
+    }
   });
 });

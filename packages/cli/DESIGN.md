@@ -64,6 +64,8 @@ Chat panels and inline cards show **Load more** when the host supplies `onLoadMo
 
 ## Elevation & Depth
 
+Menus, popovers, drawers, dialogs, pickers, session organizers, file viewers and hover previews use the [core overlay and focus scope](../core/DESIGN.md#overlay-and-focus-scope). Supply `overlayParent` to choose an overlay's parent explicitly. Menus, popovers and native `<dialog>` recipes resolve their parent at open time from their trigger or opener (using the enclosing shadow root or document body for `<dialog>` surfaces so modals never nest inside another `<dialog>`). For an unanchored dialog in a shadow tree opened without an opener, pass its shadow root as `overlayParent`.
+
 ### `web-dom` `@layer` Cascade
 
 All `web-dom` stylesheets declare `@layer aui.tokens, aui.base, aui.components;` and load in deterministic cascade order:

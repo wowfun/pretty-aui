@@ -1,5 +1,6 @@
 import {
   DisposeBag,
+  getActiveElementInScope,
   getOwnerDocument,
   isComposingKeyEvent,
   type Destroyable,
@@ -618,7 +619,7 @@ export function mountCompanionDock(
     const entry = entries.get(tabId);
     if (!entry) return false;
     closeContextMenu();
-    const activeEl = doc.activeElement;
+    const activeEl = getActiveElementInScope(entry.chipEl);
     const heldFocus =
       activeEl !== null &&
       (entry.chipEl.contains(activeEl) || entry.panelEl.contains(activeEl));

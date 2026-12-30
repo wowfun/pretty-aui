@@ -1,5 +1,6 @@
 import {
   DisposeBag,
+  getActiveElementInScope,
   getOwnerDocument,
   getOwnerWindow,
   isComposingKeyEvent,
@@ -766,7 +767,9 @@ export function mountFileViewer(
       );
       return;
     }
-    const restoreFocus = pathControl.contains(doc.activeElement);
+    const restoreFocus = pathControl.contains(
+      getActiveElementInScope(pathControl),
+    );
     closePicker();
     pathControl.title = relativePath;
     const segments = relativePath.split(/[\\/]/).filter(Boolean);
@@ -2117,7 +2120,9 @@ export function mountFileViewer(
 
     const choice = await confirmDialog.prompt({
       message,
-      opener: doc.activeElement as HTMLElement | null,
+      opener:
+        (getActiveElementInScope(modeToggleBtn) as HTMLElement | null) ??
+        modeToggleBtn,
       hiddenActions: reason === "conflict-reload" ? ["save"] : [],
     });
     if (choice === "discard") {

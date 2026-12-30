@@ -1,6 +1,8 @@
 import {
   createDisposeBag,
+  getActiveElementInScope,
   isComposingKeyEvent,
+  isHtmlElement,
   observeElementHeight,
   reconcileChildren,
   trackInputModality,
@@ -191,7 +193,7 @@ export function mountShortcutSettings(
   const labels = options.labels ?? {};
   const groupLabels = options.groupLabels ?? {};
 
-  bag.add(trackInputModality(doc));
+  bag.add(trackInputModality(container));
 
   let commands: readonly ShortcutCommandSpec[] = [...options.commands];
   let commandsVersion = 0;
@@ -376,15 +378,17 @@ export function mountShortcutSettings(
     if (outsideClickCleanup) return;
     const onDocPointerDown = (ev: PointerEvent): void => {
       if (editingId === null || busy) return;
-      const target = ev.target;
-      if (
-        target instanceof Element &&
-        panel.contains(target) &&
-        target.closest(
-          'button, input, select, textarea, label, a, [contenteditable="true"], [data-shortcut-editor]',
-        ) !== null
-      ) {
-        return;
+      const path = ev.composedPath();
+      const boundary = path.indexOf(panel);
+      for (let i = 0; i < boundary; i++) {
+        const node = path[i];
+        if (
+          isHtmlElement(node) &&
+          node.matches(
+            'button, input, select, textarea, label, a, [contenteditable="true"], [data-shortcut-editor]',
+          )
+        )
+          return;
       }
       handleCloseEditor(false);
     };
@@ -452,10 +456,11 @@ export function mountShortcutSettings(
   };
 
   const markControlsBusyInPlace = (): void => {
+    const active = getActiveElementInScope(groupsHost);
     for (const btn of groupsHost.querySelectorAll<HTMLButtonElement>(
       "button",
     )) {
-      if (doc.activeElement === btn) {
+      if (active === btn) {
         btn.setAttribute("aria-disabled", "true");
         btn.setAttribute("aria-busy", "true");
       } else {

@@ -3,6 +3,7 @@ import {
   type DialogBehaviorHandle,
   type NativeDialogBehaviorOptions,
 } from "@pretty-aui/core/native-dialog";
+import { getDialogRoot, getOwnerDocument } from "@pretty-aui/core/dom";
 
 export interface DialogLabels {
   readonly close?: string;
@@ -17,6 +18,8 @@ export interface CreateDialogOptions extends Omit<
   readonly ariaLabel?: string;
   readonly labels?: DialogLabels;
   readonly className?: string;
+  /** Explicit parent for the `<dialog>`; defaults to the opener's shadow root or document body. */
+  readonly overlayParent?: ParentNode | null;
 }
 
 export interface MountedDialog {
@@ -35,7 +38,8 @@ export interface ConfirmDialogAction {
 
 export interface CreateConfirmDialogOptions {
   readonly doc?: Document;
-  readonly host?: HTMLElement;
+  /** Explicit parent for the reusable `<dialog>`; otherwise re-parents to each prompt opener's shadow root or document body before opening. */
+  readonly overlayParent?: ParentNode | null;
   readonly title: string;
   readonly dialogClassName?: string;
   readonly textClassName?: string;
@@ -101,10 +105,11 @@ export function mountDialog(
 
 export function createDialog(options: CreateDialogOptions = {}): MountedDialog {
   const {
-    doc = document,
+    doc = getOwnerDocument(options.overlayParent ?? options.triggers?.[0]),
     title,
     labels,
     className,
+    overlayParent,
     closeButtons: explicitCloseButtons = [],
     ...rest
   } = options;
@@ -129,9 +134,17 @@ export function createDialog(options: CreateDialogOptions = {}): MountedDialog {
   }
   const body = createElement(doc, "div", "aui-dialog__body");
   dialog.append(body);
-  doc.body.append(dialog);
+  const resolveMountHost = (opener?: HTMLElement | null) =>
+    getDialogRoot(
+      opener?.isConnected
+        ? opener
+        : (options.triggers?.find((t) => t.isConnected) ?? doc),
+      overlayParent,
+    );
+  resolveMountHost().appendChild(dialog);
   const behavior = mountDialog(dialog, {
     ...rest,
+    resolveMountHost,
     contentHost: body,
     closeButtons,
   });
@@ -149,7 +162,7 @@ export function createDialog(options: CreateDialogOptions = {}): MountedDialog {
 export function createConfirmDialog(
   options: CreateConfirmDialogOptions,
 ): MountedConfirmDialog {
-  const doc = options.doc ?? document;
+  const doc = options.doc ?? getOwnerDocument(options.overlayParent);
   const dialog = createElement(
     doc,
     "dialog",
@@ -221,9 +234,12 @@ export function createConfirmDialog(
 
   body.append(messageEl, actionsEl);
   dialog.append(header, body);
-  (options.host ?? doc.body).appendChild(dialog);
+  const resolveMountHost = (opener?: HTMLElement | null) =>
+    getDialogRoot(opener?.isConnected ? opener : doc, options.overlayParent);
+  resolveMountHost().appendChild(dialog);
 
   const behavior = mountDialog(dialog, {
+    resolveMountHost,
     contentHost: body,
     closeButtons,
     closeOnBackdrop: true,
@@ -249,6 +265,7 @@ export function createConfirmDialog(
       if (behavior.isOpen) {
         behavior.close("programmatic");
       }
+      const opener = params.opener?.isConnected ? params.opener : null;
       if (params.title !== undefined) {
         titleEl.textContent = params.title;
       }
@@ -261,7 +278,7 @@ export function createConfirmDialog(
       }
       return new Promise<string>((resolve) => {
         pendingResolve = resolve;
-        behavior.open(params.opener ?? null);
+        behavior.open(opener);
       });
     },
     close(reason = "programmatic") {

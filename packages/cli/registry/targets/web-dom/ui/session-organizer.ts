@@ -1,5 +1,7 @@
 import {
   DisposeBag,
+  getActiveElementInScope,
+  getDialogRoot,
   getOwnerDocument,
   getOwnerWindow,
   isComposingKeyEvent,
@@ -237,7 +239,7 @@ export interface MountSessionOrganizerOptions {
   readonly layout?: "dialog" | "tree";
   readonly treeHost?: HTMLElement | null;
   readonly initialGroupWatermark?: number;
-  readonly dialogHost?: HTMLElement;
+  readonly overlayParent?: ParentNode | null;
   readonly identityHost: HTMLElement;
   readonly triggerHost?: HTMLElement | null;
   readonly initialData?: SessionOrganizerData;
@@ -659,7 +661,14 @@ export function mountSessionOrganizer(
     dialogImport.detailsEl,
   );
   dialog.append(header, body);
-  const hostRoot = options.dialogHost ?? doc.body;
+  const defaultAnchor = () =>
+    options.triggerHost ?? options.treeHost ?? options.identityHost;
+  const resolveMountHost = (opener?: HTMLElement | null) =>
+    getDialogRoot(
+      opener?.isConnected ? opener : defaultAnchor(),
+      options.overlayParent,
+    );
+  const hostRoot = resolveMountHost();
   const liveStatusEl = createElement(doc, "span", "aui-sr-only");
   liveStatusEl.setAttribute("role", "status");
   liveStatusEl.setAttribute("aria-live", "polite");
@@ -881,8 +890,7 @@ export function mountSessionOrganizer(
       if (
         !treeSearchExpanded ||
         searchDraft.trim().length > 0 ||
-        !(event.target instanceof Node) ||
-        treeHeader?.contains(event.target)
+        (treeHeader !== null && event.composedPath().includes(treeHeader))
       ) {
         return;
       }
@@ -961,7 +969,8 @@ export function mountSessionOrganizer(
       ).filter((el) => !el.disabled && !el.closest("[hidden]"));
       if (navStops.length === 0) return;
 
-      const curIdx = navStops.indexOf(doc.activeElement as HTMLButtonElement);
+      const activeInTree = getActiveElementInScope(treeScrollEl);
+      const curIdx = navStops.indexOf(activeInTree as HTMLButtonElement);
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
         const nextIdx =
@@ -982,7 +991,7 @@ export function mountSessionOrganizer(
         return;
       }
       const activeToggle = (
-        doc.activeElement as HTMLElement | null
+        activeInTree as HTMLElement | null
       )?.closest<HTMLButtonElement>(".aui-organizer__group-toggle");
       if (activeToggle) {
         const groupKey = activeToggle.dataset["groupKey"];
@@ -1068,6 +1077,7 @@ export function mountSessionOrganizer(
   };
 
   const dialogBehavior = mountDialog(dialog, {
+    resolveMountHost,
     contentHost: body,
     triggers: [trigger],
     closeButtons: [closeBtn],
@@ -1125,7 +1135,9 @@ export function mountSessionOrganizer(
     if (!confirmDialog) {
       confirmDialog = createConfirmDialog({
         doc,
-        host: options.dialogHost ?? doc.body,
+        ...(options.overlayParent
+          ? { overlayParent: options.overlayParent }
+          : {}),
         title: labels?.deleteSession ?? "Delete session",
         dialogClassName: "aui-organizer-confirm",
         textClassName: "aui-organizer__confirm-text",
@@ -1563,10 +1575,11 @@ export function mountSessionOrganizer(
     state.loadingMore = loadingMoreNative;
     state.importingKey = importingNativeKey;
 
+    const activeInNative = getActiveElementInScope(targetListEl);
     const focusedNativeKey =
-      targetListEl.contains(doc.activeElement) &&
-      doc.activeElement instanceof HTMLElement
-        ? (doc.activeElement.closest<HTMLElement>("[data-native-key]")?.dataset[
+      targetListEl.contains(activeInNative) &&
+      activeInNative instanceof HTMLElement
+        ? (activeInNative.closest<HTMLElement>("[data-native-key]")?.dataset[
             "nativeKey"
           ] ?? null)
         : null;
@@ -1787,7 +1800,7 @@ export function mountSessionOrganizer(
       if (
         targetRow &&
         !targetRow.importBtn.disabled &&
-        doc.activeElement !== targetRow.importBtn
+        getActiveElementInScope(targetListEl) !== targetRow.importBtn
       ) {
         targetRow.importBtn.focus({ preventScroll: true });
       }
@@ -1824,7 +1837,7 @@ export function mountSessionOrganizer(
     hostEl: HTMLElement,
   ): PreservedSurfaceFocus | null => {
     if (activeRenameRowId !== null) return null;
-    const active = doc.activeElement;
+    const active = getActiveElementInScope(hostEl);
     if (!(active instanceof HTMLElement) || !hostEl.contains(active)) {
       return null;
     }
@@ -1886,7 +1899,7 @@ export function mountSessionOrganizer(
       if (
         chipBtn &&
         hostEl.contains(chipBtn) &&
-        doc.activeElement !== chipBtn
+        getActiveElementInScope(hostEl) !== chipBtn
       ) {
         chipBtn.focus({ preventScroll: true });
       }
@@ -1981,7 +1994,7 @@ export function mountSessionOrganizer(
     return {
       start: activeInput.selectionStart,
       end: activeInput.selectionEnd,
-      hadFocus: doc.activeElement === activeInput,
+      hadFocus: getActiveElementInScope(hostEl) === activeInput,
     };
   };
 
@@ -3977,7 +3990,8 @@ export function mountSessionOrganizer(
       data = nextData;
       if (
         nextData.searchQuery !== undefined &&
-        (!treeSearchInput || doc.activeElement !== treeSearchInput)
+        (!treeSearchInput ||
+          getActiveElementInScope(treeSearchInput) !== treeSearchInput)
       ) {
         searchDraft = nextData.searchQuery;
         if (treeSearchInput) {

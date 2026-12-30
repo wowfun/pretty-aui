@@ -175,7 +175,7 @@ export function mountSearchPanel(
   const clearButtonDismisses = options.clearButtonDismisses ?? true;
   const labels = options.labels ?? {};
 
-  bag.add(trackInputModality(doc));
+  bag.add(trackInputModality(container));
 
   let allItems: readonly SearchPanelItem[] = options.items ?? [];
   let matches: SearchPanelMatch[] = [];

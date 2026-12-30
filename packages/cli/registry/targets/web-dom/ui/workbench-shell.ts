@@ -1,5 +1,6 @@
 import {
   DisposeBag,
+  getActiveElementInScope,
   getOwnerDocument,
   getOwnerWindow,
   isComposingKeyEvent,
@@ -315,7 +316,7 @@ export function mountWorkbenchShell(
       return false;
     };
 
-    const activeEl = doc.activeElement;
+    const activeEl = getActiveElementInScope(sidebarEl);
     const focusWasInSidebar =
       !sidebarEl.hidden &&
       !effectiveSidebarOpen &&

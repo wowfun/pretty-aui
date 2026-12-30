@@ -1,5 +1,6 @@
 import {
   DisposeBag,
+  getActiveElementInScope,
   getOwnerDocument,
   setCssVar,
   type Destroyable,
@@ -81,12 +82,12 @@ export function mountTurnNavigator(
 
   const hidePreviewIfOwned = (turnId: string) => {
     if (previewOwnerKey !== turnId) return;
-    const focusedTick = [...tickByKey.values()].find(
-      (t) => t.btn === doc.activeElement,
-    );
-    if (focusedTick && focusedTick.turnId !== turnId) {
-      showPreview(focusedTick);
-      return;
+    const active = getActiveElementInScope(track);
+    for (const tick of tickByKey.values()) {
+      if (tick.btn === active && tick.turnId !== turnId) {
+        showPreview(tick);
+        return;
+      }
     }
     if (hoveredKey && hoveredKey !== turnId) {
       const hoveredTick = tickByKey.get(hoveredKey);
@@ -324,7 +325,7 @@ export function mountTurnNavigator(
         });
         btn.addEventListener("pointerleave", () => {
           if (hoveredKey === created.turnId) hoveredKey = null;
-          if (doc.activeElement !== btn) {
+          if (getActiveElementInScope(track) !== btn) {
             hidePreviewIfOwned(created.turnId);
           }
         });
@@ -410,9 +411,10 @@ export function mountTurnNavigator(
     }
 
     let focusedKey: string | null = null;
-    if (track.contains(doc.activeElement)) {
+    const active = getActiveElementInScope(track);
+    if (track.contains(active)) {
       for (const entry of tickByKey.values()) {
-        if (entry.btn === doc.activeElement) {
+        if (entry.btn === active) {
           focusedKey = entry.turnId;
           break;
         }

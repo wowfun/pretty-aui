@@ -33,7 +33,8 @@
 
   :root:not([data-aui-modality="pointer"])
     .aui-search-panel__header:focus-within,
-  :root[data-aui-modality="keyboard"] .aui-search-panel__header:focus-within {
+  :host(:not([data-aui-modality="pointer"]))
+    .aui-search-panel__header:focus-within {
     border-block-end-color: var(--aui-focus-ring);
   }
 

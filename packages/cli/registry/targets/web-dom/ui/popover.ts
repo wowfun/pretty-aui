@@ -1,4 +1,4 @@
-import { getOwnerDocument } from "@pretty-aui/core/dom";
+import { getOwnerDocument, getOverlayRoot } from "@pretty-aui/core/dom";
 import {
   bindPopoverBehavior,
   type PopoverBehaviorHandle,
@@ -14,9 +14,11 @@ export function mountPopover(
 
 export interface CreatePopoverOptions extends Omit<
   PopoverBehaviorOptions,
-  "surface"
+  "surface" | "resolveMountHost"
 > {
   readonly content?: Node | string;
+  /** Parent that owns the overlay surface; defaults to the trigger's dialog, shadow root, or document body. */
+  readonly overlayParent?: ParentNode | null;
 }
 
 export interface MountedPopover {
@@ -33,10 +35,14 @@ export function createPopover(options: CreatePopoverOptions): MountedPopover {
   if (typeof options.content === "string")
     surface.textContent = options.content;
   else if (options.content) surface.appendChild(options.content);
-  const mountHost = options.trigger.closest("dialog") ?? doc.body;
-  mountHost.appendChild(surface);
-
-  const behavior = bindPopoverBehavior({ ...options, surface });
+  const resolveMountHost = () =>
+    getOverlayRoot(options.trigger, options.overlayParent);
+  resolveMountHost().appendChild(surface);
+  const behavior = bindPopoverBehavior({
+    ...options,
+    surface,
+    resolveMountHost,
+  });
   return {
     surface,
     behavior,

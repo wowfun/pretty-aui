@@ -720,7 +720,7 @@ describe("Upstream workbench-shell, workspace/directory pickers, settings-dialog
     const organizer = mountSessionOrganizer({
       layout: "tree",
       treeHost,
-      dialogHost: host,
+      overlayParent: host,
       identityHost,
       initialData: {
         activeId: "s-1",
@@ -1422,6 +1422,53 @@ describe("Upstream workbench-shell, workspace/directory pickers, settings-dialog
     modelHost.remove();
   });
 
+  it("keeps the shadow-hosted model search and its selection on catalog refresh", () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    const shadow = host.attachShadow({ mode: "open" });
+    const picker = mountModelPicker(document, undefined, async () => true);
+    shadow.append(picker.element);
+    const refresh = (count: number) =>
+      picker.update(
+        [
+          {
+            label: "Model",
+            value: "m0",
+            isModel: true,
+            config: {
+              id: "model",
+              type: "select",
+              name: "Model",
+              currentValue: "m0",
+              options: Array.from({ length: count }, (_, i) => ({
+                id: "m" + i,
+                name: "Model " + i,
+              })),
+            },
+          },
+        ],
+        false,
+      );
+    try {
+      refresh(12);
+      picker.element.querySelector("button")!.click();
+      picker.element
+        .querySelector<HTMLButtonElement>('[data-field="model"]')!
+        .click();
+      const search =
+        picker.element.querySelector<HTMLInputElement>(".aui-picker-search")!;
+      search.focus();
+      search.value = "model";
+      search.dispatchEvent(new Event("input"));
+      search.setSelectionRange(1, 4);
+      refresh(14);
+      expect(shadow.activeElement).toBe(search);
+      expect([search.selectionStart, search.selectionEnd]).toEqual([1, 4]);
+    } finally {
+      picker.destroy();
+      host.remove();
+    }
+  });
+
   it("lazily requests models on open when unpopulated and reconciles fetched models into the open picker in place", async () => {
     const modelHost = document.body.appendChild(document.createElement("div"));
     let resolveLoad!: () => void;
@@ -1785,7 +1832,7 @@ describe("Upstream workbench-shell, workspace/directory pickers, settings-dialog
     const organizer = mountSessionOrganizer({
       layout: "tree",
       treeHost,
-      dialogHost: host,
+      overlayParent: host,
       identityHost,
       initialData: {
         activeId: "s-del",
@@ -2362,6 +2409,190 @@ describe("Upstream workbench-shell, workspace/directory pickers, settings-dialog
       expect(pickedPaths).toEqual(["/work/third/.config"]);
     } finally {
       picker.destroy();
+    }
+  });
+
+  it("supports shadow-hosted session-organizer keyboard and search interactions", () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    const shadow = host.attachShadow({ mode: "open" });
+    const treeHost = shadow.appendChild(document.createElement("div"));
+    const identityHost = shadow.appendChild(document.createElement("div"));
+    const organizer = mountSessionOrganizer({
+      layout: "tree",
+      treeHost,
+      identityHost,
+      hideTrigger: true,
+      onSelect() {},
+      onSearchChange() {},
+      initialData: {
+        activeId: "s-1",
+        rows: [],
+        groups: [
+          {
+            key: "/work/a",
+            label: "a",
+            fullPath: "/work/a",
+            rows: [
+              { id: "s-1", title: "First" },
+              { id: "s-2", title: "Second" },
+            ],
+          },
+        ],
+      },
+    });
+
+    try {
+      // Organizer dialog stayed inside shadow root even without explicit overlayParent
+      expect(shadow.querySelector("dialog.aui-organizer")).not.toBeNull();
+
+      // Tree search stays expanded when clicking inside treeHeader inside shadow root, and update() preserves focused input
+      const searchToggle = treeHost.querySelector<HTMLButtonElement>(
+        '[data-tree-action="search"]',
+      )!;
+      searchToggle.click();
+      const searchInput = treeHost.querySelector<HTMLInputElement>(
+        ".aui-organizer-tree__search",
+      )!;
+      searchInput.focus();
+      searchInput.dispatchEvent(
+        new MouseEvent("pointerdown", { bubbles: true, composed: true }),
+      );
+      expect(
+        treeHost
+          .querySelector(".aui-organizer-tree__header")
+          ?.getAttribute("data-search-open"),
+      ).toBe("true");
+      searchInput.value = "draft";
+      organizer.update({
+        activeId: "s-1",
+        rows: [],
+        searchQuery: "",
+        groups: [
+          {
+            key: "/work/a",
+            label: "a",
+            fullPath: "/work/a",
+            rows: [
+              { id: "s-1", title: "First" },
+              { id: "s-2", title: "Second" },
+            ],
+          },
+        ],
+      });
+      expect(searchInput.value).toBe("draft");
+
+      // ArrowDown / ArrowLeft traverse and collapse groups inside shadow root
+      const groupToggle = treeHost.querySelector<HTMLButtonElement>(
+        ".aui-organizer__group-toggle",
+      )!;
+      groupToggle.focus();
+      expect(shadow.activeElement).toBe(groupToggle);
+      groupToggle.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "ArrowDown",
+          bubbles: true,
+          composed: true,
+        }),
+      );
+      expect(
+        (shadow.activeElement as HTMLElement | null)?.classList.contains(
+          "aui-organizer__row-select",
+        ),
+      ).toBe(true);
+
+      groupToggle.focus();
+      groupToggle.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "ArrowLeft",
+          bubbles: true,
+          composed: true,
+        }),
+      );
+      expect(groupToggle.getAttribute("aria-expanded")).toBe("false");
+    } finally {
+      organizer.destroy();
+      host.remove();
+    }
+  });
+
+  it("recovers focus to the primary pane when collapsing a focused sidebar inside a shadow root", () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    const shadow = host.attachShadow({ mode: "open" });
+    const shellHost = shadow.appendChild(document.createElement("div"));
+    const shell = mountWorkbenchShell({
+      container: shellHost,
+      initialWidthPx: 1280,
+    });
+    const sideBtn = shell.sidebarBodyHost.appendChild(
+      document.createElement("button"),
+    );
+    const primaryBtn = shell.primaryHost.appendChild(
+      document.createElement("button"),
+    );
+    try {
+      sideBtn.focus();
+      expect(shadow.activeElement).toBe(sideBtn);
+      shell.setSidebarOpen(false);
+      expect(shadow.activeElement).toBe(primaryBtn);
+    } finally {
+      shell.destroy();
+      host.remove();
+    }
+  });
+
+  it("re-parents delayed workspace-picker, directory-picker, and settings-dialog overlays into a shadow root on open", () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    const shadow = host.attachShadow({ mode: "open" });
+    const shadowSlot = shadow.appendChild(document.createElement("div"));
+    const opener = shadowSlot.appendChild(document.createElement("button"));
+
+    const detachedPicker = mountWorkspacePicker({
+      items: [
+        { id: "1", path: "/work/a" },
+        { id: "2", path: "/work/b" },
+      ],
+      selectedPath: "/work/a",
+      onSelect() {},
+    });
+    const dirPicker = mountDirectoryPicker({
+      listDirectory: async () => ({
+        currentPath: "/work",
+        breadcrumbs: [{ label: "work", path: "/work" }],
+        entries: [],
+      }),
+      onPick() {},
+    });
+    const settings = mountSettingsDialog({
+      onChangeScope() {},
+      onChangeGeneral() {},
+    });
+
+    try {
+      expect(
+        document.body.querySelector(".aui-workspace-picker__popover"),
+      ).not.toBeNull();
+      shadowSlot.appendChild(detachedPicker.element);
+      detachedPicker.trigger.click();
+      expect(
+        shadow.querySelector(".aui-workspace-picker__popover"),
+      ).not.toBeNull();
+      expect(
+        document.body.querySelector(".aui-workspace-picker__popover"),
+      ).toBeNull();
+      detachedPicker.close();
+
+      dirPicker.open("/work", opener);
+      expect(shadow.contains(dirPicker.dialog)).toBe(true);
+      dirPicker.close();
+
+      settings.open("general", opener);
+      expect(shadow.contains(settings.dialog)).toBe(true);
+      settings.close();
+    } finally {
+      detachedPicker.destroy();
+      dirPicker.destroy();
+      settings.destroy();
+      host.remove();
     }
   });
 });

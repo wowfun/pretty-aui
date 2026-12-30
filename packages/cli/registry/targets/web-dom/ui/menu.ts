@@ -1,4 +1,4 @@
-import { getOwnerDocument } from "@pretty-aui/core/dom";
+import { getOwnerDocument, getOverlayRoot } from "@pretty-aui/core/dom";
 import {
   bindMenuBehavior,
   type MenuBehaviorHandle,
@@ -35,7 +35,7 @@ export function mountMenu(options: MenuBehaviorOptions): MenuBehaviorHandle {
   if (options.menu.parentNode) {
     options.menu.before(backdrop);
   } else {
-    (options.trigger.closest("dialog") ?? doc.body).appendChild(backdrop);
+    getOverlayRoot(options.trigger).appendChild(backdrop);
   }
   const behavior = bindMenuBehavior({ ...options, backdrop });
   return {
@@ -54,10 +54,12 @@ export function mountMenu(options: MenuBehaviorOptions): MenuBehaviorHandle {
 
 export interface CreateMenuOptions extends Omit<
   MenuBehaviorOptions,
-  "menu" | "onSelect"
+  "menu" | "onSelect" | "resolveMountHost"
 > {
   readonly items: readonly MenuEntryDescriptor[];
   readonly onAction?: (id: string, element: HTMLElement) => void;
+  /** Parent that owns the menu surface; defaults to the trigger's dialog, shadow root, or document body. */
+  readonly overlayParent?: ParentNode | null;
 }
 
 export interface MountedMenu {
@@ -127,11 +129,13 @@ export function createMenu(options: CreateMenuOptions): MountedMenu {
     menu.appendChild(btn);
   }
 
-  const mountHost = options.trigger.closest("dialog") ?? doc.body;
-  mountHost.appendChild(menu);
+  const resolveMountHost = () =>
+    getOverlayRoot(options.trigger, options.overlayParent);
+  resolveMountHost().appendChild(menu);
   const behavior = mountMenu({
     ...options,
     menu,
+    resolveMountHost,
     onSelect: (el) => {
       const id = el.dataset["menuId"];
       if (id) options.onAction?.(id, el);

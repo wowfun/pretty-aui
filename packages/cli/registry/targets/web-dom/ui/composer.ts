@@ -1,5 +1,6 @@
 import {
   DisposeBag,
+  getActiveElementInScope,
   getOwnerDocument,
   getOwnerWindow,
   isComposingKeyEvent,
@@ -1389,10 +1390,8 @@ export function mountComposer(options: MountComposerOptions): MountedComposer {
   bag.listen(textarea, "blur", () => {
     queueMicrotask(() => {
       if (bag.isDestroyed) return;
-      if (
-        doc.activeElement !== textarea &&
-        !popup.contains(doc.activeElement)
-      ) {
+      const active = getActiveElementInScope(textarea);
+      if (active !== textarea && !popup.contains(active)) {
         closePopup();
       }
     });
@@ -1400,8 +1399,8 @@ export function mountComposer(options: MountComposerOptions): MountedComposer {
 
   bag.listen(doc, "pointerdown", (ev: PointerEvent) => {
     if (popup.hidden) return;
-    const target = ev.target instanceof Node ? ev.target : null;
-    if (!target || (!popup.contains(target) && target !== textarea)) {
+    const path = ev.composedPath();
+    if (!path.includes(popup) && !path.includes(textarea)) {
       closePopup();
     }
   });
@@ -1449,7 +1448,7 @@ export function mountComposer(options: MountComposerOptions): MountedComposer {
       return;
     }
     ev.preventDefault();
-    if (doc.activeElement !== textarea) {
+    if (getActiveElementInScope(textarea) !== textarea) {
       textarea.focus({ preventScroll: true });
     }
   });
@@ -1568,7 +1567,7 @@ export function mountComposer(options: MountComposerOptions): MountedComposer {
   });
 
   bag.listen(sendBtn, "mousedown", (ev: MouseEvent) => {
-    if (ev.button === 0 && doc.activeElement === textarea) {
+    if (ev.button === 0 && getActiveElementInScope(textarea) === textarea) {
       ev.preventDefault();
     }
   });

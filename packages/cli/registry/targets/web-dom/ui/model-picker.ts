@@ -1,4 +1,7 @@
-import { isComposingKeyEvent } from "@pretty-aui/core/dom";
+import {
+  getActiveElementInScope,
+  isComposingKeyEvent,
+} from "@pretty-aui/core/dom";
 import { bindPopoverBehavior } from "@pretty-aui/core/overlays";
 import {
   groupSessionConfigModels,
@@ -202,12 +205,13 @@ export function mountModelPicker(
   }
   function showPane(focusId?: string) {
     const field = fields.find((item) => item.config.id === currentId);
+    const active = getActiveElementInScope(panel);
     const prevSearch =
-      doc.activeElement instanceof
+      active instanceof
         (doc.defaultView?.HTMLInputElement ?? HTMLInputElement) &&
-      panel.contains(doc.activeElement) &&
-      doc.activeElement.classList.contains("aui-picker-search")
-        ? doc.activeElement
+      panel.contains(active) &&
+      active.classList.contains("aui-picker-search")
+        ? active
         : undefined;
     const prevSelStart = prevSearch?.selectionStart ?? null;
     const prevSelEnd = prevSearch?.selectionEnd ?? null;
@@ -413,7 +417,7 @@ export function mountModelPicker(
       list.querySelector<HTMLElement>('[aria-selected="true"]') ??
       rows[0] ??
       back;
-    if (doc.activeElement !== focusTarget) {
+    if (getActiveElementInScope(panel) !== focusTarget) {
       focusTarget.focus({ preventScroll: true });
     }
     if (
@@ -489,7 +493,9 @@ export function mountModelPicker(
       ),
     );
     if (!choices.length) return;
-    const index = choices.indexOf(doc.activeElement as HTMLButtonElement);
+    const index = choices.indexOf(
+      getActiveElementInScope(panel) as HTMLButtonElement,
+    );
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       const next =
@@ -564,7 +570,7 @@ export function mountModelPicker(
       panel.setAttribute("aria-busy", String(busy || loading));
       if (overlay.isOpen) {
         if (!sameCatalog) {
-          const active = doc.activeElement as HTMLElement | null;
+          const active = getActiveElementInScope(panel) as HTMLElement | null;
           showPane(active?.dataset["value"] ?? active?.dataset["field"]);
         } else if (!sameValues || !sameBusy) {
           syncOpenPaneInPlace();

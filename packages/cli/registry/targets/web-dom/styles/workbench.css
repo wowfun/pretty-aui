@@ -242,7 +242,7 @@
     .aui-organizer-tree__search-box:has(
       .aui-organizer-tree__search:focus-visible
     ),
-  :root[data-aui-modality="keyboard"]
+  :host(:not([data-aui-modality="pointer"]))
     .aui-organizer-tree__search-box:has(
       .aui-organizer-tree__search:focus-visible
     ) {

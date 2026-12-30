@@ -1,5 +1,6 @@
 import {
   DisposeBag,
+  getDialogRoot,
   getOwnerDocument,
   isComposingKeyEvent,
   type Destroyable,
@@ -107,7 +108,7 @@ export interface SettingsDialogLabels {
 
 export interface MountSettingsDialogOptions {
   readonly doc?: Document;
-  readonly dialogHost?: HTMLElement;
+  readonly overlayParent?: ParentNode | null;
   readonly initialSection?: SettingsSectionId;
   readonly initialData?: SettingsDialogData;
   readonly labels?: SettingsDialogLabels;
@@ -268,7 +269,9 @@ export function mountSettingsDialog(
 ): MountedSettingsDialog {
   const doc =
     options.doc ??
-    (options.dialogHost ? getOwnerDocument(options.dialogHost) : document);
+    (options.overlayParent
+      ? getOwnerDocument(options.overlayParent)
+      : document);
   const bag = new DisposeBag();
   const labels = options.labels;
 
@@ -771,7 +774,9 @@ export function mountSettingsDialog(
   contentColumn.append(generalPane, agentPane);
   body.append(navRail, contentColumn);
   dialog.append(header, body);
-  (options.dialogHost ?? doc.body).appendChild(dialog);
+  const resolveMountHost = (opener?: HTMLElement | null) =>
+    getDialogRoot(opener?.isConnected ? opener : doc, options.overlayParent);
+  resolveMountHost().appendChild(dialog);
 
   const inspectActiveAgentCatalogs = () => {
     if (activeSection !== "agent" || !data || !options.onInspectAgentCatalog) {
@@ -845,6 +850,7 @@ export function mountSettingsDialog(
   });
 
   const dialogBehavior = mountDialog(dialog, {
+    resolveMountHost,
     contentHost: body,
     closeButtons: [closeBtn],
     closeOnBackdrop: true,

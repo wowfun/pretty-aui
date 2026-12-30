@@ -4394,6 +4394,96 @@ describe("Workbench companion dock, pinned organizer, file tree, and file viewer
     }
     searchController.destroy();
   });
+
+  it("keeps file-viewer unsaved confirmation dialog inside a shadow root", async () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    const shadow = host.attachShadow({ mode: "open" });
+    const viewerHost = shadow.appendChild(document.createElement("div"));
+    const viewer = mountFileViewer({
+      container: viewerHost,
+      relativePath: "a.txt",
+      onSave: async () => ({ ok: true, version: "v2", size: 10 }),
+    });
+    try {
+      viewer.setDocument({
+        kind: "text",
+        relativePath: "a.txt",
+        content: "hello\n",
+        size: 6,
+        eof: true,
+        editable: true,
+        version: "v1",
+      });
+      await viewer.enterEditMode();
+      const editor = viewerHost.querySelector<HTMLTextAreaElement>(
+        ".aui-file-viewer__editor",
+      )!;
+      editor.focus();
+      editor.value = "hello world\n";
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+
+      const closePromise = viewer.confirmClose("close");
+      const dialog = await vi.waitFor(() => {
+        const d = shadow.querySelector<HTMLDialogElement>(
+          "dialog.aui-file-viewer__confirm-dialog[open]",
+        );
+        expect(d).not.toBeNull();
+        return d!;
+      });
+      expect(
+        document.body.querySelector("dialog.aui-file-viewer__confirm-dialog"),
+      ).toBeNull();
+      dialog
+        .querySelector<HTMLButtonElement>('[data-confirm-action="discard"]')!
+        .click();
+      expect(await closePromise).toBe("discard");
+    } finally {
+      viewer.destroy();
+      host.remove();
+    }
+  });
+
+  it("hands focus to the remaining companion-dock tab on close inside a shadow root", () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    const shadow = host.attachShadow({ mode: "open" });
+    const dockHost = shadow.appendChild(document.createElement("div"));
+    const dock = mountCompanionDock({ container: dockHost });
+
+    dock.upsertTab(
+      {
+        id: "file-a",
+        label: "a.txt",
+        content: document.createElement("div"),
+        closable: true,
+      },
+      { activate: true },
+    );
+    dock.upsertTab(
+      {
+        id: "file-b",
+        label: "b.txt",
+        content: document.createElement("div"),
+        closable: true,
+      },
+      { activate: false },
+    );
+
+    try {
+      const tabA = dockHost.querySelector<HTMLButtonElement>(
+        '[role="tab"][data-value="file-a"]',
+      )!;
+      tabA.focus();
+      expect(shadow.activeElement).toBe(tabA);
+      dock.removeTab("file-a");
+      expect(shadow.activeElement).toBe(
+        dockHost.querySelector('[role="tab"][data-value="file-b"]'),
+      );
+    } finally {
+      dock.destroy();
+      host.remove();
+    }
+  });
+
   it("renders a trailing reload button in inline FileNavigator search bar that refreshes expanded folders, prunes deleted folders, refreshes active search, and preserves focus", async () => {
     let generation = 1;
     let releasePendingRefresh: () => void = () => {};

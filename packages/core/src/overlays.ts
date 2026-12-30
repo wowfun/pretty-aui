@@ -235,7 +235,20 @@ export function bindDialogBehavior(
   };
 }
 
+function mountOverlaySurface(
+  resolveMountHost: (() => ParentNode) | undefined,
+  surface: HTMLElement,
+  backdrop?: HTMLElement | null,
+): void {
+  if (!resolveMountHost) return;
+  const host = resolveMountHost();
+  if (surface.parentNode !== host) host.appendChild(surface);
+  if (backdrop && backdrop.parentNode !== host) surface.before(backdrop);
+}
+
 export interface PopoverBehaviorOptions {
+  /** When supplied, move the surface to this parent just before opening. */
+  resolveMountHost?: () => ParentNode;
   trigger: HTMLElement;
   surface: HTMLElement;
   closeButtons?: readonly HTMLElement[];
@@ -297,6 +310,7 @@ export function bindPopoverBehavior(
 
   const open = () => {
     if (isOpen || bag.isDestroyed) return;
+    mountOverlaySurface(options.resolveMountHost, surface);
     isOpen = true;
     const s = createDisposeBag();
     session = s;
@@ -374,6 +388,8 @@ export function bindPopoverBehavior(
 }
 
 export interface MenuBehaviorOptions {
+  /** When supplied, move the menu and its backdrop together before opening. */
+  resolveMountHost?: () => ParentNode;
   trigger: HTMLElement;
   menu: HTMLElement;
   backdrop?: HTMLElement | null;
@@ -461,6 +477,7 @@ export function bindMenuBehavior(
 
   const open = (where: "first" | "last" = "first") => {
     if (isOpen || bag.isDestroyed) return;
+    mountOverlaySurface(options.resolveMountHost, menu, options.backdrop);
     isOpen = true;
     const doc = getOwnerDocument(menu);
     const s = createDisposeBag();

@@ -5,6 +5,7 @@ import {
   getOwnerWindow,
   setCssVar,
   setInlineStyle,
+  shadowRootsOf,
   type Destroyable,
 } from "./dom-base.js";
 
@@ -254,15 +255,18 @@ export function trackPosition(options: TrackPositionOptions): PositionTracker {
   };
 
   apply();
-  bag.listen(
-    doc,
-    "scroll",
-    (ev: Event) => {
-      if (ev.target instanceof Node && floating.contains(ev.target)) return;
-      syncWake();
-    },
-    { capture: true, passive: true },
-  );
+  const onScroll = (ev: Event) => {
+    if (floating.contains(ev.target as Node | null)) return;
+    syncWake();
+  };
+  const scrollOptions = { capture: true, passive: true };
+  bag.listen(doc, "scroll", onScroll, scrollOptions);
+  // Scroll does not cross a shadow boundary, even during capture.
+  if (typeof options.anchor !== "function") {
+    for (const root of shadowRootsOf(options.anchor)) {
+      bag.listen(root, "scroll", onScroll, scrollOptions);
+    }
+  }
   bag.listen(win, "resize", scheduleFollow, { passive: true });
   if (win.visualViewport) {
     bag.listen(win.visualViewport, "resize", scheduleFollow, { passive: true });
@@ -413,10 +417,8 @@ export function createPointerCorridor(
     handoffRect = floating.getBoundingClientRect();
     armExpiry();
     const onMove = (moveEv: PointerEvent) => {
-      if (
-        moveEv.target instanceof Node &&
-        (anchor.contains(moveEv.target) || floating.contains(moveEv.target))
-      ) {
+      const path = moveEv.composedPath();
+      if (path.includes(anchor) || path.includes(floating)) {
         cancel();
         return;
       }

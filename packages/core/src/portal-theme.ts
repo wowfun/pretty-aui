@@ -1,6 +1,7 @@
 import {
   getOwnerDocument,
   getOwnerWindow,
+  getParentOrShadowHost,
   type Destroyable,
 } from "./dom-base.js";
 
@@ -186,9 +187,9 @@ export function resolveEffectiveTheme(
   const start: Element | null =
     node && node.nodeType === 1
       ? (node as Element)
-      : (node?.parentElement ?? doc.documentElement);
+      : (getParentOrShadowHost(node) ?? doc.documentElement);
 
-  for (let cur: Element | null = start; cur; cur = cur.parentElement) {
+  for (let cur: Element | null = start; cur; cur = getParentOrShadowHost(cur)) {
     const ignoreSelf = cur === ignoreResolvedOn;
     const resolved =
       parseExplicitThemeAttr(
@@ -443,7 +444,7 @@ export function observeThemeAncestors(
   const win = getOwnerWindow(root);
   const includeSelf = Boolean(options?.includeSelf);
   const ignoreSelfOwned = Boolean(options?.ignoreSelfOwnedMutations);
-  const start = includeSelf ? root : root.parentElement;
+  const start = includeSelf ? root : getParentOrShadowHost(root);
 
   if (!start && doc.documentElement && root !== doc.documentElement) {
     let detachedObserver: MutationObserver | null = null;
@@ -479,7 +480,7 @@ export function observeThemeAncestors(
   }
 
   const targets = new Set<Element>();
-  for (let cur: Element | null = start; cur; cur = cur.parentElement) {
+  for (let cur: Element | null = start; cur; cur = getParentOrShadowHost(cur)) {
     targets.add(cur);
   }
   if (includeSelf && doc.body && root !== doc.documentElement) {
@@ -636,7 +637,11 @@ export function syncPortalTheme(
     if (!scanStyles) return;
 
     const chain: Element[] = [];
-    for (let cur: Element | null = sourceEl; cur; cur = cur.parentElement) {
+    for (
+      let cur: Element | null = sourceEl;
+      cur;
+      cur = getParentOrShadowHost(cur)
+    ) {
       chain.push(cur);
     }
     const computedCache = new Map<Element, CSSStyleDeclaration>();
@@ -719,7 +724,11 @@ export function syncPortalTheme(
   applySync(true);
 
   const observed = new Set<Element>();
-  for (let cur: Element | null = sourceEl; cur; cur = cur.parentElement) {
+  for (
+    let cur: Element | null = sourceEl;
+    cur;
+    cur = getParentOrShadowHost(cur)
+  ) {
     observed.add(cur);
   }
   if (doc.body) observed.add(doc.body);

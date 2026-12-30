@@ -1,4 +1,5 @@
 import {
+  getActiveElementInScope,
   isComposingKeyEvent,
   isElementVisible,
   observeElementHeight,
@@ -357,7 +358,7 @@ export function bindSearchResultListNavigation(
     }
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
 
-    const active = doc.activeElement as HTMLElement | null;
+    const active = getActiveElementInScope(container) as HTMLElement | null;
     const isTextInput =
       active !== null &&
       (active.tagName === "INPUT" || active.tagName === "TEXTAREA");

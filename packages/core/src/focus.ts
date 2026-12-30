@@ -1,5 +1,6 @@
 import {
   createDisposeBag,
+  getActiveElementInScope,
   getEffectiveDirection,
   getOwnerDocument,
   isElementVisible,
@@ -101,9 +102,7 @@ export function bindFlowFocus(options: {
     "keydown",
     (ev: KeyboardEvent) => {
       if (ev.key !== "Tab" || ev.altKey || ev.ctrlKey || ev.metaKey) return;
-      const active = isHtmlElement(doc.activeElement)
-        ? doc.activeElement
-        : null;
+      const active = getActiveElementInScope(container);
       if (active === anchor && !ev.shiftKey) {
         onFlowExit();
         return;
@@ -125,7 +124,9 @@ export function bindFlowFocus(options: {
         }
       } else if (!last || active === last) {
         const all = Array.from(
-          doc.querySelectorAll<HTMLElement>(SIMPLE_FOCUSABLE),
+          (anchor.getRootNode() as ParentNode).querySelectorAll<HTMLElement>(
+            SIMPLE_FOCUSABLE,
+          ),
         ).filter((el) => !container.contains(el) && isElementVisible(el));
         const idx = all.indexOf(anchor);
         const next =
@@ -160,7 +161,8 @@ export function createFocusController(
   const mode: FocusTabMode = options.mode ?? "trap";
   const doc = getOwnerDocument(container);
   const bag = createDisposeBag();
-  const preOpen = isHtmlElement(doc.activeElement) ? doc.activeElement : null;
+  const previous = getActiveElementInScope(container);
+  const preOpen = isHtmlElement(previous) ? previous : null;
 
   let suspended = false;
   let deactivated = false;
@@ -204,9 +206,7 @@ export function createFocusController(
       ) {
         return;
       }
-      const active = isHtmlElement(doc.activeElement)
-        ? doc.activeElement
-        : null;
+      const active = getActiveElementInScope(container);
 
       if (mode === "trap") {
         const tabs = getTabbableElements(container);
@@ -254,9 +254,12 @@ export function createFocusController(
             }
           }
         } else if (!last || active === last) {
-          const docTabs = getTabbableElements(doc, container);
           let next: HTMLElement | undefined;
           if (anchor) {
+            const docTabs = getTabbableElements(
+              anchor.getRootNode() as ParentNode,
+              container,
+            );
             const idx = docTabs.indexOf(anchor);
             next =
               idx !== -1
@@ -282,15 +285,13 @@ export function createFocusController(
     "focusin",
     (ev: FocusEvent) => {
       if (deactivated || suspended) return;
-      const target = isHtmlElement(ev.target) ? ev.target : null;
-      if (!target) return;
+      const path = ev.composedPath();
+      if (path.includes(container)) return;
       if (mode === "trap" && options.enforceFocus !== false) {
-        if (!container.contains(target)) {
-          resolveFallbackTarget().focus({ preventScroll: true });
-        }
+        resolveFallbackTarget().focus({ preventScroll: true });
       } else if (mode === "native") {
         const anchor = options.anchor ?? options.opener ?? null;
-        if (!container.contains(target) && !anchor?.contains(target)) {
+        if (!anchor || !path.includes(anchor)) {
           options.onExitOutside?.();
         }
       }
@@ -406,7 +407,7 @@ export function createRovingFocus(
     if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
     const items = itemsOf();
     if (!items.length) return;
-    const active = getOwnerDocument(container).activeElement;
+    const active = getActiveElementInScope(container);
     const cur = Math.max(
       0,
       items.findIndex((i) => active && (i === active || i.contains(active))),

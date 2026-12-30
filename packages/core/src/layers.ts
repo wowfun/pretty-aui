@@ -2,6 +2,8 @@ import {
   createDisposeBag,
   getOwnerDocument,
   isComposingKeyEvent,
+  isShadowRoot,
+  trackModalSurface,
   type Destroyable,
   type DisposeBag,
 } from "./dom-base.js";
@@ -53,27 +55,45 @@ function isDescendant(child: LayerHandle, ancestor: LayerHandle): boolean {
   return false;
 }
 
+function pathFromNode(target: Node | null): EventTarget[] {
+  const path: EventTarget[] = [];
+  for (let cur: Node | null = target; cur;) {
+    path.push(cur);
+    if (cur.parentNode) {
+      cur = cur.parentNode;
+    } else if (isShadowRoot(cur)) {
+      cur = cur.host;
+    } else {
+      break;
+    }
+  }
+  return path;
+}
+
 function createDocStack(doc: Document): DocStack {
   const layers: InternalLayer[] = [];
   let listeners: DisposeBag | null = null;
   let armed: { id: symbol; pointerId: number } | null = null;
 
-  const containsOwn = (layer: InternalLayer, target: Node): boolean => {
-    if (layer.surface.contains(target)) return true;
+  const containsOwn = (
+    layer: InternalLayer,
+    path: readonly EventTarget[],
+  ): boolean => {
+    if (path.includes(layer.surface)) return true;
     for (const a of layer.options.anchors ?? []) {
-      if (a?.contains(target)) return true;
+      if (a && path.includes(a)) return true;
     }
     return false;
   };
 
   const containsInTree = (
     layer: InternalLayer,
-    target: Node | null,
+    path: readonly EventTarget[],
   ): boolean => {
-    if (!target) return false;
-    if (containsOwn(layer, target)) return true;
+    if (path.length === 0) return false;
+    if (containsOwn(layer, path)) return true;
     for (const c of layers) {
-      if (c !== layer && isDescendant(c, layer) && containsOwn(c, target)) {
+      if (c !== layer && isDescendant(c, layer) && containsOwn(c, path)) {
         return true;
       }
     }
@@ -83,23 +103,22 @@ function createDocStack(doc: Document): DocStack {
   const isBackdropPoint = (
     layer: InternalLayer,
     ev: PointerEvent,
-    target: Node | null,
+    path: readonly EventTarget[],
   ): boolean => {
+    const target = (path[0] as Node | undefined) ?? null;
     for (const a of layer.options.anchors ?? []) {
-      if (a && target && a.contains(target)) return false;
+      if (a && path.includes(a)) return false;
     }
-    if (target) {
+    if (path.length > 0) {
       for (const c of layers) {
-        if (c !== layer && isDescendant(c, layer) && containsOwn(c, target)) {
+        if (c !== layer && isDescendant(c, layer) && containsOwn(c, path)) {
           return false;
         }
       }
     }
     const { backdrop, surface } = layer.options;
     if (backdrop && backdrop !== surface) {
-      return Boolean(
-        target && backdrop.contains(target) && !surface.contains(target),
-      );
+      return path.includes(backdrop) && !path.includes(surface);
     }
     const r = surface.getBoundingClientRect();
     if (r.width > 0 || r.height > 0) {
@@ -160,11 +179,11 @@ function createDocStack(doc: Document): DocStack {
         if (!isPrimaryPointer(ev)) return;
         const top = layers[layers.length - 1];
         if (!top) return;
-        const target = ev.target as Node | null;
+        const path = ev.composedPath();
         if (top.modal) {
           if (
             top.options.closeOnOutsidePress !== false &&
-            isBackdropPoint(top, ev, target)
+            isBackdropPoint(top, ev, path)
           ) {
             armed = { id: top.id, pointerId: ev.pointerId };
           }
@@ -181,7 +200,7 @@ function createDocStack(doc: Document): DocStack {
         }
         for (let i = layers.length - 1; i >= 0; i -= 1) {
           const l = layers[i]!;
-          if (containsInTree(l, target) || l.modal) break;
+          if (l.modal || containsInTree(l, path)) break;
           if (l.options.closeOnOutsidePress !== false) {
             l.options.onDismiss("outside-press");
           }
@@ -205,14 +224,17 @@ function createDocStack(doc: Document): DocStack {
         ) {
           return;
         }
+        const composed = ev.composedPath();
+        const root = top.surface.getRootNode() as Document | ShadowRoot;
         const hit =
-          typeof doc.elementFromPoint === "function" &&
+          typeof root.elementFromPoint === "function" &&
           Number.isFinite(ev.clientX) &&
           Number.isFinite(ev.clientY)
-            ? (doc.elementFromPoint(ev.clientX, ev.clientY) ??
-              (ev.target as Node | null))
-            : (ev.target as Node | null);
-        if (isBackdropPoint(top, ev, hit)) {
+            ? root.elementFromPoint(ev.clientX, ev.clientY)
+            : null;
+        const hitPath =
+          hit && hit !== composed[0] ? pathFromNode(hit) : composed;
+        if (isBackdropPoint(top, ev, hitPath)) {
           top.options.onDismiss("backdrop");
         }
       },
@@ -244,21 +266,24 @@ function createDocStack(doc: Document): DocStack {
           }
         }
       }
+      const modal = Boolean(options.modal);
+      const untrackModal = modal ? trackModalSurface(options.surface) : null;
       const layer: InternalLayer = {
         id,
         surface: options.surface,
-        modal: Boolean(options.modal),
+        modal,
         parent,
         options,
         active: true,
         isTopmost: () => layers[layers.length - 1]?.id === id,
-        containsTarget: (t) => containsInTree(layer, t),
+        containsTarget: (t) => containsInTree(layer, pathFromNode(t)),
         dismiss: (r = "programmatic") => {
           if (layer.active) options.onDismiss(r);
         },
         destroy: () => {
           if (!layer.active) return;
           layer.active = false;
+          untrackModal?.();
           if (armed?.id === id) armed = null;
           const idx = layers.indexOf(layer);
           if (idx !== -1) layers.splice(idx, 1);

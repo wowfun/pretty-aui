@@ -84,6 +84,123 @@ export function getOwnerWindow(
     typeof globalThis;
 }
 
+export function isShadowRoot(
+  node: Node | null | undefined,
+): node is ShadowRoot {
+  return Boolean(node && node.nodeType === 11 && "host" in node);
+}
+
+export function* shadowRootsOf(
+  node: Node | null | undefined,
+): Generator<ShadowRoot, void, undefined> {
+  for (
+    let root = node?.getRootNode();
+    isShadowRoot(root);
+    root = root.host.getRootNode()
+  ) {
+    yield root;
+  }
+}
+
+export function getParentOrShadowHost(
+  node: Node | null | undefined,
+): Element | null {
+  if (!node) return null;
+  if (node.parentElement) return node.parentElement;
+  const root = node.getRootNode();
+  return isShadowRoot(root) ? (root.host ?? null) : null;
+}
+
+export function composedContains(
+  ancestor: Node,
+  descendant: Node | null | undefined,
+): boolean {
+  if (!descendant) return false;
+  if (ancestor.contains(descendant)) return true;
+  for (const shadow of shadowRootsOf(descendant)) {
+    if (ancestor === shadow || ancestor.contains(shadow.host)) return true;
+  }
+  return false;
+}
+
+/**
+ * Active element within `node`'s own root tree (`ShadowRoot` or `Document`),
+ * falling back to `ownerDocument.activeElement` without descending into nested shadow roots.
+ */
+export function getActiveElementInScope(node: Node): Element | null {
+  const root = node.getRootNode();
+  if (isShadowRoot(root) && root.activeElement) {
+    return root.activeElement;
+  }
+  return getOwnerDocument(node).activeElement;
+}
+
+/** Keep non-top-layer portals in the trigger's dialog or shadow tree unless the host overrides it. */
+export function getOverlayRoot(
+  node: Node,
+  overlayParent?: ParentNode | null,
+): ParentNode {
+  if (overlayParent) return overlayParent;
+  if (node.nodeType === 1) {
+    const dialog = (node as Element).closest("dialog");
+    if (dialog) return dialog;
+  }
+  return getDialogRoot(node);
+}
+
+/** Keep top-layer native `<dialog>` elements in the opener's shadow root or document body without nesting inside another `<dialog>`. */
+export function getDialogRoot(
+  node: Node,
+  overlayParent?: ParentNode | null,
+): ParentNode {
+  if (overlayParent) return overlayParent;
+  const root = node.getRootNode();
+  if (isShadowRoot(root)) {
+    return root;
+  }
+  const doc = getOwnerDocument(node);
+  return doc.body ?? doc.documentElement;
+}
+
+const modalSurfaceStacks = /* @__PURE__ */ new WeakMap<
+  Document,
+  HTMLElement[]
+>();
+
+/** @internal Registers an active modal surface (native `<dialog>` or modal layer) in document stack order. */
+export function trackModalSurface(surface: HTMLElement): () => void {
+  const doc = getOwnerDocument(surface);
+  let stack = modalSurfaceStacks.get(doc);
+  if (!stack) {
+    stack = [];
+    modalSurfaceStacks.set(doc, stack);
+  }
+  const existing = stack.indexOf(surface);
+  if (existing !== -1) stack.splice(existing, 1);
+  stack.push(surface);
+  return () => {
+    const current = modalSurfaceStacks.get(doc);
+    if (!current) return;
+    const idx = current.indexOf(surface);
+    if (idx !== -1) current.splice(idx, 1);
+  };
+}
+
+/**
+ * Returns true when an active modal surface in `node`'s document blocks `node`
+ * (i.e. a modal is open and `node` is not inside the topmost connected modal).
+ */
+export function hasBlockingModal(node: Node): boolean {
+  const stack = modalSurfaceStacks.get(getOwnerDocument(node));
+  if (!stack || stack.length === 0) return false;
+  for (let i = stack.length - 1; i >= 0; i -= 1) {
+    const modal = stack[i]!;
+    if (!modal.isConnected) continue;
+    return !composedContains(modal, node);
+  }
+  return false;
+}
+
 export function setCssVar(
   element: HTMLElement,
   property: string,
@@ -116,29 +233,59 @@ export function isHtmlElement(node: unknown): node is HTMLElement {
 }
 
 export function isElementVisible(element: HTMLElement): boolean {
+  if (!element.isConnected || element.hidden) {
+    return false;
+  }
+  const nativeCheck = (
+    element as HTMLElement & {
+      checkVisibility?: (options?: { visibilityProperty?: boolean }) => boolean;
+    }
+  ).checkVisibility;
+  const hasNativeCheck = typeof nativeCheck === "function";
   if (
-    !element.isConnected ||
-    element.hidden ||
-    element.closest("[hidden],[inert]")
+    hasNativeCheck &&
+    !nativeCheck.call(element, { visibilityProperty: true })
   ) {
     return false;
   }
-  const closedDetails = element.closest("details:not([open])");
-  if (closedDetails) {
-    const summary = closedDetails.querySelector(":scope > summary");
-    if (!summary || !summary.contains(element)) return false;
+  const win = hasNativeCheck ? null : getOwnerWindow(element);
+  if (win && win.getComputedStyle(element).visibility === "hidden") {
+    return false;
   }
-  const win = getOwnerWindow(element);
-  if (win.getComputedStyle(element).visibility === "hidden") return false;
-  for (let cur: HTMLElement | null = element; cur; cur = cur.parentElement) {
-    if (win.getComputedStyle(cur).display === "none") return false;
+  let prev: Element = element;
+  for (
+    let cur: Element | null = element;
+    cur;
+    prev = cur, cur = getParentOrShadowHost(cur)
+  ) {
+    if (cur.hasAttribute("hidden") || cur.hasAttribute("inert")) {
+      return false;
+    }
+    if (
+      !hasNativeCheck &&
+      cur !== element &&
+      cur.tagName === "DETAILS" &&
+      !cur.hasAttribute("open") &&
+      cur.querySelector(":scope > summary") !== prev
+    ) {
+      return false;
+    }
+    if (win && win.getComputedStyle(cur).display === "none") {
+      return false;
+    }
   }
   return true;
 }
 
 export function getEffectiveDirection(element: HTMLElement): "ltr" | "rtl" {
-  const dir = element.closest("[dir]")?.getAttribute("dir");
-  if (dir === "rtl" || dir === "ltr") return dir;
+  for (
+    let cur: Element | null = element;
+    cur;
+    cur = getParentOrShadowHost(cur)
+  ) {
+    const dir = cur.getAttribute("dir");
+    if (dir === "rtl" || dir === "ltr") return dir;
+  }
   return getOwnerWindow(element).getComputedStyle(element).direction === "rtl"
     ? "rtl"
     : "ltr";
@@ -150,6 +297,7 @@ interface SharedModalityRecord {
   modality: InputModality;
   refs: number;
   bag: DisposeBag;
+  shadowHosts: Map<HTMLElement, number>;
 }
 
 const modalityTrackers = /* @__PURE__ */ new WeakMap<
@@ -288,9 +436,25 @@ export function observeElementHeight(
   };
 }
 
+function paintModalityHosts(
+  doc: Document,
+  tracker: SharedModalityRecord,
+): void {
+  for (const host of tracker.shadowHosts.keys()) {
+    if (
+      host.isConnected &&
+      host.ownerDocument === doc &&
+      host.dataset["auiModality"] !== tracker.modality
+    ) {
+      host.dataset["auiModality"] = tracker.modality;
+    }
+  }
+}
+
 export function trackInputModality(
-  doc: Document = document,
+  scope: Node = document,
 ): Destroyable & { readonly modality: InputModality } {
+  const doc = getOwnerDocument(scope);
   let rec = modalityTrackers.get(doc);
   if (!rec) {
     const bag = createDisposeBag();
@@ -302,32 +466,52 @@ export function trackInputModality(
       modality: initial,
       refs: 0,
       bag,
+      shadowHosts: new Map(),
     };
     if (doc.documentElement && !doc.documentElement.dataset["auiModality"]) {
       doc.documentElement.dataset["auiModality"] = initial;
     }
     const setModality = (next: InputModality) => {
-      if (created.modality === next) return;
+      if (next === created.modality) return;
       created.modality = next;
       if (doc.documentElement) {
         doc.documentElement.dataset["auiModality"] = next;
       }
+      paintModalityHosts(doc, created);
     };
     bag.listen(
       doc,
       "keydown",
       (ev: KeyboardEvent) => {
-        if (isComposingKeyEvent(ev) || MODIFIER_ONLY_KEYS.has(ev.key)) return;
-        setModality("keyboard");
+        if (!isComposingKeyEvent(ev) && !MODIFIER_ONLY_KEYS.has(ev.key)) {
+          setModality("keyboard");
+        }
       },
       true,
     );
-    bag.listen(doc, "pointerdown", () => setModality("pointer"), true);
-    bag.listen(doc, "mousedown", () => setModality("pointer"), true);
+    bag.listen(
+      doc,
+      doc.defaultView?.PointerEvent ? "pointerdown" : "mousedown",
+      () => setModality("pointer"),
+      true,
+    );
     rec = created;
     modalityTrackers.set(doc, rec);
   }
   rec.refs += 1;
+  const ownedHosts: HTMLElement[] = [];
+  for (const shadow of shadowRootsOf(scope)) {
+    if (isHtmlElement(shadow.host)) {
+      ownedHosts.push(shadow.host);
+      rec.shadowHosts.set(
+        shadow.host,
+        (rec.shadowHosts.get(shadow.host) ?? 0) + 1,
+      );
+      if (shadow.host.dataset["auiModality"] !== rec.modality) {
+        shadow.host.dataset["auiModality"] = rec.modality;
+      }
+    }
+  }
   let released = false;
   const activeRec = rec;
   return {
@@ -337,6 +521,14 @@ export function trackInputModality(
     destroy() {
       if (released) return;
       released = true;
+      for (const host of ownedHosts) {
+        const nextCount = (activeRec.shadowHosts.get(host) ?? 1) - 1;
+        if (nextCount <= 0) {
+          activeRec.shadowHosts.delete(host);
+        } else {
+          activeRec.shadowHosts.set(host, nextCount);
+        }
+      }
       activeRec.refs -= 1;
       if (activeRec.refs <= 0) {
         activeRec.bag.destroy();
@@ -358,7 +550,10 @@ export function focusWithoutRing(
     doc.documentElement.dataset["auiModality"] = "pointer";
   }
   const tracker = modalityTrackers.get(doc);
-  if (tracker) tracker.modality = "pointer";
+  if (tracker) {
+    tracker.modality = "pointer";
+    paintModalityHosts(doc, tracker);
+  }
 
   activeRingClearers.get(element)?.();
   element.dataset["auiProgrammaticFocus"] = "true";

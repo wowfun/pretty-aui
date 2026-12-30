@@ -14,8 +14,14 @@ import {
   createPointerCorridor,
   createStreamScroller,
   focusWithoutRing,
+  getActiveElementInScope,
   getActiveLayerCount,
+  getDialogRoot,
+  getEffectiveDirection,
+  getOverlayRoot,
   getTabbableElements,
+  hasBlockingModal,
+  isElementVisible,
   lockScrollContainer,
   measureScrollbarCompensation,
   reconcileChildren,
@@ -33,6 +39,7 @@ function pointerEvent(
   init: PointerEventInit & { pointerType?: string } = {},
 ): PointerEvent {
   const ev = new MouseEvent(type, {
+    composed: init.composed ?? false,
     bubbles: true,
     cancelable: true,
     button: init.button ?? 0,
@@ -48,6 +55,139 @@ function pointerEvent(
 }
 
 describe("@pretty-aui/core layers, modal backdrop gestures & multi-document isolation", () => {
+  it("resolves overlay parents in the owner's realm, including dialogs being built in a shadow root", () => {
+    const frame = document.body.appendChild(document.createElement("iframe"));
+    try {
+      const doc = frame.contentDocument!;
+      const host = doc.body.appendChild(doc.createElement("div"));
+      const shadow = host.attachShadow({ mode: "open" });
+      const dialog = shadow.appendChild(doc.createElement("dialog"));
+      const trigger = dialog.appendChild(doc.createElement("button"));
+      expect(getOverlayRoot(trigger)).toBe(dialog);
+      expect(getOverlayRoot(trigger, host)).toBe(host);
+      expect(getOverlayRoot(dialog)).toBe(dialog);
+      expect(getDialogRoot(trigger)).toBe(shadow);
+      expect(getDialogRoot(trigger, host)).toBe(host);
+      shadow.append(trigger);
+      expect(getOverlayRoot(trigger)).toBe(shadow);
+      expect(getOverlayRoot(host)).toBe(doc.body);
+      expect(getDialogRoot(host)).toBe(doc.body);
+    } finally {
+      frame.remove();
+    }
+  });
+
+  it("follows non-composed scrolls in nested anchor roots until teardown", () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    const outer = host
+      .attachShadow({ mode: "open" })
+      .appendChild(document.createElement("div"));
+    const inner = outer
+      .attachShadow({ mode: "open" })
+      .appendChild(document.createElement("div"));
+    const anchor = inner.appendChild(document.createElement("button"));
+    const floating = inner.appendChild(document.createElement("div"));
+    const reads = vi.spyOn(anchor, "getBoundingClientRect");
+    const tracker = trackPosition({
+      anchor,
+      floating,
+      observeMutations: false,
+    });
+    try {
+      reads.mockClear();
+      floating.dispatchEvent(new Event("scroll"));
+      expect(reads).not.toHaveBeenCalled();
+      inner.dispatchEvent(new Event("scroll"));
+      outer.dispatchEvent(new Event("scroll"));
+      expect(reads).toHaveBeenCalledTimes(2);
+      tracker.destroy();
+      inner.dispatchEvent(new Event("scroll"));
+      expect(reads).toHaveBeenCalledTimes(2);
+    } finally {
+      tracker.destroy();
+      host.remove();
+    }
+  });
+
+  it("tracks opted-in shadow hosts without mutating unrelated web components", () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    const shadow = host.attachShadow({ mode: "open" });
+    const shadowBtn = shadow.appendChild(document.createElement("button"));
+    const unrelatedHost = document.body.appendChild(
+      document.createElement("div"),
+    );
+    const unrelatedShadow = unrelatedHost.attachShadow({ mode: "open" });
+    const unrelatedBtn = unrelatedShadow.appendChild(
+      document.createElement("button"),
+    );
+
+    // Without an active tracker, focusWithoutRing must not leave a stuck modality attribute on shadow hosts.
+    focusWithoutRing(unrelatedBtn);
+    expect(unrelatedHost.dataset["auiModality"]).toBeUndefined();
+
+    const docTracker = trackInputModality(document);
+    const shadowTracker = trackInputModality(shadowBtn);
+    try {
+      expect(host.dataset["auiModality"]).toBe("pointer");
+      unrelatedBtn.dispatchEvent(
+        pointerEvent("pointerdown", { composed: true }),
+      );
+      unrelatedBtn.focus();
+      expect(unrelatedHost.dataset["auiModality"]).toBeUndefined();
+
+      document.body.dispatchEvent(
+        new KeyboardEvent("keydown", { bubbles: true, key: "Tab" }),
+      );
+      expect(host.dataset["auiModality"]).toBe("keyboard");
+      expect(unrelatedHost.dataset["auiModality"]).toBeUndefined();
+
+      shadowTracker.destroy();
+      document.body.dispatchEvent(pointerEvent("pointerdown"));
+      expect(host.dataset["auiModality"]).toBe("keyboard");
+    } finally {
+      shadowTracker.destroy();
+      docTracker.destroy();
+      host.remove();
+      unrelatedHost.remove();
+    }
+  });
+
+  it("keeps shadow focus, Tab and internal pointer presses inside the active overlay", () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    const shadow = host.attachShadow({ mode: "open" });
+    const opener = shadow.appendChild(document.createElement("button"));
+    const surface = shadow.appendChild(document.createElement("div"));
+    const first = surface.appendChild(document.createElement("button"));
+    const last = surface.appendChild(document.createElement("button"));
+    const onDismiss = vi.fn();
+    const layer = registerLayer({ surface, anchors: [opener], onDismiss });
+    opener.focus();
+    const focus = createFocusController({ container: surface, mode: "trap" });
+    try {
+      last.focus();
+      expect(getActiveElementInScope(surface)).toBe(last);
+      last.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Tab",
+          bubbles: true,
+          composed: true,
+        }),
+      );
+      expect(shadow.activeElement).toBe(first);
+      first.dispatchEvent(pointerEvent("pointerdown", { composed: true }));
+      opener.dispatchEvent(pointerEvent("pointerdown", { composed: true }));
+      expect(onDismiss).not.toHaveBeenCalled();
+      document.body.dispatchEvent(pointerEvent("pointerdown"));
+      expect(onDismiss).toHaveBeenCalledWith("outside-press");
+      focus.deactivate({ restoreFocus: true });
+      expect(shadow.activeElement).toBe(opener);
+    } finally {
+      focus.destroy();
+      layer.destroy();
+      host.remove();
+    }
+  });
+
   it("mirrors host class and data-theme changes from an initially unthemed ancestor", async () => {
     const host = document.body.appendChild(document.createElement("div"));
     const trigger = host.appendChild(document.createElement("button"));
@@ -1582,4 +1722,79 @@ it("supports dynamic bindTabsBehavior.sync(), delegated activation, panelHideMod
   a.panel.remove();
   b.panel.remove();
   c.panel.remove();
+});
+
+it("crosses open shadow hosts for theme resolution, ancestor visibility, closed details, modal blocking, RTL direction, and modality tracking", async () => {
+  const docEl = document.documentElement;
+  const details = document.body.appendChild(document.createElement("details"));
+  const summary = details.appendChild(document.createElement("summary"));
+  const summaryHost = summary.appendChild(document.createElement("div"));
+  const summaryBtn = summaryHost
+    .attachShadow({ mode: "open" })
+    .appendChild(document.createElement("button"));
+  const host = details.appendChild(document.createElement("div"));
+  details.open = true;
+  const shadow = host.attachShadow({ mode: "open" });
+  const trigger = shadow.appendChild(document.createElement("button"));
+  const portal = shadow.appendChild(document.createElement("div"));
+  portal.className = "aui-root aui-popover";
+
+  const modality = trackInputModality(shadow);
+  let themeSync: ReturnType<typeof syncPortalTheme> | null = null;
+  try {
+    docEl.dataset["theme"] = "dark";
+    docEl.setAttribute("dir", "rtl");
+    expect(resolveEffectiveTheme(trigger)).toBe("dark");
+    expect(getEffectiveDirection(trigger)).toBe("rtl");
+
+    themeSync = syncPortalTheme(trigger, portal);
+    expect(portal.dataset["auiResolvedTheme"]).toBe("dark");
+
+    docEl.dataset["theme"] = "light";
+    await Promise.resolve();
+    expect(portal.dataset["auiResolvedTheme"]).toBe("light");
+
+    details.open = false;
+    expect(isElementVisible(trigger)).toBe(false);
+    expect(isElementVisible(summaryBtn)).toBe(true);
+    details.open = true;
+    expect(isElementVisible(trigger)).toBe(true);
+
+    host.hidden = true;
+    expect(isElementVisible(trigger)).toBe(false);
+    host.hidden = false;
+    host.setAttribute("inert", "");
+    expect(isElementVisible(trigger)).toBe(false);
+    host.removeAttribute("inert");
+    expect(isElementVisible(trigger)).toBe(true);
+
+    const siblingHost = document.body.appendChild(
+      document.createElement("div"),
+    );
+    const siblingDialog = siblingHost
+      .attachShadow({ mode: "open" })
+      .appendChild(document.createElement("dialog"));
+    const dialogBehavior = bindNativeDialog({ dialog: siblingDialog });
+    expect(hasBlockingModal(trigger)).toBe(false);
+    dialogBehavior.open();
+    expect(hasBlockingModal(trigger)).toBe(true);
+    expect(hasBlockingModal(siblingDialog)).toBe(false);
+    dialogBehavior.destroy();
+    siblingHost.remove();
+
+    trigger.dispatchEvent(pointerEvent("pointerdown", { composed: true }));
+    expect(host.dataset["auiModality"]).toBe("pointer");
+    document.body.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Tab", bubbles: true }),
+    );
+    expect(host.dataset["auiModality"]).toBe("keyboard");
+    focusWithoutRing(trigger);
+    expect(host.dataset["auiModality"]).toBe("pointer");
+  } finally {
+    themeSync?.destroy();
+    modality.destroy();
+    delete docEl.dataset["theme"];
+    docEl.removeAttribute("dir");
+    details.remove();
+  }
 });

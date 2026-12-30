@@ -1,9 +1,11 @@
 import {
   createDisposeBag,
+  getActiveElementInScope,
   getOwnerDocument,
   isComposingKeyEvent,
   isElementVisible,
   isHtmlElement,
+  trackModalSurface,
   type Destroyable,
   type DisposeBag,
 } from "./dom-base.js";
@@ -64,6 +66,8 @@ export interface DialogBehaviorHandle extends Destroyable {
 }
 
 export interface NativeDialogBehaviorOptions {
+  /** When supplied, move the dialog to this parent just before opening. */
+  resolveMountHost?: (opener?: HTMLElement | null) => ParentNode;
   dialog: HTMLDialogElement;
   contentHost?: HTMLElement | null;
   template?: HTMLTemplateElement | null;
@@ -180,12 +184,16 @@ export function bindNativeDialog(
 
   const open = (opener?: HTMLElement | null) => {
     if (isOpen || bag.isDestroyed) return;
+    if (options.resolveMountHost) {
+      const host = options.resolveMountHost(opener);
+      if (dialog.parentNode !== host) host.appendChild(dialog);
+    }
     isOpen = true;
-    const previousActiveElement = isHtmlElement(doc.activeElement)
-      ? doc.activeElement
-      : null;
+    const active = getActiveElementInScope(dialog);
+    const previousActiveElement = isHtmlElement(active) ? active : null;
     const openSession = (session = createDisposeBag());
     openSession.add(pushNativeDialog(doc, dialog));
+    if (modal) openSession.add(trackModalSurface(dialog));
     const themeSource = opener ?? triggers[0] ?? null;
     if (themeSource?.isConnected) {
       openSession.add(syncPortalTheme(themeSource, dialog));

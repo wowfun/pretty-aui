@@ -26,12 +26,18 @@ omitted:
 
 ## Elevation & Depth
 
-- **Body Portal Theme Mirroring (`syncPortalTheme`)**: Every overlay mounted outside its initiating subtree (`bindNativeDialog`, `bindDialogBehavior`, `bindPopoverBehavior`, `bindMenuBehavior`, `bindDrawerBehavior`) resolves explicit theme attributes, host theme classes and color scheme from the trigger ancestry, then mirrors `resolveEffectiveTheme(sourceEl)` onto `data-aui-resolved-theme` and forwards subtree `--aui-*` brand overrides live while open, cleaning up on close.
+### Overlay and focus scope
+
+`getOverlayRoot` prefers an explicit parent, then the trigger's nearest dialog (including one being assembled before opening), its shadow root, and finally the owner document body. Top-layer native `<dialog>` surfaces use `getDialogRoot`, which prefers an explicit parent, then the opener's shadow root, and finally the owner document body without nesting inside an ancestor `<dialog>`. An unanchored overlay uses the supplied parent or the document body. `getActiveElementInScope` reads focus in the component's tree and falls back to the owner document when focus is elsewhere. Document listeners use composed event paths to recognize interactions inside open shadow roots. Fixed overlays use viewport coordinates. Transforms, filters, perspective, containment and some `will-change` values on ancestors can establish a different containing block. Shadow hosts can also clip content or limit stacking. Choose an explicit parent outside those ancestors (such as `document.body` with the component styles installed there) or a suitable parent inside the active modal dialog. A modal dialog in the top layer makes outside controls inert. Anchored menus, popovers and native `<dialog>` binders can supply `resolveMountHost` to choose their parent on each open. Position tracking listens for non-composed scroll events in each enclosing shadow tree of an element anchor. For virtual anchors, call `updateNow()` when their internal scroll containers move.
+
+Theme resolution, ancestor visibility, text direction and modality tracking cross open shadow hosts up to the document root.
+
+- **Portal Theme Mirroring (`syncPortalTheme`)**. Every overlay mounted outside its initiating subtree resolves explicit theme attributes, host theme classes and color scheme from the trigger ancestry, then mirrors `resolveEffectiveTheme(sourceEl)` onto `data-aui-resolved-theme` and forwards subtree `--aui-*` brand overrides live while open, cleaning up on close.
 - **Backdrop Dismissal Discipline**: Modal `<dialog>` and custom dialog/drawer backdrops dismiss only when both `pointerdown` and `pointerup` occur outside the surface, preventing text-selection drags from accidentally closing modals.
 
 ## Motion & Micro-interaction
 
-- **Modality-Gated Focus Rings (`trackInputModality`, `focusWithoutRing`)**: Pointer clicks and programmatic focus restoration set `data-aui-modality="pointer"` (and transient `data-aui-programmatic-focus="true"`), suppressing noisy control rings until the first non-modifier `keydown` (`Tab` / arrow keys) immediately reveals the `2px` focus ring.
+- **Modality-Gated Focus Rings (`trackInputModality`, `focusWithoutRing`)**: Pointer clicks and programmatic focus restoration set `data-aui-modality="pointer"` on `documentElement` and on open shadow hosts opted in via `trackInputModality(scope)` (plus transient `data-aui-programmatic-focus="true"`), suppressing noisy control rings until the first non-modifier `keydown` (`Tab` / arrow keys) immediately reveals the `2px` focus ring.
 - **Diagonal Pointer Corridors (`createPointerCorridor`)**: Hosts can use this helper for non-modal hover handoffs. It attaches a transient safe-triangle `pointermove` listener only while crossing from anchor to floating card, detaching immediately upon entry or corridor exit.
 
 ## Components

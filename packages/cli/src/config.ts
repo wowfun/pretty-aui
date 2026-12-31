@@ -4,7 +4,8 @@ import { fileURLToPath } from "node:url";
 import { toPosixPath } from "./fs-replace.js";
 
 export type TargetAssetKind = "tokens" | "styles" | "recipes" | "vendor-esm";
-export type TargetCommand = "init" | "add" | "diff" | "vendor";
+export type TargetCommand =
+  "init" | "add" | "diff" | "vendor" | "sync" | "check";
 export type DonorSlug = string;
 
 export interface RegisteredTargetDescriptor {
@@ -33,6 +34,16 @@ export interface PrettyAuiConfig {
   readonly uiDir: string;
   readonly cssDir: string;
   readonly vendorDir?: string;
+  readonly version?: string;
+  readonly components?: readonly string[];
+  readonly extraStyles?: readonly string[];
+  readonly excludeStyles?: readonly string[];
+  readonly vendorPackages?: readonly (
+    "core" | "wikilink" | "session" | "acp"
+  )[];
+  readonly vendorEntries?: readonly string[];
+  readonly hostScanDirs?: readonly string[];
+  readonly allowExtraFiles?: readonly string[];
 }
 
 export interface RegistryRecipeEntry {
@@ -199,6 +210,54 @@ export async function loadConfig(configPath: string): Promise<{
     );
   }
 
+  const parseOptionalStringArray = (
+    key: string,
+  ): readonly string[] | undefined => {
+    const val = raw[key];
+    if (val === undefined) return undefined;
+    if (
+      !Array.isArray(val) ||
+      !val.every((item) => typeof item === "string" && item.trim().length > 0)
+    ) {
+      throw new CliUsageError(
+        `Invalid "${key}" in ${absConfigPath}: expected an array of non-empty strings`,
+      );
+    }
+    return val.map((item) => item.trim());
+  };
+
+  const rawVersion = raw["version"];
+  if (
+    rawVersion !== undefined &&
+    (typeof rawVersion !== "string" || !rawVersion.trim())
+  ) {
+    throw new CliUsageError(
+      `Invalid "version" in ${absConfigPath}: expected non-empty string`,
+    );
+  }
+  const components = parseOptionalStringArray("components");
+  const extraStyles = parseOptionalStringArray("extraStyles");
+  const excludeStyles = parseOptionalStringArray("excludeStyles");
+  const vendorEntries = parseOptionalStringArray("vendorEntries");
+  const hostScanDirs = parseOptionalStringArray("hostScanDirs");
+  const allowExtraFiles = parseOptionalStringArray("allowExtraFiles");
+  const rawVendorPackages = parseOptionalStringArray("vendorPackages");
+  let vendorPackages:
+    readonly ("core" | "wikilink" | "session" | "acp")[] | undefined;
+  if (rawVendorPackages !== undefined) {
+    const validPkgSet = new Set(["core", "wikilink", "session", "acp"]);
+    for (const p of rawVendorPackages) {
+      if (!validPkgSet.has(p)) {
+        throw new CliUsageError(
+          `Invalid package "${p}" in "vendorPackages" in ${absConfigPath}`,
+        );
+      }
+    }
+    vendorPackages = rawVendorPackages as readonly (
+      "core" | "wikilink" | "session" | "acp"
+    )[];
+  }
+
   return {
     config: {
       schemaVersion: 1,
@@ -210,6 +269,14 @@ export async function loadConfig(configPath: string): Promise<{
       ...(typeof vendorDir === "string" && vendorDir.trim()
         ? { vendorDir }
         : {}),
+      ...(typeof rawVersion === "string" ? { version: rawVersion.trim() } : {}),
+      ...(components !== undefined ? { components } : {}),
+      ...(extraStyles !== undefined ? { extraStyles } : {}),
+      ...(excludeStyles !== undefined ? { excludeStyles } : {}),
+      ...(vendorPackages !== undefined ? { vendorPackages } : {}),
+      ...(vendorEntries !== undefined ? { vendorEntries } : {}),
+      ...(hostScanDirs !== undefined ? { hostScanDirs } : {}),
+      ...(allowExtraFiles !== undefined ? { allowExtraFiles } : {}),
     },
     configDir: dirname(absConfigPath),
     absConfigPath,
@@ -345,9 +412,20 @@ export async function planManagedFiles(
   configDir: string,
   recipeNames: readonly string[],
   extraStyles: readonly string[] = [],
+  excludeStyles: readonly string[] = [],
 ): Promise<PlannedManagedFile[]> {
   const { recipes, styles, donors } = resolveRecipeOrder(manifest, recipeNames);
-  const styleSet = new Set([...styles, ...extraStyles]);
+  const excludedSet = new Set(excludeStyles);
+  for (const cssName of [...extraStyles, ...excludeStyles]) {
+    if (!manifest.styles.includes(cssName)) {
+      throw new CliUsageError(
+        `Unknown stylesheet "${cssName}". Available: ${manifest.styles.join(", ")}`,
+      );
+    }
+  }
+  const styleSet = new Set(
+    [...styles, ...extraStyles].filter((s) => !excludedSet.has(s)),
+  );
   const orderedStyles = manifest.styles.filter((styleName) =>
     styleSet.has(styleName),
   );

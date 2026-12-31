@@ -1,6 +1,6 @@
 {
   "name": "@pretty-aui/acp",
-  "version": "0.3.0-rc.1",
+  "version": "0.0.1-rc.1",
   "description": "Official Agent Client Protocol (ACP) WebSocket and HTTP drivers for @pretty-aui/session, safe under strict no-eval CSP.",
   "repository": {
     "type": "git",

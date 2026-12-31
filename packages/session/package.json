@@ -1,6 +1,6 @@
 {
   "name": "@pretty-aui/session",
-  "version": "0.3.0-rc.1",
+  "version": "0.0.1-rc.1",
   "description": "Zero-DOM conversation store, sliding retention buffers, Harness cursor reconciliation, protocol-neutral tool models, O(N) streaming Markdown tokenizer, and composer/interaction models.",
   "repository": {
     "type": "git",

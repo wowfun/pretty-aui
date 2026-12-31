@@ -17,6 +17,9 @@ importers:
       '@pretty-aui/acp':
         specifier: workspace:*
         version: link:packages/acp
+      '@pretty-aui/cli':
+        specifier: workspace:*
+        version: link:packages/cli
       '@pretty-aui/core':
         specifier: workspace:*
         version: link:packages/core
@@ -47,9 +50,6 @@ importers:
       prettier:
         specifier: ^3.9.0
         version: 3.9.6
-      pretty-aui:
-        specifier: workspace:*
-        version: link:packages/cli
       publint:
         specifier: ^0.3.24
         version: 0.3.24

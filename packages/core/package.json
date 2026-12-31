@@ -1,6 +1,6 @@
 {
   "name": "@pretty-aui/core",
-  "version": "0.3.0-rc.1",
+  "version": "0.0.1-rc.1",
   "description": "Zero-dependency, zero-DOM-construction behavioral primitives for native web UIs.",
   "repository": {
     "type": "git",

@@ -1,0 +1,27 @@
+name: Bug report
+description: Report a reproducible defect in @pretty-aui/* packages or CLI recipes
+title: "[BUG] "
+labels: ["bug", "kind/triage"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise description of the defect and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Package & Environment Diagnostics
+      description: Paste output of `npx @pretty-aui/cli --version`, `node -v`, browser/webview host, and CSP headers if applicable.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction
+      description: Steps, `pretty-aui.json`, or test snippet to reproduce.
+    validations:
+      required: true

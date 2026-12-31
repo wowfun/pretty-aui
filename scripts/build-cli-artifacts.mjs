@@ -1718,7 +1718,7 @@ const targetsIndex = {
       languages: ["ts", "js"],
       importModes: ["package", "vendor"],
       assetKinds: ["tokens", "styles", "recipes", "vendor-esm"],
-      supportedCommands: ["init", "add", "diff", "vendor"],
+      supportedCommands: ["init", "add", "diff", "vendor", "sync", "check"],
       manifestPath: "targets/web-dom/manifest.json",
     },
   },

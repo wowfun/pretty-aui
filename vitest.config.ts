@@ -16,7 +16,7 @@ export default defineConfig({
         replacement: resolve(root, "packages/$1/src/$2.ts"),
       },
       {
-        find: /^pretty-aui$/,
+        find: /^(?:@pretty-aui\/cli|pretty-aui)$/,
         replacement: resolve(root, "packages/cli/src/index.ts"),
       },
     ],
@@ -52,7 +52,7 @@ export default defineConfig({
         extends: true,
         test: {
           name: "dom",
-          pool: "forks",
+          pool: "threads",
           include: [
             "tests/core/**/*.test.ts",
             "tests/wikilink/**/*.test.ts",

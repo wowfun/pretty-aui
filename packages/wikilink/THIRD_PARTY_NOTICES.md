@@ -44,6 +44,6 @@ Copyright (c) 2026 Psycheval contributors
 
 ## Runtime Package Dependencies
 
-- `@pretty-aui/design`, `@pretty-aui/core`, `@pretty-aui/wikilink`, `@pretty-aui/session`, and `pretty-aui` (CLI) ship zero external runtime dependencies.
+- `@pretty-aui/design`, `@pretty-aui/core`, `@pretty-aui/wikilink`, `@pretty-aui/session`, and `@pretty-aui/cli` ship zero external runtime dependencies.
 - `@pretty-aui/acp` depends on `@agentclientprotocol/sdk` (Apache-2.0 / MIT) and `zod` (MIT).
 - Every published package includes `THIRD_PARTY_NOTICES.md`; `pretty-aui vendor` writes `LICENSE` and `THIRD_PARTY_LICENSES.txt` into the target vendor directory; and `pretty-aui add` writes `THIRD_PARTY_NOTICES.md` into the target `uiDir` whenever donor-attributed recipes are installed.

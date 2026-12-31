@@ -11,7 +11,7 @@ export const PUBLISHABLE_PACKAGES = [
   { slug: "wikilink", dir: "packages/wikilink", name: "@pretty-aui/wikilink" },
   { slug: "session", dir: "packages/session", name: "@pretty-aui/session" },
   { slug: "acp", dir: "packages/acp", name: "@pretty-aui/acp" },
-  { slug: "cli", dir: "packages/cli", name: "pretty-aui" },
+  { slug: "cli", dir: "packages/cli", name: "@pretty-aui/cli" },
 ];
 
 export function tarballFilename(packageName, version) {

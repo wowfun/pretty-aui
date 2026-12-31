@@ -1,0 +1,127 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  PNPM_VERSION: 10.34.0
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify release tag matches package version and main ancestry
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          git fetch origin main
+          git merge-base --is-ancestor HEAD origin/main
+          PKG_VER=$(node -p "require('./package.json').version")
+          test "$RELEASE_TAG" = "v$PKG_VER"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm check
+      - run: |
+          bash scripts/test-installed-package.sh npm .local/package
+          bash scripts/test-installed-package.sh pnpm .local/package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pretty-aui-release-candidate
+          path: |
+            .local/package/*.tgz
+            .local/package/SHA256SUMS.txt
+          include-hidden-files: true
+          retention-days: 90
+          if-no-files-found: error
+
+  publish-npm:
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          registry-url: "https://registry.npmjs.org"
+      - uses: actions/download-artifact@v4
+        with:
+          name: pretty-aui-release-candidate
+          path: .local/package
+      - name: Stage 1 — Upload 6 packages to staging dist-tag with OIDC provenance
+        run: |
+          node scripts/publish-packages.mjs --confirm-release --upload-only --provenance \
+            --packages-dir .local/package --receipt-out .local/package/receipt.json
+      - name: Verify exact-version download & provenance signatures from npm
+        run: |
+          PKG_VER=$(node -p "require('./package.json').version")
+          TMP_VERIFY=$(mktemp -d)
+          cd "$TMP_VERIFY"
+          npm init -y >/dev/null
+          npm install --save-exact \
+            "@pretty-aui/design@$PKG_VER" \
+            "@pretty-aui/core@$PKG_VER" \
+            "@pretty-aui/wikilink@$PKG_VER" \
+            "@pretty-aui/session@$PKG_VER" \
+            "@pretty-aui/acp@$PKG_VER" \
+            "@pretty-aui/cli@$PKG_VER"
+          npm audit signatures
+          npx --no-install pretty-aui --help >/dev/null
+      - name: Stage 2 — Monotonic dist-tag promotion & read-back receipt
+        run: |
+          node scripts/publish-packages.mjs --confirm-release --promote-only \
+            --packages-dir .local/package --receipt-out .local/package/receipt.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pretty-aui-release-receipt
+          path: .local/package/receipt.json
+          include-hidden-files: true
+          retention-days: 90
+          if-no-files-found: error
+
+  github-release:
+    needs: [build-and-verify, publish-npm]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pretty-aui-release-candidate
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: pretty-aui-release-receipt
+          path: dist
+      - name: Create immutable GitHub Release with receipt.json & SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          FLAGS=(--verify-tag --generate-notes)
+          if [[ "$TAG" == *"-"* ]]; then
+            FLAGS+=(--prerelease)
+          fi
+          gh release create "$TAG" dist/*.tgz dist/SHA256SUMS.txt dist/receipt.json \
+            --repo "${{ github.repository }}" "${FLAGS[@]}"

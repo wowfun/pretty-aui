@@ -1,4 +1,4 @@
-# `pretty-aui` CLI & Multi-Target UI Registry
+# `@pretty-aui/cli` & Multi-Target UI Registry
 
 Zero-runtime-dependency CLI, multi-target UI recipe registry (`targets/web-dom`), and bundler-free browser ESM vendor exporter for `@pretty-aui/*`.
 
@@ -79,4 +79,4 @@ source maps, declarations and license files. Unmodified canonical vendor files f
 
 ## Atomic File Replacement & Release Verification
 
-`add` validates target roots and planned output paths without traversing unrelated host subdirectories; `vendor` combines directory validation and discovery in a single pass. Both commands skip byte-identical writes after a single read and replace changed files via sibling `.pretty-aui-<pid>-<uuid>.tmp` -> `rename` without lockfiles or hidden hash dotfiles. `pnpm check` verifies all six co-versioned tarballs (`@pretty-aui/design`, `@pretty-aui/core`, `@pretty-aui/wikilink`, `@pretty-aui/session`, `@pretty-aui/acp`, `pretty-aui`) with `publint`, `attw`, and `scripts/check-dist.mjs`.
+`add` validates target roots and planned output paths without traversing unrelated host subdirectories; `vendor` combines directory validation and discovery in a single pass. Both commands skip byte-identical writes after a single read and replace changed files via sibling `.pretty-aui-<pid>-<uuid>.tmp` -> `rename` without lockfiles or hidden hash dotfiles. `pnpm check` verifies all six co-versioned tarballs (`@pretty-aui/design`, `@pretty-aui/core`, `@pretty-aui/wikilink`, `@pretty-aui/session`, `@pretty-aui/acp`, `@pretty-aui/cli`) with `publint`, `attw`, and `scripts/check-dist.mjs`.

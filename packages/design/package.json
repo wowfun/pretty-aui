@@ -1,6 +1,6 @@
 {
   "name": "@pretty-aui/design",
-  "version": "0.3.0-rc.1",
+  "version": "0.0.1-rc.1",
   "description": "Zero-dependency portable semantic design token contract (W3C DTCG 2025.10 + Normalized v1.0.0), strict DESIGN.md compiler, and WCAG 2.2 contrast-rail validator.",
   "repository": {
     "type": "git",

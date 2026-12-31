@@ -113,7 +113,7 @@ try {
       ]) {
         assert(
           expected.has(requiredFile),
-          `Missing required CLI registry artifact "${requiredFile}" in pretty-aui`,
+          `Missing required CLI registry artifact "${requiredFile}" in @pretty-aui/cli`,
         );
       }
     }
@@ -169,6 +169,16 @@ try {
     assert.equal(packedManifest.name, pkg.name);
     assert.equal(packedManifest.version, version);
     assert.equal(packedManifest.peerDependencies, undefined);
+    assert.equal(
+      packedManifest.repository?.url,
+      "git+https://github.com/wowfun/pretty-aui.git",
+      `Invalid or missing repository.url in ${filename}`,
+    );
+    assert.equal(
+      packedManifest.repository?.directory,
+      pkg.dir,
+      `Invalid or missing repository.directory in ${filename}`,
+    );
 
     const pubTag = packedManifest.publishConfig?.tag;
     assert(

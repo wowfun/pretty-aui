@@ -14,7 +14,7 @@ flowchart TD
   end
 
   subgraph Tooling["CLI & Multi-Target UI Registry"]
-    CLI["pretty-aui (packages/cli -> targets/web-dom)"]
+    CLI["@pretty-aui/cli (packages/cli -> targets/web-dom)"]
   end
 
   subgraph Runtime["Portable Design & Behavioral Packages"]
@@ -52,7 +52,7 @@ Every contract and UI surface has exactly one authoritative home:
 ## Dependency Direction & Release Governance
 
 - Imports point strictly downward: `@pretty-aui/acp -> @pretty-aui/session -> @pretty-aui/core` and `@pretty-aui/wikilink -> @pretty-aui/core`. `@pretty-aui/design` has zero runtime dependencies and is independent of all DOM/session packages. Neither `@pretty-aui/session` nor `@pretty-aui/wikilink` imports the other; hosts compose inline wikilink tokenization into Markdown rendering at their integration seam.
-- `@pretty-aui/design`, `@pretty-aui/core`, `@pretty-aui/wikilink`, `@pretty-aui/session`, and `pretty-aui` (CLI) carry **zero external runtime dependencies**. `@agentclientprotocol/sdk` and `zod` live exclusively in `@pretty-aui/acp`.
+- `@pretty-aui/design`, `@pretty-aui/core`, `@pretty-aui/wikilink`, `@pretty-aui/session`, and `@pretty-aui/cli` carry **zero external runtime dependencies**. `@agentclientprotocol/sdk` and `zod` live exclusively in `@pretty-aui/acp`.
 - Runtime packages and `web-dom` recipes update inline styles exclusively through CSSOM (`element.style.setProperty`), never via `setAttribute("style", ...)` or serialized `style=` HTML attributes.
 - The root `package.json` (`pretty-aui-workspace`) is private and never packed. All six publishable packages share one synchronized version string enforced at pack time (`scripts/pack-packages.mjs`), with SemVer prereleases forbidden from targeting the npm `latest` dist-tag (`scripts/check-package.mjs`).
 
@@ -65,5 +65,5 @@ Behavioral invariants, trust rules, retention limits, and verification contracts
 - [`@pretty-aui/wikilink`](../packages/wikilink/README.md) ([governance](../packages/wikilink/AGENTS.md)) — compiler-HTML enhancement boundary, OFM raw-text scanner, catalog-verified nested hover preview engine, bounded-work force-graph solver, outline observer, and relation grouping.
 - [`@pretty-aui/session`](../packages/session/README.md) ([governance](../packages/session/AGENTS.md)) — `SessionKey` & `TurnSubmission` ownership, `O(1)` memoized item snapshots, `TailBuffer` sliding character-window retention and unified tree count caps, structural turn/process-group & transcript-ledger projections, single-Pass ANSI line replay, `O(N)` streaming Markdown tokenizer, single-owner interaction settlement & `isSecret` redaction, and delivery-safe composer/queue/config models.
 - [`@pretty-aui/acp`](../packages/acp/README.md) ([governance](../packages/acp/AGENTS.md)) — `O(1)` WebSocket frame-size admission, v1/v2 negotiation fallback, live-vs-replay telemetry provenance, v2 cancellation fence & `resetSession` recovery, `INTERACTION_LIMIT` wire cancellation, `zod` `jitless` CSP initialization, and `@pretty-aui/acp/http` same-origin redirect guard.
-- [`pretty-aui` CLI & Multi-Target Registry](../packages/cli/README.md) ([governance](../packages/cli/AGENTS.md)) — `pretty-aui.json` & `RegisteredTargetDescriptor` schemas, canonical host extension slots, donor MIT notice emission, direct disk-vs-registry `diff`, build-time AST-to-JSDoc compilation, bidirectional vendor ESM closure checks, and tarball release verification.
+- [`@pretty-aui/cli` & Multi-Target Registry](../packages/cli/README.md) ([governance](../packages/cli/AGENTS.md)) — `pretty-aui.json` & `RegisteredTargetDescriptor` schemas, canonical host extension slots, donor MIT notice emission, direct disk-vs-registry `diff`/`check`/`sync`, build-time AST-to-JSDoc compilation, bidirectional vendor ESM closure checks, and tarball release verification.
 - [Scripts & Local Dev Bridge](../scripts/AGENTS.md) — pre-build read-only design gate, six-tarball verification, candidate staging, and opt-in OpenCode loopback WebSocket bridge security.

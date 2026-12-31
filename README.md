@@ -13,17 +13,17 @@ Language- and platform-agnostic semantic design system, zero-dependency headless
 | [`@pretty-aui/wikilink`](./packages/wikilink/README.md) | Obsidian-Flavored Markdown syntax parsing, bounded allowlist hover previews, spatial-grid `<canvas>` relationship graph engine, heading outline tracking, and backlinks                                                                                                               | `@pretty-aui/core`                                       |
 | [`@pretty-aui/session`](./packages/session/README.md)   | Protocol-neutral streaming session store, unified tree retention, structural turn & process-group projections, single-pass ANSI terminal replay, incremental CommonMark/GFM/math tokenizer, single-owner interaction settlement, composer preflight, and transcript trajectory ledger | `@pretty-aui/core`                                       |
 | [`@pretty-aui/acp`](./packages/acp/README.md)           | Agent Client Protocol (ACP v1 & v2) controller, live-vs-replay telemetry provenance, WebSocket & Streamable HTTP connectors, and CSP-safe `jitless` Zod initialization                                                                                                                | `@pretty-aui/session`, `@agentclientprotocol/sdk`, `zod` |
-| [`pretty-aui`](./packages/cli/README.md)                | Zero-dependency multi-target source-copy CLI (`init`, `add`, `diff`, `vendor`) owning canonical `web-dom` recipes, `@layer aui.*` stylesheets, `// @ts-check` JSDoc `.js` output, and bundler-free browser ESM artifacts                                                              | `0`                                                      |
+| [`@pretty-aui/cli`](./packages/cli/README.md)           | Zero-dependency multi-target source-copy CLI (`init`, `add`, `diff`, `sync`, `check`, `vendor`) owning canonical `web-dom` recipes, `@layer aui.*` stylesheets, `// @ts-check` JSDoc `.js` output, and bundler-free browser ESM artifacts                                             | `0`                                                      |
 
 ## Quick Start
 
-> Prerelease candidates publish under the `next` dist-tag (`@pretty-aui/core@next`, `pretty-aui@next`) until promoted to `latest`.
+> Prerelease candidates publish under `@pretty-aui/*` (`@pretty-aui/core@0.0.1-rc.1`, `@pretty-aui/cli@0.0.1-rc.1`).
 
 ### Bundled TypeScript Projects (`target: "web-dom"`)
 
 ```bash
 pnpm add @pretty-aui/core@next @pretty-aui/session@next @pretty-aui/acp@next
-pnpm add -D pretty-aui@next
+pnpm add -D @pretty-aui/cli@next
 
 pnpm exec pretty-aui init --target web-dom --lang ts --import-mode package
 pnpm exec pretty-aui add dialog drawer session-panel
@@ -40,18 +40,18 @@ pnpm add @pretty-aui/design@next
 ### Bundler-Free / Static / Strict-CSP Hosts
 
 ```bash
-npx pretty-aui@next vendor public/assets/vendor --packages core,wikilink
-npx pretty-aui@next init --target web-dom --lang js --import-mode vendor \
+npx @pretty-aui/cli@next vendor public/assets/vendor --packages core,wikilink
+npx @pretty-aui/cli@next init --target web-dom --lang js --import-mode vendor \
   --vendor-dir public/assets/vendor \
   --ui-dir public/assets/ui \
   --css-dir public/assets/styles
-npx pretty-aui@next add color-scheme-bootstrap hover-preview relationship-graph
+npx @pretty-aui/cli@next add color-scheme-bootstrap hover-preview relationship-graph
 ```
 
 Track local edits safely across upgrades:
 
 ```bash
-npx pretty-aui@next diff --check
+npx @pretty-aui/cli@next diff --check
 ```
 
 ## Workbenches & Verification

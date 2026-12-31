@@ -1,6 +1,6 @@
 {
   "name": "@pretty-aui/wikilink",
-  "version": "0.3.0-rc.1",
+  "version": "0.0.1-rc.1",
   "description": "Zero-DOM knowledge navigation engines: OFM syntax scanner, hover-preview state & allowlist sanitizer, typed-array force graph solver, and outline/relation controllers.",
   "repository": {
     "type": "git",

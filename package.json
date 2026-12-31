@@ -1,6 +1,6 @@
 {
   "name": "pretty-aui-workspace",
-  "version": "0.3.0-rc.1",
+  "version": "0.0.1-rc.1",
   "private": true,
   "description": "Language- and platform-agnostic semantic design system, zero-DOM behavioral engines, and multi-target UI recipe registry.",
   "repository": {
@@ -46,7 +46,7 @@
     "esbuild": "^0.28.2",
     "jsdom": "27.4.0",
     "prettier": "^3.9.0",
-    "pretty-aui": "workspace:*",
+    "@pretty-aui/cli": "workspace:*",
     "publint": "^0.3.24",
     "typescript": "7.0.2",
     "vitest": "4.1.11",

@@ -8,6 +8,7 @@ import {
 } from "./config.js";
 import { runDiffCommand } from "./diff.js";
 import { atomicWriteIfChanged, type AtomicWriteOptions } from "./fs-replace.js";
+import { runSyncCommand } from "./sync.js";
 import { runVendorCommand } from "./vendor.js";
 
 export interface CliIo {
@@ -75,10 +76,12 @@ export async function runCli(
   const stderr = io.stderr ?? ((line: string) => console.error(line));
 
   const helpText =
-    "Usage: pretty-aui <init|add|diff|vendor> [options]\n" +
+    "Usage: pretty-aui <init|add|diff|vendor|sync|check> [options]\n" +
     "  init [--target web-dom] [--lang ts|js] [--import-mode package|vendor] [--vendor-dir <dir>] [--ui-dir <dir>] [--css-dir <dir>] [--overwrite]\n" +
     "  add <recipes...> [--overwrite] [--config <path>]\n" +
     "  diff [recipes...] [--check] [--config <path>]\n" +
+    "  sync [--overwrite] [--check] [--config <path>]\n" +
+    "  check [--config <path>]\n" +
     "  vendor <dir> [--target web-dom] [--packages core,wikilink,session,acp | --entries @pretty-aui/core/dom,...] [--overwrite] [--check]\n" +
     "    Synchronizes <dir> to the exact selected ESM closure, pruning unmodified extra vendor files while refusing to overwrite or delete modified/unknown files without --overwrite.";
 
@@ -273,6 +276,24 @@ export async function runCli(
       });
     }
 
+    if (subcommand === "sync" || subcommand === "check") {
+      const allowed =
+        subcommand === "check" ? ["config"] : ["overwrite", "check", "config"];
+      if (!assertAllowedFlags(allowed)) return 2;
+      if (parsed.positionals.length > 0) {
+        stderr(`Unexpected positional arguments for "${subcommand}"`);
+        return 2;
+      }
+      return await runSyncCommand({
+        configPath,
+        check: subcommand === "check" || parsed.flags.get("check") === true,
+        overwrite: parsed.flags.get("overwrite") === true,
+        stdout,
+        stderr,
+        ...(io.writeOptions ? { writeOptions: io.writeOptions } : {}),
+      });
+    }
+
     stderr(`Unknown subcommand "${subcommand}"`);
     return 2;
   } catch (err) {
@@ -284,5 +305,6 @@ export async function runCli(
 export * from "./config.js";
 export * from "./diff.js";
 export * from "./fs-replace.js";
+export * from "./sync.js";
 export * from "./vendor.js";
 export * from "./add.js";

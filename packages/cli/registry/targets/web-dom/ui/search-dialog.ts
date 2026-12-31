@@ -61,7 +61,17 @@ const activeEnhancements = /* @__PURE__ */ new WeakMap<
   DisposeBag
 >();
 
-function toSafeHref(rawUrl: string, doc: Document): string | null {
+function documentBase(doc: Document): URL | null {
+  const uri = doc.baseURI;
+  try {
+    return new URL(uri && uri !== "about:blank" ? uri : "http://localhost/");
+  } catch {
+    return null;
+  }
+}
+
+function toSafeHref(rawUrl: string, base: URL | null): string | null {
+  if (!base) return null;
   // Reject any ASCII control characters (newlines/tabs/NULs that URL parsers silently strip).
   if (/[\u0000-\u001f\u007f]/.test(rawUrl)) return null;
   const trimmed = rawUrl.trim();
@@ -71,11 +81,6 @@ function toSafeHref(rawUrl: string, doc: Document): string | null {
 
   const isExplicitHttp = /^https?:\/\//i.test(trimmed);
   try {
-    const base = new URL(
-      doc.baseURI && doc.baseURI !== "about:blank"
-        ? doc.baseURI
-        : "http://localhost/",
-    );
     const parsed = isExplicitHttp ? new URL(trimmed) : new URL(trimmed, base);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       return null;
@@ -98,10 +103,11 @@ function toSafeHref(rawUrl: string, doc: Document): string | null {
 function renderDefaultEnhancedResult(
   result: EnhancedSearchResult,
   doc: Document,
+  base: URL | null,
 ): HTMLLIElement {
   const item = doc.createElement("li");
   item.className = "aui-search-dialog__result";
-  const safeHref = toSafeHref(result.url, doc);
+  const safeHref = toSafeHref(result.url, base);
   let wrapper: HTMLElement;
   if (safeHref) {
     const link = doc.createElement("a");
@@ -289,11 +295,13 @@ export function enhanceSearchPanel(
       if (!isLatest) return false;
       const resolvedQuery = latestDispatchedQuery;
       const customRender = options.onResultRender;
+      const base =
+        customRender || !payload.results.length ? null : documentBase(doc);
       results.replaceChildren(
         ...payload.results.map((entry) =>
           customRender
             ? customRender(entry, doc)
-            : renderDefaultEnhancedResult(entry, doc),
+            : renderDefaultEnhancedResult(entry, doc, base),
         ),
       );
       const total = payload.total ?? payload.results.length;

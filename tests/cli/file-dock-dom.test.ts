@@ -4053,6 +4053,17 @@ describe("Workbench companion dock, pinned organizer, file tree, and file viewer
     expect(dockCss).toContain("to left");
     expect(dockCss).toContain("aui-dock-status-pulse");
     expect(dockCss).toContain("--aui-state-success-solid");
+
+    const fileTreeCss = readFileSync(
+      resolve(
+        process.cwd(),
+        "packages/cli/registry/targets/web-dom/styles/file-tree.css",
+      ),
+      "utf8",
+    );
+    expect(fileTreeCss).toContain("--aui-tree-indent: var(--aui-space-2)");
+    expect(fileTreeCss).not.toContain("16px + 6px");
+    expect(fileTreeCss).toContain(".aui-file-tree__row::before");
   });
 
   it("checks line endings across pages without rejecting a split CRLF", async () => {
@@ -4770,34 +4781,28 @@ describe("Workbench companion dock, pinned organizer, file tree, and file viewer
       expect(pageHeader.firstElementChild?.contains(pageWsControl)).toBe(true);
       expect(pageHost.querySelector(".aui-files-page__path")).toBeNull();
 
-      // 2. External/read-only Markdown starts in Preview with enabled Raw toggle
-      viewer.setDocument({
-        kind: "markdown",
-        relativePath: ".references/pretty-aui/README.md",
-        content:
-          "# Title\r\n\r\nSecond paragraph\r\n## Details\r\nLine five\r\n",
-        size: 52,
-        eof: true,
-        editable: false,
-        notEditableReason: "Files outside the workspace are read-only.",
-      });
-      expect(viewer.getMode()).toBe("view");
-      expect(
-        viewerHost.querySelector(".aui-file-viewer__markdown"),
-      ).not.toBeNull();
+      // 2. External/read-only Markdown opened with { initialMode: "raw" } starts in Raw mode and toggles Raw <-> Preview
+      viewer.setDocument(
+        {
+          kind: "markdown",
+          relativePath: ".references/pretty-aui/README.md",
+          content:
+            "# Title\r\n\r\nSecond paragraph\r\n## Details\r\nLine five\r\n",
+          size: 52,
+          eof: true,
+          editable: false,
+          notEditableReason: "Files outside the workspace are read-only.",
+        },
+        { initialMode: "raw" },
+      );
+      expect(viewer.getMode()).toBe("raw");
+      expect(viewerHost.querySelector(".aui-file-viewer__markdown")).toBeNull();
 
       const toggleBtn = viewerHost.querySelector<HTMLButtonElement>(
         'button[data-viewer-action="toggle-mode"]',
       )!;
       expect(toggleBtn.hidden).toBe(false);
       expect(toggleBtn.disabled).toBe(false);
-      expect(toggleBtn.dataset["mode"]).toBe("view");
-      expect(toggleBtn.dataset["nextMode"]).toBe("raw");
-      expect(toggleBtn.getAttribute("aria-label")).toBe("Raw");
-
-      // Switch Preview -> Raw
-      toggleBtn.click();
-      await vi.waitFor(() => expect(viewer.getMode()).toBe("raw"));
       expect(toggleBtn.dataset["mode"]).toBe("raw");
       expect(toggleBtn.dataset["nextMode"]).toBe("view");
       expect(toggleBtn.getAttribute("aria-label")).toBe("Preview");
@@ -4884,12 +4889,52 @@ describe("Workbench companion dock, pinned organizer, file tree, and file viewer
         },
       ]);
 
-      // Switch Raw -> Preview
+      // Switch Raw -> Preview -> Raw
       toggleBtn.click();
       await vi.waitFor(() => expect(viewer.getMode()).toBe("view"));
+      expect(toggleBtn.dataset["mode"]).toBe("view");
+      expect(toggleBtn.dataset["nextMode"]).toBe("raw");
+      expect(toggleBtn.getAttribute("aria-label")).toBe("Raw");
       expect(
         viewerHost.querySelector(".aui-file-viewer__markdown"),
       ).not.toBeNull();
+
+      toggleBtn.click();
+      await vi.waitFor(() => expect(viewer.getMode()).toBe("raw"));
+      expect(
+        viewerHost.querySelector<HTMLTextAreaElement>(
+          "textarea.aui-file-viewer__editor",
+        )?.readOnly,
+      ).toBe(true);
+
+      // 3. External/read-only plain-text opened with { initialMode: "raw" } also starts in Raw and toggles Raw <-> View
+      viewer.setDocument(
+        {
+          kind: "text",
+          relativePath: ".references/pretty-aui/src/index.ts",
+          content: "export const x = 1;\nexport const y = 2;\n",
+          size: 40,
+          eof: true,
+          editable: false,
+          notEditableReason: "Files outside the workspace are read-only.",
+        },
+        { initialMode: "raw" },
+      );
+      expect(viewer.getMode()).toBe("raw");
+      expect(toggleBtn.getAttribute("aria-label")).toBe("View");
+      expect(
+        viewerHost.querySelector<HTMLTextAreaElement>(
+          "textarea.aui-file-viewer__editor",
+        )?.readOnly,
+      ).toBe(true);
+      toggleBtn.click();
+      await vi.waitFor(() => expect(viewer.getMode()).toBe("view"));
+      expect(toggleBtn.getAttribute("aria-label")).toBe("Raw");
+      expect(
+        viewerHost.querySelector(".aui-file-viewer__source"),
+      ).not.toBeNull();
+      toggleBtn.click();
+      await vi.waitFor(() => expect(viewer.getMode()).toBe("raw"));
     } finally {
       page.destroy();
       nav.destroy();

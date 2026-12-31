@@ -1,12 +1,17 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { PUBLISHABLE_PACKAGES, tarballFilename } from "./pack-packages.mjs";
+import {
+  PUBLISHABLE_PACKAGES,
+  parseSha256Sums,
+  tarballFilename,
+} from "./pack-packages.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const SAFE_TARBALL_RE = /^[a-z0-9][a-z0-9._-]*\.tgz$/i;
+const ABBREVIATED_PACKUMENT_ACCEPT =
+  "application/vnd.npm.install-v1+json, application/json;q=0.8";
 
 export function parseSemver(raw) {
   const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(
@@ -48,11 +53,12 @@ export function compareSemver(aRaw, bRaw) {
 }
 
 /**
- * Four-state registry lookup & promotion eligibility decision:
+ * Five-outcome registry lookup & monotonic `latest` promotion decision:
  * - "network_error": HTTP/transport failure -> HARD STOP
- * - "absent_or_stage_only": brand-new package or only 0.0.0-stage.* versions -> allow initial latest
- * - "prerelease_latest": no stable version ever published, latest is an older RC -> allow iff candidate > currentLatest
- * - "stable_history_present": at least one non-prerelease version exists -> forbid prerelease from touching latest; allow stable iff candidate > currentLatest
+ * - "staging_channel_only": `alpha` or `stage` prereleases never touch `latest`
+ * - "absent_or_stage_only": brand-new package or only `0.0.0-stage.*` versions -> allow initial `latest`
+ * - "prerelease_latest": no stable version ever published, `latest` is an older/current RC -> allow iff `candidate >= currentLatest`
+ * - "stable_history_present": at least one non-prerelease version exists -> forbid prereleases from touching `latest`; allow stable iff `candidate >= currentLatest`
  */
 export function evaluatePromotionPolicy(packumentState, candidateVersion) {
   if (packumentState.kind === "network_error") {
@@ -145,6 +151,7 @@ export async function fetchPackumentState(
   packageName,
   registryOrigin = "https://registry.npmjs.org",
   fetchImpl = fetch,
+  timeoutMs = 15_000,
 ) {
   const encoded = packageName.startsWith("@")
     ? `@${encodeURIComponent(packageName.slice(1))}`
@@ -153,7 +160,8 @@ export async function fetchPackumentState(
   let res;
   try {
     res = await fetchImpl(url, {
-      headers: { accept: "application/json" },
+      headers: { accept: ABBREVIATED_PACKUMENT_ACCEPT },
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
     return {
@@ -192,17 +200,72 @@ function defaultRunNpm(args, env = process.env) {
   return res;
 }
 
-export async function executeGroupPublish(options) {
+function logNpmTranscript(prefix, res) {
+  const out = [res.stdout?.trim(), res.stderr?.trim()]
+    .filter(Boolean)
+    .join("\n");
+  if (out) {
+    console.log(`${prefix}\n${out}`);
+  }
+}
+
+function writeReceiptFile(receiptOut, receipt) {
+  if (!receiptOut) return;
+  const abs = resolve(receiptOut);
+  mkdirSync(dirname(abs), { recursive: true });
+  writeFileSync(abs, `${JSON.stringify(receipt, null, 2)}\n`);
+}
+
+function buildReceipt({
+  repoSlug,
+  gitTag,
+  commitSha,
+  version,
+  promotionStatus,
+  previousDistTags,
+  finalDistTags,
+  artifacts,
+  includeVerifiedAt = true,
+}) {
+  return {
+    repo: repoSlug,
+    tag: gitTag,
+    commit_sha: commitSha,
+    version,
+    promotion_status: promotionStatus,
+    previous_dist_tags: previousDistTags,
+    final_dist_tags: finalDistTags,
+    artifacts: artifacts.map(({ name, filename, sha256, integrity }) => ({
+      name,
+      filename,
+      sha256,
+      integrity,
+    })),
+    ...(includeVerifiedAt ? { verified_at: new Date().toISOString() } : {}),
+  };
+}
+
+function sleepMs(ms) {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+export async function executeGroupPublish(options = {}) {
   const {
     packagesDir = join(repoRoot, ".local", "package"),
     registryOrigin = "https://registry.npmjs.org",
     mode = "dry-run", // "dry-run" | "upload" | "promote" | "full"
+    offline = false,
     provenance = false,
     receiptOut,
+    repoSlug = process.env.GITHUB_REPOSITORY ?? "wowfun/pretty-aui",
     commitSha = process.env.GITHUB_SHA ?? "local",
     gitTag = process.env.GITHUB_REF_NAME ?? null,
     runNpm = defaultRunNpm,
     fetchImpl = fetch,
+    timeoutMs = 15_000,
+    readBackRetries = 4,
+    retryDelayMs = 2_000,
   } = options;
 
   const rootPkg = JSON.parse(
@@ -210,28 +273,23 @@ export async function executeGroupPublish(options) {
   );
   const version = rootPkg.version;
   const sumsPath = join(packagesDir, "SHA256SUMS.txt");
-  if (!existsSync(sumsPath)) {
+  let sumsText;
+  try {
+    sumsText = readFileSync(sumsPath, "utf8");
+  } catch {
     throw new Error(`Missing ${sumsPath}; run "pnpm check:package" first.`);
   }
-  const shaMap = new Map(
-    readFileSync(sumsPath, "utf8")
-      .trim()
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .map((line) => {
-        const [sha, fname] = line.trim().split(/\s+/, 2);
-        return [fname, sha];
-      }),
-  );
+  const shaMap = parseSha256Sums(sumsText);
 
   const artifacts = PUBLISHABLE_PACKAGES.map((pkg) => {
     const filename = tarballFilename(pkg.name, version);
-    if (!SAFE_TARBALL_RE.test(filename)) {
-      throw new Error(`Unsafe tarball filename: ${filename}`);
-    }
     const tgzPath = join(packagesDir, filename);
-    if (!existsSync(tgzPath)) throw new Error(`Missing tarball: ${tgzPath}`);
-    const bytes = readFileSync(tgzPath);
+    let bytes;
+    try {
+      bytes = readFileSync(tgzPath);
+    } catch {
+      throw new Error(`Missing tarball: ${tgzPath}`);
+    }
     const sha256 = createHash("sha256").update(bytes).digest("hex");
     if (shaMap.get(filename) !== sha256) {
       throw new Error(`SHA-256 mismatch for ${filename}`);
@@ -239,6 +297,24 @@ export async function executeGroupPublish(options) {
     const integrity = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
     return { name: pkg.name, version, filename, tgzPath, sha256, integrity };
   });
+
+  const fetchAllStates = async () => {
+    const entries = await Promise.all(
+      artifacts.map(
+        async (art) =>
+          [
+            art.name,
+            await fetchPackumentState(
+              art.name,
+              registryOrigin,
+              fetchImpl,
+              timeoutMs,
+            ),
+          ] ?? [],
+      ),
+    );
+    return new Map(entries);
+  };
 
   const registryArgs = registryOrigin ? ["--registry", registryOrigin] : [];
   const parsed = parseSemver(version);
@@ -248,7 +324,45 @@ export async function executeGroupPublish(options) {
       : "next";
 
   if (mode === "dry-run" || mode === "upload" || mode === "full") {
+    const preUploadStates =
+      mode === "dry-run" && offline ? null : await fetchAllStates();
+
     for (const art of artifacts) {
+      const state = preUploadStates?.get(art.name);
+      if (state) {
+        if (state.kind === "network_error") {
+          throw new Error(
+            `Registry lookup error for ${art.name}: ${state.error}`,
+          );
+        }
+        const existingVer =
+          state.kind === "found" ? state.versionMap?.[art.version] : undefined;
+        if (existingVer) {
+          const remoteIntegrity = existingVer.dist?.integrity;
+          if (remoteIntegrity === art.integrity) {
+            console.log(
+              `[upload] ${art.name}@${art.version} already uploaded with matching integrity; skipping.`,
+            );
+            continue;
+          }
+          throw new Error(
+            `Integrity conflict on ${art.name}@${art.version}: remote=${remoteIntegrity} !== local=${art.integrity}. Bump lockstep version across all 6 packages.`,
+          );
+        }
+        if (uploadTag === "next" && state.kind === "found") {
+          const currentNext = state.distTags["next"];
+          if (
+            currentNext &&
+            !/^0\.0\.0-stage\./.test(currentNext) &&
+            compareSemver(art.version, currentNext) < 0
+          ) {
+            throw new Error(
+              `Refusing to move "next" dist-tag backwards on ${art.name} from ${currentNext} to ${art.version}.`,
+            );
+          }
+        }
+      }
+
       if (mode === "dry-run") {
         const res = runNpm([
           "publish",
@@ -265,32 +379,8 @@ export async function executeGroupPublish(options) {
             `npm publish --dry-run failed for ${art.filename}:\n${res.stderr}`,
           );
         }
+        logNpmTranscript(`[dry-run] ${art.name}@${art.version}`, res);
         continue;
-      }
-
-      const state = await fetchPackumentState(
-        art.name,
-        registryOrigin,
-        fetchImpl,
-      );
-      if (state.kind === "network_error") {
-        throw new Error(
-          `Registry lookup error for ${art.name}: ${state.error}`,
-        );
-      }
-      const existingVer =
-        state.kind === "found" ? state.versionMap[art.version] : undefined;
-      if (existingVer) {
-        const remoteIntegrity = existingVer.dist?.integrity;
-        if (remoteIntegrity === art.integrity) {
-          console.log(
-            `[upload] ${art.name}@${art.version} already uploaded with matching integrity; skipping.`,
-          );
-          continue;
-        }
-        throw new Error(
-          `Integrity conflict on ${art.name}@${art.version}: remote=${remoteIntegrity} !== local=${art.integrity}. Bump lockstep version across all 6 packages.`,
-        );
       }
 
       const pubArgs = [
@@ -309,29 +399,55 @@ export async function executeGroupPublish(options) {
           `npm publish failed for ${art.filename}:\n${res.stdout}\n${res.stderr}`,
         );
       }
+      logNpmTranscript(`[upload] ${art.name}@${art.version}`, res);
+    }
+
+    // In online dry-run mode, also rehearse promotion policy against simulated post-upload state
+    if (mode === "dry-run" && preUploadStates) {
+      for (const art of artifacts) {
+        const state = preUploadStates.get(art.name);
+        const decision = evaluatePromotionPolicy(state, art.version);
+        if (
+          !decision.allowed &&
+          !(
+            decision.state === "stable_history_present" &&
+            parsed.prerelease.length > 0
+          ) &&
+          decision.state !== "staging_channel_only"
+        ) {
+          throw new Error(
+            `Dry-run promotion rehearsal blocked for ${art.name}@${art.version}: ${decision.reason}`,
+          );
+        }
+      }
     }
   }
 
   const previousDistTags = {};
   const finalDistTags = {};
   let promotionStatus =
-    mode === "upload" || mode === "dry-run" ? "not_requested" : "pending";
+    mode === "upload"
+      ? "uploaded_to_staging_tag"
+      : mode === "dry-run"
+        ? "dry_run_verified"
+        : "pending";
 
   if (mode === "promote" || mode === "full") {
+    const prePromoteStates = await fetchAllStates();
     const decisions = [];
     for (const art of artifacts) {
-      const state = await fetchPackumentState(
-        art.name,
-        registryOrigin,
-        fetchImpl,
-      );
+      const state = prePromoteStates.get(art.name);
       const decision = evaluatePromotionPolicy(state, art.version);
       if (!decision.allowed) {
         if (
-          decision.state === "stable_history_present" &&
+          (decision.state === "stable_history_present" ||
+            decision.state === "staging_channel_only") &&
           parsed.prerelease.length > 0
         ) {
-          promotionStatus = "kept_on_next_due_to_stable_history";
+          promotionStatus =
+            decision.state === "staging_channel_only"
+              ? "kept_on_staging_channel"
+              : "kept_on_next_due_to_stable_history";
           decisions.length = 0;
           break;
         }
@@ -339,7 +455,7 @@ export async function executeGroupPublish(options) {
           `Promotion blocked for ${art.name}@${art.version}: ${decision.reason}`,
         );
       }
-      if (state.kind !== "found" || !state.versionMap[art.version]) {
+      if (state.kind !== "found" || !state.versionMap?.[art.version]) {
         throw new Error(
           `Cannot promote ${art.name}@${art.version}: version not found on registry.`,
         );
@@ -355,32 +471,20 @@ export async function executeGroupPublish(options) {
 
     if (decisions.length > 0) {
       promotionStatus = "INCOMPLETE_PROMOTION";
-      if (receiptOut) {
-        mkdirSync(dirname(resolve(receiptOut)), { recursive: true });
-        writeFileSync(
-          resolve(receiptOut),
-          JSON.stringify(
-            {
-              repo: "wowfun/pretty-aui",
-              tag: gitTag,
-              commit_sha: commitSha,
-              version,
-              promotion_status: promotionStatus,
-              previous_dist_tags: previousDistTags,
-              artifacts: artifacts.map(
-                ({ name, filename, sha256, integrity }) => ({
-                  name,
-                  filename,
-                  sha256,
-                  integrity,
-                }),
-              ),
-            },
-            null,
-            2,
-          ) + "\n",
-        );
-      }
+      writeReceiptFile(
+        receiptOut,
+        buildReceipt({
+          repoSlug,
+          gitTag,
+          commitSha,
+          version,
+          promotionStatus,
+          previousDistTags,
+          finalDistTags,
+          artifacts,
+          includeVerifiedAt: false,
+        }),
+      );
 
       for (const { art, decision } of decisions) {
         if (!decision.alreadyCurrent) {
@@ -396,47 +500,54 @@ export async function executeGroupPublish(options) {
               `dist-tag add latest failed for ${art.name}@${art.version}:\n${tagRes.stderr}`,
             );
           }
+          logNpmTranscript(`[promote] ${art.name}@${art.version}`, tagRes);
         }
-        const verifyState = await fetchPackumentState(
-          art.name,
-          registryOrigin,
-          fetchImpl,
-        );
-        if (
-          verifyState.kind !== "found" ||
-          verifyState.distTags["latest"] !== art.version
+
+        let verified = false;
+        for (
+          let attempt = 1;
+          attempt <= Math.max(1, readBackRetries);
+          attempt += 1
         ) {
+          const verifyState = await fetchPackumentState(
+            art.name,
+            registryOrigin,
+            fetchImpl,
+            timeoutMs,
+          );
+          if (
+            verifyState.kind === "found" &&
+            verifyState.distTags["latest"] === art.version
+          ) {
+            finalDistTags[art.name] = verifyState.distTags;
+            verified = true;
+            break;
+          }
+          if (attempt < readBackRetries) {
+            await sleepMs(retryDelayMs * attempt);
+          }
+        }
+        if (!verified) {
           throw new Error(
-            `Read-back verification failed for ${art.name} latest dist-tag.`,
+            `Read-back verification failed for ${art.name} latest dist-tag after ${readBackRetries} attempts.`,
           );
         }
-        finalDistTags[art.name] = verifyState.distTags;
       }
       promotionStatus = "promoted_and_verified";
     }
   }
 
-  const receipt = {
-    repo: "wowfun/pretty-aui",
-    tag: gitTag,
-    commit_sha: commitSha,
+  const receipt = buildReceipt({
+    repoSlug,
+    gitTag,
+    commitSha,
     version,
-    promotion_status: promotionStatus,
-    previous_dist_tags: previousDistTags,
-    final_dist_tags: finalDistTags,
-    artifacts: artifacts.map(({ name, filename, sha256, integrity }) => ({
-      name,
-      filename,
-      sha256,
-      integrity,
-    })),
-    verified_at: new Date().toISOString(),
-  };
-
-  if (receiptOut) {
-    mkdirSync(dirname(resolve(receiptOut)), { recursive: true });
-    writeFileSync(resolve(receiptOut), JSON.stringify(receipt, null, 2) + "\n");
-  }
+    promotionStatus,
+    previousDistTags,
+    finalDistTags,
+    artifacts,
+  });
+  writeReceiptFile(receiptOut, receipt);
   return receipt;
 }
 
@@ -447,6 +558,7 @@ const isDirectMain =
 if (isDirectMain) {
   const argv = process.argv.slice(2);
   const dryRun = argv.includes("--dry-run");
+  const offline = argv.includes("--offline");
   const uploadOnly = argv.includes("--upload-only");
   const promoteOnly = argv.includes("--promote-only");
   const confirm = argv.includes("--confirm-release");
@@ -471,6 +583,7 @@ if (isDirectMain) {
         : "full";
   await executeGroupPublish({
     mode,
+    offline,
     provenance,
     ...(getArg("--packages-dir")
       ? { packagesDir: resolve(getArg("--packages-dir")) }

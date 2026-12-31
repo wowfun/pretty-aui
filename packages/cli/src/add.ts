@@ -4,8 +4,10 @@ import {
   getCliPackageRoot,
   loadConfig,
   loadRegistryManifest,
-  planManagedFiles,
+  planFromConfig,
+  saveConfig,
 } from "./config.js";
+import { classifyPlannedBuffer } from "./diff.js";
 import {
   assertNoSymlinkAncestors,
   atomicReplaceBytes,
@@ -28,20 +30,24 @@ export async function runAddCommand(options: {
   }
 
   try {
-    const { config, configDir } = await loadConfig(options.configPath);
+    const { config, configDir, absConfigPath } = await loadConfig(
+      options.configPath,
+    );
     const manifest = await loadRegistryManifest(config.target, "add");
     const cliRoot = getCliPackageRoot();
 
     const uiDirAbs = await validateTargetRoot(
       resolve(configDir, config.uiDir),
       [cliRoot],
+      { forbidExactDirs: [configDir] },
     );
     const cssDirAbs = await validateTargetRoot(
       resolve(configDir, config.cssDir),
       [cliRoot],
+      { forbidExactDirs: [configDir] },
     );
 
-    const planned = await planManagedFiles(
+    const { planned } = await planFromConfig(
       manifest,
       config,
       configDir,
@@ -59,23 +65,27 @@ export async function runAddCommand(options: {
 
     // Preflight and read existing destination files once before writing any file
     const inspected = await Promise.all(
-      planned.map(async (item) => ({
-        item,
-        expectedBytes: Buffer.from(item.expectedText, "utf8"),
-        existingBytes: await readExistingRegularFile(item.absPath),
-      })),
+      planned.map(async (item) => {
+        const existingBytes = await readExistingRegularFile(item.absPath);
+        const classified = classifyPlannedBuffer(item, existingBytes, {
+          includeDiff: false,
+        });
+        return {
+          item,
+          expectedBytes: Buffer.from(item.expectedText, "utf8"),
+          classified,
+        };
+      }),
     );
 
-    for (const { item, expectedBytes, existingBytes } of inspected) {
-      if (existingBytes !== null) {
-        if (Buffer.compare(existingBytes, expectedBytes) === 0) {
-          options.stdout(`unchanged\t${item.relPath}`);
-          continue;
-        }
-        if (!options.overwrite) {
-          options.stdout(`preserved\t${item.relPath}`);
-          continue;
-        }
+    for (const { item, expectedBytes, classified } of inspected) {
+      if (classified.state === "clean") {
+        options.stdout(`unchanged\t${item.relPath}`);
+        continue;
+      }
+      if (classified.state === "modified" && !options.overwrite) {
+        options.stdout(`preserved\t${item.relPath}`);
+        continue;
       }
 
       await atomicReplaceBytes(
@@ -85,6 +95,18 @@ export async function runAddCommand(options: {
       );
       options.stdout(`installed\t${item.relPath}`);
     }
+
+    const mergedComponents = [...(config.components ?? [])];
+    for (const recipeName of options.recipes) {
+      if (!mergedComponents.includes(recipeName)) {
+        mergedComponents.push(recipeName);
+      }
+    }
+    await saveConfig(
+      absConfigPath,
+      { ...config, components: mergedComponents },
+      options.writeOptions,
+    );
 
     return 0;
   } catch (err) {

@@ -17,7 +17,7 @@ Language- and platform-agnostic semantic design system, zero-dependency headless
 
 ## Quick Start
 
-> Prerelease candidates publish under `@pretty-aui/*` (`@pretty-aui/core@0.0.1-rc.1`, `@pretty-aui/cli@0.0.1-rc.1`).
+> Prerelease builds publish under the `@pretty-aui/*` scope on the `next` dist-tag (`@pretty-aui/core@next`, `@pretty-aui/cli@next`).
 
 ### Bundled TypeScript Projects (`target: "web-dom"`)
 
@@ -48,10 +48,10 @@ npx @pretty-aui/cli@next init --target web-dom --lang js --import-mode vendor \
 npx @pretty-aui/cli@next add color-scheme-bootstrap hover-preview relationship-graph
 ```
 
-Track local edits safely across upgrades:
+Verify managed UI recipes, stylesheets, and vendor closures against `pretty-aui.json`:
 
 ```bash
-npx @pretty-aui/cli@next diff --check
+npx @pretty-aui/cli@next check
 ```
 
 ## Workbenches & Verification

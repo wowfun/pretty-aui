@@ -111,6 +111,7 @@ node --input-type=module <<'NODE'
 import fs from 'node:fs';
 const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
 pkg.scripts = {
+  version: 'pretty-aui --version',
   vendor: 'pretty-aui vendor public/vendor',
   vendorCheck: 'pretty-aui vendor public/vendor --check',
   initVendor: 'pretty-aui init --target web-dom --lang js --import-mode vendor --vendor-dir public/vendor --ui-dir public/ui --css-dir public/styles',
@@ -118,11 +119,13 @@ pkg.scripts = {
   diffVendor: 'pretty-aui diff dialog hover-preview session-panel --check',
   initPkg: 'pretty-aui init --target web-dom --lang ts --import-mode package --ui-dir src/ui --css-dir src/styles --config pretty-aui.pkg.json',
   addPkg: 'pretty-aui add dialog hover-preview session-panel --config pretty-aui.pkg.json',
-  diffPkg: 'pretty-aui diff dialog hover-preview session-panel --check --config pretty-aui.pkg.json'
+  checkPkg: 'pretty-aui check --config pretty-aui.pkg.json',
+  diffPkg: 'pretty-aui diff --check --config pretty-aui.pkg.json'
 };
 fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2));
 NODE
 
+"$manager" run version
 "$manager" run vendor
 "$manager" run vendorCheck
 "$manager" run initVendor
@@ -130,6 +133,7 @@ NODE
 "$manager" run diffVendor
 "$manager" run initPkg
 "$manager" run addPkg
+"$manager" run checkPkg
 "$manager" run diffPkg
 
 # Negative exit checks: unknown target and missing recipe must exit non-zero

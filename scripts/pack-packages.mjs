@@ -18,6 +18,19 @@ export function tarballFilename(packageName, version) {
   return `${packageName.replace(/^@/, "").replace("/", "-")}-${version}.tgz`;
 }
 
+export function parseSha256Sums(sumsText) {
+  return new Map(
+    String(sumsText)
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => {
+        const [hash, file] = line.trim().split(/\s+/, 2);
+        return [file, hash];
+      }),
+  );
+}
+
 if (
   process.argv[1] &&
   resolve(process.argv[1]) === fileURLToPath(import.meta.url)

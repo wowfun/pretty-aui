@@ -1074,31 +1074,47 @@ try {
   tsApi.close();
 }
 
-// Self-verify all generated JSDoc .js recipes with `tsc --allowJs --checkJs --strict --noEmit`
-await writeFile(
-  jsRecipeConfigPath,
-  JSON.stringify(
-    {
-      extends: "../../tsconfig.base.json",
-      compilerOptions: {
-        allowJs: true,
-        checkJs: true,
-        exactOptionalPropertyTypes: false,
-        noEmit: true,
-        paths: sharedPaths,
-      },
-      include: ["../../packages/cli/dist/registry/targets/web-dom/js/**/*.js"],
-      exclude: [
-        "../../packages/cli/dist/registry/targets/web-dom/js/color-scheme-bootstrap.js",
-      ],
-    },
-    null,
-    2,
-  ),
-  "utf8",
+// Self-verify all generated JSDoc .js recipes under BOTH `strict: true` and `strict: false` (`checkJs`)
+const jsRecipeNonStrictConfigPath = resolve(
+  tempConfigDir,
+  "tsconfig.registry-js-nonstrict.json",
 );
+for (const [cfgPath, strictFlag] of [
+  [jsRecipeConfigPath, true],
+  [jsRecipeNonStrictConfigPath, false],
+]) {
+  await writeFile(
+    cfgPath,
+    JSON.stringify(
+      {
+        extends: "../../tsconfig.base.json",
+        compilerOptions: {
+          allowJs: true,
+          checkJs: true,
+          strict: strictFlag,
+          exactOptionalPropertyTypes: false,
+          skipLibCheck: !strictFlag,
+          noEmit: true,
+          paths: sharedPaths,
+        },
+        include: [
+          "../../packages/cli/dist/registry/targets/web-dom/js/**/*.js",
+        ],
+        exclude: [
+          "../../packages/cli/dist/registry/targets/web-dom/js/color-scheme-bootstrap.js",
+        ],
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+}
 try {
   execFileSync(process.execPath, [tscBin, "-p", jsRecipeConfigPath], {
+    stdio: "inherit",
+  });
+  execFileSync(process.execPath, [tscBin, "-p", jsRecipeNonStrictConfigPath], {
     stdio: "inherit",
   });
 } finally {

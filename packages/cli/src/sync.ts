@@ -1,59 +1,83 @@
-import { lstat, readFile, readdir, rm } from "node:fs/promises";
-import { dirname, join, relative, resolve } from "node:path";
+import { lstat, readFile, readdir, rm, stat } from "node:fs/promises";
+import { dirname, extname, join, relative, resolve } from "node:path";
 import {
   CliUsageError,
   getCliPackageRoot,
   loadConfig,
   loadRegistryManifest,
-  planManagedFiles,
+  planFromConfig,
+  saveConfig,
   type PrettyAuiConfig,
   type RegistryManifest,
 } from "./config.js";
-import { classifyPlannedFile } from "./diff.js";
+import { classifyPlannedBuffer, reportPlannedDrift } from "./diff.js";
 import {
   assertNoSymlinkAncestors,
   atomicReplaceBytes,
+  isSameOrInside,
+  pruneEmptyParentDirs,
   readExistingRegularFile,
   toPosixPath,
   validateTargetRoot,
+  walkManagedFiles,
   type AtomicWriteOptions,
 } from "./fs-replace.js";
 import { runVendorCommand } from "./vendor.js";
 
-const TMP_FILE_RE = /^\.pretty-aui-\d+-[0-9a-f-]+\.tmp$/;
-const HOST_SKIP_DIRS = new Set(["node_modules", ".git", ".local", "dist"]);
-const RELATIVE_JS_IMPORT_RE =
-  /(?:\b(?:from|import)\s*\(?\s*|@typedef\s*\{\s*import\(\s*)["'`](\.{1,2}\/[^"'`\s)]+\.js)["'`]/g;
+const DEFAULT_HOST_SKIP_DIRS = new Set([
+  "node_modules",
+  ".git",
+  ".local",
+  "dist",
+  "build",
+  "out",
+  "coverage",
+  ".next",
+  ".nuxt",
+  ".svelte-kit",
+  ".turbo",
+  ".cache",
+  ".output",
+  "target",
+  ".venv",
+  "venv",
+  "__pycache__",
+]);
 
-async function listManagedDirFiles(
-  dirAbs: string,
-  configDir: string,
-): Promise<string[]> {
-  const found: string[] = [];
-  const walk = async (cur: string): Promise<void> => {
-    let entries;
-    try {
-      entries = await readdir(cur, { withFileTypes: true });
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw err;
-    }
-    for (const entry of entries) {
-      const full = join(cur, entry.name);
-      const st = await lstat(full);
-      if (st.isSymbolicLink()) {
-        throw new Error(`Refusing symlink inside managed directory: ${full}`);
+const SCANNABLE_HOST_EXTS = new Set([
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".jsx",
+  ".ts",
+  ".mts",
+  ".cts",
+  ".tsx",
+]);
+
+const RELATIVE_JS_IMPORT_RE =
+  /(?:\b(?:from|import)\s*\(?\s*|@(?:typedef|type|param|returns)\s*\{[^}]*?\bimport\(\s*)["'`](\.{1,2}\/[^"'`\s)]+\.js)["'`]/g;
+
+/**
+ * Strips line comments (`// ...`) and non-JSDoc block comments (`/* ... *\/`,
+ * keeping `/** ... *\/` for JSDoc `import(...)` types) while leaving string
+ * literals intact so commented-out imports do not pull stale vendor chunks.
+ */
+function stripNonJsdocComments(sourceText: string): string {
+  return sourceText.replace(
+    /(["'`])(?:\\[\s\S]|(?!\1)[\s\S])*\1|\/\*\*[\s\S]*?\*\/|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g,
+    (token) => {
+      if (
+        token.startsWith('"') ||
+        token.startsWith("'") ||
+        token.startsWith("`") ||
+        token.startsWith("/**")
+      ) {
+        return token;
       }
-      if (st.isDirectory()) {
-        await walk(full);
-      } else if (st.isFile() && !TMP_FILE_RE.test(entry.name)) {
-        found.push(toPosixPath(relative(configDir, full)));
-      }
-    }
-  };
-  await walk(dirAbs);
-  found.sort();
-  return found;
+      return " ";
+    },
+  );
 }
 
 function collectVendorEntriesFromSource(
@@ -64,7 +88,8 @@ function collectVendorEntriesFromSource(
   manifest: RegistryManifest,
   outEntries: Set<string>,
 ): void {
-  for (const match of sourceText.matchAll(RELATIVE_JS_IMPORT_RE)) {
+  const cleaned = stripNonJsdocComments(sourceText);
+  for (const match of cleaned.matchAll(RELATIVE_JS_IMPORT_RE)) {
     const spec = match[1];
     if (!spec) continue;
     const targetAbs = resolve(fromFileDirAbs, spec);
@@ -93,42 +118,39 @@ function collectVendorEntriesFromSource(
 async function scanHostVendorImports(
   configDir: string,
   hostScanDirs: readonly string[],
+  extraIgnoreDirs: readonly string[],
   excludedAbsRoots: readonly string[],
   vendorDirAbs: string,
   reverseMap: ReadonlyMap<string, string>,
   manifest: RegistryManifest,
   outEntries: Set<string>,
 ): Promise<void> {
+  const skipDirs = new Set([...DEFAULT_HOST_SKIP_DIRS, ...extraIgnoreDirs]);
   const isExcluded = (absPath: string): boolean =>
-    excludedAbsRoots.some(
-      (ex) =>
-        absPath === ex ||
-        absPath.startsWith(`${ex}/`) ||
-        absPath.startsWith(`${ex}\\`),
-    );
+    excludedAbsRoots.some((ex) => isSameOrInside(ex, absPath));
 
   const walk = async (cur: string): Promise<void> => {
     if (isExcluded(cur)) return;
-    let entries;
-    try {
-      entries = await readdir(cur, { withFileTypes: true });
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw err;
-    }
+    const entries = await readdir(cur, { withFileTypes: true });
     for (const entry of entries) {
-      if (HOST_SKIP_DIRS.has(entry.name)) continue;
+      if (skipDirs.has(entry.name)) continue;
       const full = join(cur, entry.name);
       if (isExcluded(full)) continue;
-      const st = await lstat(full);
-      if (st.isSymbolicLink()) continue;
-      if (st.isDirectory()) {
+      let isSymlink = entry.isSymbolicLink();
+      let isDir = entry.isDirectory();
+      let isRegFile = entry.isFile();
+      if (!isSymlink && !isDir && !isRegFile) {
+        const st = await lstat(full);
+        isSymlink = st.isSymbolicLink();
+        isDir = st.isDirectory();
+        isRegFile = st.isFile();
+      }
+      if (isSymlink) continue;
+      if (isDir) {
         await walk(full);
       } else if (
-        st.isFile() &&
-        (entry.name.endsWith(".js") ||
-          entry.name.endsWith(".mjs") ||
-          entry.name.endsWith(".ts"))
+        isRegFile &&
+        SCANNABLE_HOST_EXTS.has(extname(entry.name).toLowerCase())
       ) {
         const text = await readFile(full, "utf8");
         collectVendorEntriesFromSource(
@@ -144,7 +166,24 @@ async function scanHostVendorImports(
   };
 
   for (const relDir of hostScanDirs) {
-    await walk(resolve(configDir, relDir));
+    const absScanDir = resolve(configDir, relDir);
+    let st;
+    try {
+      st = await stat(absScanDir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new CliUsageError(
+          `hostScanDirs directory not found: "${relDir}" (${absScanDir})`,
+        );
+      }
+      throw err;
+    }
+    if (!st.isDirectory()) {
+      throw new CliUsageError(
+        `hostScanDirs entry "${relDir}" is not a directory (${absScanDir})`,
+      );
+    }
+    await walk(absScanDir);
   }
 }
 
@@ -160,12 +199,7 @@ async function resolveVendorSelection(
   }[],
   excludedScanRoots: readonly string[],
 ): Promise<{ packagesFlag?: string; entriesFlag?: string }> {
-  if (
-    config.vendorPackages &&
-    config.vendorPackages.length > 0 &&
-    !config.vendorEntries &&
-    !config.hostScanDirs
-  ) {
+  if (config.vendorPackages && config.vendorPackages.length > 0) {
     return { packagesFlag: config.vendorPackages.join(",") };
   }
 
@@ -206,6 +240,7 @@ async function resolveVendorSelection(
     await scanHostVendorImports(
       configDir,
       config.hostScanDirs,
+      config.hostScanIgnoreDirs ?? [],
       excludedScanRoots,
       vendorDirAbs,
       reverseMap,
@@ -215,9 +250,6 @@ async function resolveVendorSelection(
   }
 
   if (entries.size === 0) {
-    if (config.vendorPackages && config.vendorPackages.length > 0) {
-      return { packagesFlag: config.vendorPackages.join(",") };
-    }
     throw new CliUsageError(
       `No vendor entries resolved for importMode="vendor" in pretty-aui.json (declare "vendorEntries", "vendorPackages", or "hostScanDirs")`,
     );
@@ -235,7 +267,9 @@ export async function runSyncCommand(options: {
   writeOptions?: AtomicWriteOptions;
 }): Promise<number> {
   try {
-    const { config, configDir } = await loadConfig(options.configPath);
+    const { config, configDir, absConfigPath } = await loadConfig(
+      options.configPath,
+    );
     const manifest = await loadRegistryManifest(
       config.target,
       options.check ? "check" : "sync",
@@ -247,7 +281,11 @@ export async function runSyncCommand(options: {
       );
     }
 
-    if (config.version !== undefined && config.version !== manifest.version) {
+    if (
+      options.check &&
+      config.version !== undefined &&
+      config.version !== manifest.version
+    ) {
       options.stdout(
         `version-mismatch\tpretty-aui.json (expected ${config.version}, CLI is ${manifest.version})`,
       );
@@ -258,19 +296,26 @@ export async function runSyncCommand(options: {
     const uiDirAbs = await validateTargetRoot(
       resolve(configDir, config.uiDir),
       [cliRoot],
+      { forbidExactDirs: [configDir] },
     );
     const cssDirAbs = await validateTargetRoot(
       resolve(configDir, config.cssDir),
       [cliRoot],
+      { forbidExactDirs: [configDir] },
     );
+    const vendorDirAbs =
+      config.importMode === "vendor" && config.vendorDir
+        ? await validateTargetRoot(
+            resolve(configDir, config.vendorDir),
+            [cliRoot],
+            { forbidExactDirs: [configDir] },
+          )
+        : null;
 
-    const planned = await planManagedFiles(
+    const { planned, excludedComponentStyles } = await planFromConfig(
       manifest,
       config,
       configDir,
-      config.components,
-      config.extraStyles ?? [],
-      config.excludeStyles ?? [],
     );
 
     const plannedByRel = new Map(planned.map((p) => [p.relPath, p]));
@@ -281,51 +326,40 @@ export async function runSyncCommand(options: {
     );
 
     const [uiExisting, cssExisting] = await Promise.all([
-      listManagedDirFiles(uiDirAbs, configDir),
+      walkManagedFiles(uiDirAbs, configDir),
       uiDirAbs === cssDirAbs
         ? Promise.resolve<string[]>([])
-        : listManagedDirFiles(cssDirAbs, configDir),
+        : walkManagedFiles(cssDirAbs, configDir),
     ]);
     const obsoleteRelPaths = [...new Set([...uiExisting, ...cssExisting])]
       .filter((rel) => !plannedByRel.has(rel) && !allowedExtra.has(rel))
       .sort();
 
+    const vendorSelection = vendorDirAbs
+      ? await resolveVendorSelection(manifest, config, configDir, planned, [
+          uiDirAbs,
+          cssDirAbs,
+          vendorDirAbs,
+        ])
+      : null;
+
     if (options.check) {
-      let hasDrift = false;
-      for (const item of planned) {
-        const classified = await classifyPlannedFile(item, {
-          includeDiff: true,
-        });
-        options.stdout(`${classified.state}\t${item.relPath}`);
-        if (classified.state !== "clean") {
-          hasDrift = true;
-          if (classified.unifiedDiff) {
-            options.stdout(classified.unifiedDiff);
-          }
-        }
-      }
+      let hasDrift = await reportPlannedDrift(planned, options.stdout);
       for (const obsRel of obsoleteRelPaths) {
         options.stdout(`obsolete\t${obsRel}`);
         hasDrift = true;
       }
 
-      if (config.importMode === "vendor" && config.vendorDir) {
-        const vendorDirAbs = resolve(configDir, config.vendorDir);
-        const selection = await resolveVendorSelection(
-          manifest,
-          config,
-          configDir,
-          planned,
-          [uiDirAbs, cssDirAbs, vendorDirAbs],
-        );
+      if (vendorDirAbs && vendorSelection) {
         const vendorRc = await runVendorCommand({
           targetDir: vendorDirAbs,
           targetId: config.target,
-          ...(selection.packagesFlag
-            ? { packagesFlag: selection.packagesFlag }
+          forbidExactDirs: [configDir],
+          ...(vendorSelection.packagesFlag
+            ? { packagesFlag: vendorSelection.packagesFlag }
             : {}),
-          ...(selection.entriesFlag
-            ? { entriesFlag: selection.entriesFlag }
+          ...(vendorSelection.entriesFlag
+            ? { entriesFlag: vendorSelection.entriesFlag }
             : {}),
           check: true,
           stdout: options.stdout,
@@ -337,7 +371,13 @@ export async function runSyncCommand(options: {
       return hasDrift ? 1 : 0;
     }
 
-    // Sync mode: verify no local modifications or obsolete files would be lost without --overwrite
+    if (excludedComponentStyles.length > 0) {
+      options.stderr(
+        `Warning: excludeStyles omits stylesheet(s) declared by active components: ${excludedComponentStyles.join(", ")}`,
+      );
+    }
+
+    // Sync preflight: validate all target paths & classify existing files before mutating anything on disk
     const checkedParentDirs = new Set<string>([uiDirAbs, cssDirAbs]);
     for (const item of planned) {
       const parentDir = dirname(item.absPath);
@@ -348,20 +388,22 @@ export async function runSyncCommand(options: {
     }
 
     const inspected = await Promise.all(
-      planned.map(async (item) => ({
-        item,
-        expectedBytes: Buffer.from(item.expectedText, "utf8"),
-        existingBytes: await readExistingRegularFile(item.absPath),
-      })),
+      planned.map(async (item) => {
+        const existingBytes = await readExistingRegularFile(item.absPath);
+        const classified = classifyPlannedBuffer(item, existingBytes, {
+          includeDiff: false,
+        });
+        return {
+          item,
+          expectedBytes: Buffer.from(item.expectedText, "utf8"),
+          classified,
+        };
+      }),
     );
 
     if (!options.overwrite) {
       const modified = inspected
-        .filter(
-          ({ expectedBytes, existingBytes }) =>
-            existingBytes !== null &&
-            Buffer.compare(existingBytes, expectedBytes) !== 0,
-        )
+        .filter(({ classified }) => classified.state === "modified")
         .map(({ item }) => item.relPath);
       const conflicts = [...modified, ...obsoleteRelPaths];
       if (conflicts.length > 0) {
@@ -372,23 +414,17 @@ export async function runSyncCommand(options: {
       }
     }
 
-    if (config.importMode === "vendor" && config.vendorDir) {
-      const vendorDirAbs = resolve(configDir, config.vendorDir);
-      const selection = await resolveVendorSelection(
-        manifest,
-        config,
-        configDir,
-        planned,
-        [uiDirAbs, cssDirAbs, vendorDirAbs],
-      );
+    // Vendor synchronization (itself preflights vendorDir conflicts before writing any vendor file)
+    if (vendorDirAbs && vendorSelection) {
       const vendorRc = await runVendorCommand({
         targetDir: vendorDirAbs,
         targetId: config.target,
-        ...(selection.packagesFlag
-          ? { packagesFlag: selection.packagesFlag }
+        forbidExactDirs: [configDir],
+        ...(vendorSelection.packagesFlag
+          ? { packagesFlag: vendorSelection.packagesFlag }
           : {}),
-        ...(selection.entriesFlag
-          ? { entriesFlag: selection.entriesFlag }
+        ...(vendorSelection.entriesFlag
+          ? { entriesFlag: vendorSelection.entriesFlag }
           : {}),
         overwrite: options.overwrite,
         check: false,
@@ -399,11 +435,8 @@ export async function runSyncCommand(options: {
       if (vendorRc !== 0) return vendorRc;
     }
 
-    for (const { item, expectedBytes, existingBytes } of inspected) {
-      if (
-        existingBytes !== null &&
-        Buffer.compare(existingBytes, expectedBytes) === 0
-      ) {
+    for (const { item, expectedBytes, classified } of inspected) {
+      if (classified.state === "clean") {
         options.stdout(`unchanged\t${item.relPath}`);
         continue;
       }
@@ -415,9 +448,28 @@ export async function runSyncCommand(options: {
       options.stdout(`installed\t${item.relPath}`);
     }
 
-    for (const obsRel of obsoleteRelPaths) {
-      await rm(resolve(configDir, obsRel), { force: true });
-      options.stdout(`pruned\t${obsRel}`);
+    if (obsoleteRelPaths.length > 0) {
+      const uiRemoved: string[] = [];
+      const cssRemoved: string[] = [];
+      for (const obsRel of obsoleteRelPaths) {
+        const obsAbs = resolve(configDir, obsRel);
+        await rm(obsAbs, { force: true });
+        options.stdout(`pruned\t${obsRel}`);
+        if (isSameOrInside(uiDirAbs, obsAbs)) uiRemoved.push(obsAbs);
+        if (isSameOrInside(cssDirAbs, obsAbs)) cssRemoved.push(obsAbs);
+      }
+      if (uiRemoved.length > 0) await pruneEmptyParentDirs(uiDirAbs, uiRemoved);
+      if (cssRemoved.length > 0 && uiDirAbs !== cssDirAbs) {
+        await pruneEmptyParentDirs(cssDirAbs, cssRemoved);
+      }
+    }
+
+    if (config.version !== undefined && config.version !== manifest.version) {
+      await saveConfig(
+        absConfigPath,
+        { ...config, version: manifest.version },
+        options.writeOptions,
+      );
     }
 
     return 0;

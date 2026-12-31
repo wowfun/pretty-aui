@@ -72,33 +72,49 @@ jobs:
       - name: Stage 1 — Upload 6 packages to staging dist-tag with OIDC provenance
         run: |
           node scripts/publish-packages.mjs --confirm-release --upload-only --provenance \
-            --packages-dir .local/package --receipt-out .local/package/receipt.json
-      - name: Verify exact-version download & provenance signatures from npm
+            --packages-dir .local/package --receipt-out .local/package/upload-receipt.json
+      - name: Verify exact-version download & 6 OIDC provenance attestations from npm
         run: |
           PKG_VER=$(node -p "require('./package.json').version")
           TMP_VERIFY=$(mktemp -d)
           cd "$TMP_VERIFY"
           npm init -y >/dev/null
-          npm install --save-exact \
-            "@pretty-aui/design@$PKG_VER" \
-            "@pretty-aui/core@$PKG_VER" \
-            "@pretty-aui/wikilink@$PKG_VER" \
-            "@pretty-aui/session@$PKG_VER" \
-            "@pretty-aui/acp@$PKG_VER" \
-            "@pretty-aui/cli@$PKG_VER"
-          npm audit signatures
-          npx --no-install pretty-aui --help >/dev/null
+          INSTALLED=0
+          for attempt in 1 2 3 4 5 6; do
+            if npm install --save-exact \
+              "@pretty-aui/design@$PKG_VER" \
+              "@pretty-aui/core@$PKG_VER" \
+              "@pretty-aui/wikilink@$PKG_VER" \
+              "@pretty-aui/session@$PKG_VER" \
+              "@pretty-aui/acp@$PKG_VER" \
+              "@pretty-aui/cli@$PKG_VER"; then
+              INSTALLED=1
+              break
+            fi
+            echo "Registry propagation pending (attempt $attempt/6); retrying in $((attempt * 5))s..."
+            sleep $((attempt * 5))
+          done
+          test "$INSTALLED" -eq 1
+          AUDIT_OUT=$(npm audit signatures)
+          echo "$AUDIT_OUT"
+          grep -q "6 packages have verified registry signatures" <<<"$AUDIT_OUT"
+          grep -q "6 packages have verified attestations" <<<"$AUDIT_OUT"
+          test "$(npx --no-install pretty-aui --version)" = "$PKG_VER"
       - name: Stage 2 — Monotonic dist-tag promotion & read-back receipt
         run: |
           node scripts/publish-packages.mjs --confirm-release --promote-only \
             --packages-dir .local/package --receipt-out .local/package/receipt.json
-      - uses: actions/upload-artifact@v4
+      - name: Archive upload and promotion receipts (including INCOMPLETE_PROMOTION crash journal)
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
           name: pretty-aui-release-receipt
-          path: .local/package/receipt.json
+          path: |
+            .local/package/upload-receipt.json
+            .local/package/receipt.json
           include-hidden-files: true
           retention-days: 90
-          if-no-files-found: error
+          if-no-files-found: warn
 
   github-release:
     needs: [build-and-verify, publish-npm]
@@ -114,11 +130,12 @@ jobs:
         with:
           name: pretty-aui-release-receipt
           path: dist
-      - name: Create immutable GitHub Release with receipt.json & SHA256SUMS.txt
+      - name: Create GitHub Release with receipt.json & SHA256SUMS.txt
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          test -f dist/receipt.json
           FLAGS=(--verify-tag --generate-notes)
           if [[ "$TAG" == *"-"* ]]; then
             FLAGS+=(--prerelease)

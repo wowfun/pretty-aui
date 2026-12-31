@@ -17,7 +17,7 @@
 
 ## 快速上手
 
-> 预发布候选版本发布在 `@pretty-aui/*` 下（`@pretty-aui/core@0.0.1-rc.1`、`@pretty-aui/cli@0.0.1-rc.1`）。
+> 预发布构建发布在 `@pretty-aui/*` 作用域的 `next` 渠道下（`@pretty-aui/core@next`、`@pretty-aui/cli@next`）。
 
 ### TypeScript + 打包器宿主（`target: "web-dom"`）
 
@@ -48,10 +48,10 @@ npx @pretty-aui/cli@next init --target web-dom --lang js --import-mode vendor \
 npx @pretty-aui/cli@next add color-scheme-bootstrap hover-preview relationship-graph
 ```
 
-在升级时安全比对本地定制与上游更新：
+基于 `pretty-aui.json` 校验受管配方、样式与 vendor 闭包无漂移：
 
 ```bash
-npx @pretty-aui/cli@next diff --check
+npx @pretty-aui/cli@next check
 ```
 
 ## 工作台与验证

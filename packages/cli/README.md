@@ -50,7 +50,9 @@ Hosts customize chrome, localization, and menus through documented extension sea
   - `mountSessionOrganizer` (`session-organizer` recipe) — pairs `slots.sessionIdentity` inline title editing (`dblclick` / `F2`, static when `readOnly`) with `slots.beforeNewSession` modal session history, archive/pin/rename/close/delete, and native session import.
   - `markdownDelegates?: MarkdownRenderDelegates` — zero-dependency hooks (`highlightCode`, `renderMath`, `onOpenFile`, `isWorkspacePath`).
 
-## Configuration (`pretty-aui.json`), `init`, `add`, and Git-Native `diff`
+## Configuration (`pretty-aui.json`), `init`, `add`, `diff`, `sync`, and `check`
+
+`pretty-aui --version` (or `-v`) prints the installed `@pretty-aui/cli` version and exits `0`.
 
 `pretty-aui init [--target web-dom]` creates `pretty-aui.json`:
 
@@ -65,9 +67,34 @@ Hosts customize chrome, localization, and menus through documented extension sea
 }
 ```
 
-- `target` is optional when reading existing `schemaVersion: 1` configs (defaulting to `"web-dom"`) and validated against `dist/registry/targets.json` before any filesystem write. Unknown targets or invalid CLI flags exit with code `2`.
-- `pretty-aui add <recipes...> [--overwrite] [--config <path>]` reads `target` strictly from `pretty-aui.json` (rejecting `--target` overrides with exit `2`), resolves transitive recipe and stylesheet dependencies, and rewrites `@pretty-aui/*` imports to POSIX relative paths when `"importMode": "vendor"`. Third-party attribution uses one destination per import mode: in `"importMode": "package"`, `pretty-aui add` writes `<uiDir>/THIRD_PARTY_NOTICES.md` whenever donor-attributed (`derivedFrom`) recipes are installed; in `"importMode": "vendor"`, `pretty-aui add` omits `<uiDir>/THIRD_PARTY_NOTICES.md` because `pretty-aui vendor` distributes `<vendorDir>/LICENSE` and `<vendorDir>/THIRD_PARTY_LICENSES.txt`.
-- `pretty-aui diff [recipes...] [--check] [--config <path>]` compares installed files in `uiDir` and `cssDir` against expected registry output (`clean` -> exit `0`, `modified` / `missing` -> exit `1` under `--check`), requiring every active donor's full attribution section and license body in `<uiDir>/THIRD_PARTY_NOTICES.md` while permitting extra host sections.
+### Declarative `pretty-aui.json` Schema & Single Planner Contract
+
+`add`, `diff`, `sync`, and `check` share one managed-file planner (`planFromConfig`) and one drift classifier (`classifyPlannedFile`):
+
+- **Core fields**:
+  - `schemaVersion`: `1` (required).
+  - `target`: Registered target id (optional on read, defaults to `"web-dom"`, validated against `dist/registry/targets.json` before any write).
+  - `lang`: `"ts" | "js"`.
+  - `importMode`: `"package" | "vendor"` (`"vendor"` requires `vendorDir`).
+  - `uiDir`, `cssDir`, `vendorDir`: **Dedicated** managed directories relative to `pretty-aui.json`. None of these may point to the directory containing `pretty-aui.json` itself or to a filesystem/CLI root.
+- **Declarative ownership fields**:
+  - `version` (optional string): CLI version pin. `pretty-aui check` exits `1` (`version-mismatch\tpretty-aui.json`) when `version` differs from the running CLI. `pretty-aui sync` updates managed files to the running CLI and writes the new `version` back to `pretty-aui.json`.
+  - `components` (optional non-empty `string[]`, required for `sync` and `check`): Root recipes owned by the host. Running `pretty-aui add <recipes...>` installs their transitive closure (honoring `excludeStyles`) and upserts `<recipes...>` into `components` in `pretty-aui.json` so `init` → `add` → `check` / `sync` works without hand-editing JSON.
+  - `extraStyles` (optional `string[]`): Additional registry stylesheets installed alongside `components`' transitive `styleDeps`.
+  - `excludeStyles` (optional `string[]`): Registry stylesheets omitted across `add`, `diff`, `sync`, and `check` (when an excluded stylesheet belongs to a declared recipe's `styleDeps`, `sync` logs a warning on `stderr` so the host knows it must supply an equivalent layer or layout).
+  - `allowExtraFiles` (optional `string[]`): Host-owned file paths (relative to `pretty-aui.json`) permitted inside `uiDir` or `cssDir` without being reported `obsolete` by `check` or pruned by `sync --overwrite`.
+- **Vendor closure fields (`importMode: "vendor"`)**:
+  - Choose **either** `vendorPackages` (`("core" | "wikilink" | "session" | "acp")[]`) **or** fine-grained entry discovery via the union of planned recipe imports, `vendorEntries` (`string[]` of `@pretty-aui/*` public specifiers), and `hostScanDirs` (`string[]` of existing host source directories scanned for relative imports into `vendorDir`). Combining `vendorPackages` with `vendorEntries` or `hostScanDirs`, or declaring a non-existent directory in `hostScanDirs`, exits `2`.
+  - `hostScanDirs` scans `.js`, `.mjs`, `.cjs`, `.jsx`, `.ts`, `.mts`, `.cts`, and `.tsx` files (ignoring non-JSDoc comments, `uiDir`, `cssDir`, `vendorDir`, standard build/cache directories such as `node_modules`, `.git`, `.local`, `dist`, `build`, `out`, `coverage`, `.next`, `.turbo`, `.cache`, `target`, `.venv`, and any extra directory names listed in optional `hostScanIgnoreDirs`).
+
+### Command Semantics, Output Format, and Exit Codes
+
+- `pretty-aui add <recipes...> [--overwrite] [--config <path>]`: Resolves transitive recipes and stylesheets (minus `excludeStyles`), rewrites `@pretty-aui/*` imports to POSIX relative paths in `"vendor"` mode, writes `<uiDir>/THIRD_PARTY_NOTICES.md` in `"package"` mode when donor-attributed (`derivedFrom`) recipes are active, preserves modified files unless `--overwrite` is passed, and records `<recipes...>` in `components`.
+- `pretty-aui sync [--overwrite] [--config <path>]`: Synchronizes `uiDir`, `cssDir`, and (in `"vendor"` mode) `vendorDir` to the exact declarative closure in `pretty-aui.json`. Without `--overwrite`, preflights all managed directories first and aborts before mutating disk if any managed file was locally modified or if unlisted files exist in `uiDir`, `cssDir`, or `vendorDir`. With `--overwrite`, replaces modified recipes/stylesheets, prunes unlisted files in `uiDir` and `cssDir` (except `allowExtraFiles`) plus emptied subdirectories, synchronizes `vendorDir`, and updates `version` in `pretty-aui.json` when declared.
+- **Third-Party Attribution Preservation**: Both `check` / `diff` and `sync` (including `sync --overwrite`) classify `<uiDir>/THIRD_PARTY_NOTICES.md` via `classifyPlannedFile`: whenever all required active donor sections and the MIT license body are present, the file is treated as `clean` / `unchanged` and **never overwritten**, preserving host-appended attribution sections.
+- `pretty-aui check [--config <path>]`: Verifies `version` (if pinned), all planned `uiDir` / `cssDir` files, zero unlisted files in `uiDir` / `cssDir`, and (in `"vendor"` mode) exact `vendorDir` closure parity.
+- `pretty-aui diff [recipes...] [--check] [--config <path>]`: Compares explicit `[recipes...]` (or the `components` closure when declared, falling back to discovered registry files on disk) against expected registry output and prints unified diffs for modified files.
+- **Stdout lines & exit codes**: Status lines use `<state>\t<posixRelPath>` (`clean`, `modified`, `missing`, `obsolete`, `unchanged`, `preserved`, `installed`, `pruned`, `version-mismatch`). Exit codes: `0` (clean / completed), `1` (drift under `check` / `diff --check`, or conflict refused without `--overwrite`), `2` (CLI flag, config schema, unknown recipe/entry, or missing `hostScanDirs` error, always written to `stderr`).
 
 ## Vendoring Browser ESM (`pretty-aui vendor`)
 

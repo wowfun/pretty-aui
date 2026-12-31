@@ -512,8 +512,9 @@ export function mountShortcutSettings(
       }
       editingId = null;
       editorInvalid = false;
+      const successMessage = result ? result.message : undefined;
       const successText =
-        result?.message ??
+        successMessage ??
         (change.type === "reset-all"
           ? (labels.resetSaved ?? "Shortcuts reset to defaults.")
           : (labels.saved ?? "Shortcut updated."));

@@ -1,12 +1,23 @@
 import { readFile, readdir } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { toPosixPath } from "./fs-replace.js";
+import {
+  atomicWriteIfChanged,
+  toPosixPath,
+  type AtomicWriteOptions,
+} from "./fs-replace.js";
 
 export type TargetAssetKind = "tokens" | "styles" | "recipes" | "vendor-esm";
 export type TargetCommand =
   "init" | "add" | "diff" | "vendor" | "sync" | "check";
 export type DonorSlug = string;
+export type VendorPackageSlug = "core" | "wikilink" | "session" | "acp";
+export const VALID_VENDOR_PACKAGE_SLUGS = new Set<VendorPackageSlug>([
+  "core",
+  "wikilink",
+  "session",
+  "acp",
+]);
 
 export interface RegisteredTargetDescriptor {
   readonly schemaVersion: 1;
@@ -38,11 +49,10 @@ export interface PrettyAuiConfig {
   readonly components?: readonly string[];
   readonly extraStyles?: readonly string[];
   readonly excludeStyles?: readonly string[];
-  readonly vendorPackages?: readonly (
-    "core" | "wikilink" | "session" | "acp"
-  )[];
+  readonly vendorPackages?: readonly VendorPackageSlug[];
   readonly vendorEntries?: readonly string[];
   readonly hostScanDirs?: readonly string[];
+  readonly hostScanIgnoreDirs?: readonly string[];
   readonly allowExtraFiles?: readonly string[];
 }
 
@@ -53,7 +63,7 @@ export interface RegistryRecipeEntry {
   readonly derivedFrom?: readonly DonorSlug[];
   readonly recipeDeps: readonly string[];
   readonly styleDeps: readonly string[];
-  readonly packageDeps: readonly ("core" | "wikilink" | "session" | "acp")[];
+  readonly packageDeps: readonly VendorPackageSlug[];
 }
 
 export interface RegistryManifest {
@@ -65,10 +75,7 @@ export interface RegistryManifest {
   readonly donorCopyrights?: Readonly<Record<string, string>>;
   readonly vendorSpecifierMap: Record<string, string>;
   readonly vendorEntryClosures: Record<string, readonly string[]>;
-  readonly vendorClosures: Record<
-    "core" | "wikilink" | "session" | "acp" | "all",
-    readonly string[]
-  >;
+  readonly vendorClosures: Record<VendorPackageSlug | "all", readonly string[]>;
   readonly allVendorFiles: readonly string[];
 }
 
@@ -240,22 +247,24 @@ export async function loadConfig(configPath: string): Promise<{
   const excludeStyles = parseOptionalStringArray("excludeStyles");
   const vendorEntries = parseOptionalStringArray("vendorEntries");
   const hostScanDirs = parseOptionalStringArray("hostScanDirs");
+  const hostScanIgnoreDirs = parseOptionalStringArray("hostScanIgnoreDirs");
   const allowExtraFiles = parseOptionalStringArray("allowExtraFiles");
   const rawVendorPackages = parseOptionalStringArray("vendorPackages");
-  let vendorPackages:
-    readonly ("core" | "wikilink" | "session" | "acp")[] | undefined;
+  let vendorPackages: readonly VendorPackageSlug[] | undefined;
   if (rawVendorPackages !== undefined) {
-    const validPkgSet = new Set(["core", "wikilink", "session", "acp"]);
     for (const p of rawVendorPackages) {
-      if (!validPkgSet.has(p)) {
+      if (!VALID_VENDOR_PACKAGE_SLUGS.has(p as VendorPackageSlug)) {
         throw new CliUsageError(
           `Invalid package "${p}" in "vendorPackages" in ${absConfigPath}`,
         );
       }
     }
-    vendorPackages = rawVendorPackages as readonly (
-      "core" | "wikilink" | "session" | "acp"
-    )[];
+    if (vendorEntries !== undefined || hostScanDirs !== undefined) {
+      throw new CliUsageError(
+        `Cannot combine "vendorPackages" with "vendorEntries" or "hostScanDirs" in ${absConfigPath}`,
+      );
+    }
+    vendorPackages = rawVendorPackages as readonly VendorPackageSlug[];
   }
 
   return {
@@ -276,11 +285,24 @@ export async function loadConfig(configPath: string): Promise<{
       ...(vendorPackages !== undefined ? { vendorPackages } : {}),
       ...(vendorEntries !== undefined ? { vendorEntries } : {}),
       ...(hostScanDirs !== undefined ? { hostScanDirs } : {}),
+      ...(hostScanIgnoreDirs !== undefined ? { hostScanIgnoreDirs } : {}),
       ...(allowExtraFiles !== undefined ? { allowExtraFiles } : {}),
     },
     configDir: dirname(absConfigPath),
     absConfigPath,
   };
+}
+
+export async function saveConfig(
+  absConfigPath: string,
+  config: PrettyAuiConfig,
+  writeOptions?: AtomicWriteOptions,
+): Promise<{ written: boolean }> {
+  return atomicWriteIfChanged(
+    absConfigPath,
+    `${JSON.stringify(config, null, 2)}\n`,
+    writeOptions,
+  );
 }
 
 export function rewriteVendorSpecifiers(
@@ -562,5 +584,59 @@ export async function discoverInstalledManagedFiles(
     configDir,
     installedRecipes,
     installedStyles,
+    config.excludeStyles ?? [],
   );
+}
+
+/**
+ * Single canonical managed-file planner shared across `add`, `diff`, `sync`, and `check`.
+ */
+export async function planFromConfig(
+  manifest: RegistryManifest,
+  config: PrettyAuiConfig,
+  configDir: string,
+  explicitRecipes?: readonly string[],
+): Promise<{
+  planned: PlannedManagedFile[];
+  excludedComponentStyles: string[];
+}> {
+  const excludeStyles = config.excludeStyles ?? [];
+  const excludedSet = new Set(excludeStyles);
+
+  if (explicitRecipes !== undefined && explicitRecipes.length > 0) {
+    const { styles } = resolveRecipeOrder(manifest, explicitRecipes);
+    const planned = await planManagedFiles(
+      manifest,
+      config,
+      configDir,
+      explicitRecipes,
+      [],
+      excludeStyles,
+    );
+    return {
+      planned,
+      excludedComponentStyles: styles.filter((s) => excludedSet.has(s)),
+    };
+  }
+
+  if (config.components && config.components.length > 0) {
+    const { styles } = resolveRecipeOrder(manifest, config.components);
+    const planned = await planManagedFiles(
+      manifest,
+      config,
+      configDir,
+      config.components,
+      config.extraStyles ?? [],
+      excludeStyles,
+    );
+    return {
+      planned,
+      excludedComponentStyles: styles.filter((s) => excludedSet.has(s)),
+    };
+  }
+
+  return {
+    planned: await discoverInstalledManagedFiles(manifest, config, configDir),
+    excludedComponentStyles: [],
+  };
 }

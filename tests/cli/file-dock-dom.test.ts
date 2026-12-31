@@ -4054,16 +4054,37 @@ describe("Workbench companion dock, pinned organizer, file tree, and file viewer
     expect(dockCss).toContain("aui-dock-status-pulse");
     expect(dockCss).toContain("--aui-state-success-solid");
 
-    const fileTreeCss = readFileSync(
-      resolve(
-        process.cwd(),
-        "packages/cli/registry/targets/web-dom/styles/file-tree.css",
-      ),
-      "utf8",
-    );
-    expect(fileTreeCss).toContain("--aui-tree-indent: var(--aui-space-2)");
-    expect(fileTreeCss).not.toContain("16px + 6px");
-    expect(fileTreeCss).toContain(".aui-file-tree__row::before");
+    const depthHost = document.body.appendChild(document.createElement("div"));
+    const depthCtrl = createWorkspaceFileTreeController({
+      workspaceCwd: "/work",
+      listDirectory: async (rel) => ({
+        relativePath: rel,
+        entries:
+          rel === ""
+            ? [{ name: "src", relativePath: "src", kind: "directory" }]
+            : [{ name: "app.ts", relativePath: "src/app.ts", kind: "file" }],
+      }),
+    });
+    const depthTree = mountFileTree({
+      container: depthHost,
+      controller: depthCtrl,
+      onSelectFile: () => {},
+    });
+    try {
+      await depthCtrl.loadDirectory("");
+      await depthCtrl.toggleDirectory("src");
+      depthTree.syncNow();
+      const rows = depthHost.querySelectorAll<HTMLElement>(
+        ".aui-file-tree__row",
+      );
+      expect(rows).toHaveLength(2);
+      expect(rows[0]!.style.getPropertyValue("--aui-tree-depth")).toBe("0");
+      expect(rows[1]!.style.getPropertyValue("--aui-tree-depth")).toBe("1");
+    } finally {
+      depthTree.destroy();
+      depthCtrl.destroy();
+      depthHost.remove();
+    }
   });
 
   it("checks line endings across pages without rejecting a split CRLF", async () => {
@@ -4935,6 +4956,25 @@ describe("Workbench companion dock, pinned organizer, file tree, and file viewer
       ).not.toBeNull();
       toggleBtn.click();
       await vi.waitFor(() => expect(viewer.getMode()).toBe("raw"));
+
+      // 4. Read-only Markdown opened WITHOUT initialMode starts in Preview ("view") and toggles Preview <-> Raw
+      viewer.setDocument({
+        kind: "markdown",
+        relativePath: "docs/guide.md",
+        content: "# Guide\n\nRead-only body.\n",
+        size: 25,
+        eof: true,
+        editable: false,
+      });
+      expect(viewer.getMode()).toBe("view");
+      expect(
+        viewerHost.querySelector(".aui-file-viewer__markdown"),
+      ).not.toBeNull();
+      expect(toggleBtn.getAttribute("aria-label")).toBe("Raw");
+      toggleBtn.click();
+      await vi.waitFor(() => expect(viewer.getMode()).toBe("raw"));
+      toggleBtn.click();
+      await vi.waitFor(() => expect(viewer.getMode()).toBe("view"));
     } finally {
       page.destroy();
       nav.destroy();
@@ -4945,6 +4985,156 @@ describe("Workbench companion dock, pinned organizer, file tree, and file viewer
       pageHost.remove();
       navHost.remove();
       viewerHost.remove();
+    }
+  });
+
+  it("auto-upgrades paged initialMode='raw', surfaces loadFullForEdit failures on enterRawMode, preserves initialMode across reload/rehydrate, and never locks editable documents out of Edit", async () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    let fullFetchShouldFail = false;
+    let reloadCount = 0;
+    const viewer = mountFileViewer({
+      container: host,
+      relativePath: "notes/editable.md",
+      onSave: async () => ({ ok: true, version: "v2" }),
+      onReload: async () => {
+        reloadCount += 1;
+        return {
+          kind: "markdown",
+          relativePath: "notes/external.md",
+          content: `# Reloaded ${reloadCount}\n`,
+          size: 14,
+          eof: true,
+          editable: false,
+        };
+      },
+      loadFullForEdit: async () => {
+        if (fullFetchShouldFail) {
+          throw new Error("Full fetch unavailable");
+        }
+        return {
+          kind: "text",
+          relativePath: "notes/large.ts",
+          content: "line 1\nline 2\nline 3\n",
+          size: 21,
+          eof: true,
+          editable: false,
+        };
+      },
+    });
+
+    try {
+      // 1. Paged read-only document opened with initialMode: "raw" auto-upgrades to full text
+      viewer.setDocument(
+        {
+          kind: "text",
+          relativePath: "notes/large.ts",
+          content: "line 1\n",
+          size: 21,
+          eof: false,
+          nextOffset: 7,
+          editable: false,
+        },
+        { initialMode: "raw" },
+      );
+      expect(viewer.getMode()).toBe("raw");
+      await vi.waitFor(() =>
+        expect(
+          host.querySelector<HTMLTextAreaElement>(
+            "textarea.aui-file-viewer__editor",
+          )?.value,
+        ).toBe("line 1\nline 2\nline 3\n"),
+      );
+
+      // 2. Explicit enterRawMode() surfaces notice banner when loadFullForEdit fails
+      fullFetchShouldFail = true;
+      viewer.setDocument({
+        kind: "markdown",
+        relativePath: "notes/large.md",
+        content: "# Partial\n",
+        size: 40,
+        eof: false,
+        nextOffset: 10,
+        editable: false,
+      });
+      expect(viewer.getMode()).toBe("view");
+      expect(await viewer.enterRawMode()).toBe(false);
+      expect(
+        host.querySelector<HTMLElement>('[data-banner="notice"]')?.hidden,
+      ).toBe(false);
+      expect(
+        host.querySelector<HTMLElement>('[data-banner="notice"]')?.textContent,
+      ).toContain("Full fetch unavailable");
+      fullFetchShouldFail = false;
+
+      // 3. Reload & dehydrate/rehydrate preserve initialMode: "raw"
+      viewer.setDocument(
+        {
+          kind: "markdown",
+          relativePath: "notes/external.md",
+          content: "# Initial\n",
+          size: 10,
+          eof: true,
+          editable: false,
+        },
+        { initialMode: "raw" },
+      );
+      expect(viewer.getMode()).toBe("raw");
+      host
+        .querySelector<HTMLButtonElement>(
+          'button[data-viewer-action="reload"]',
+        )!
+        .click();
+      await vi.waitFor(() =>
+        expect(
+          host.querySelector<HTMLTextAreaElement>(
+            "textarea.aui-file-viewer__editor",
+          )?.value,
+        ).toBe("# Reloaded 1\n"),
+      );
+      expect(viewer.getMode()).toBe("raw");
+
+      expect(viewer.dehydrate()).toBe(true);
+      await viewer.rehydrate();
+      expect(viewer.getMode()).toBe("raw");
+      expect(
+        host.querySelector<HTMLTextAreaElement>(
+          "textarea.aui-file-viewer__editor",
+        )?.value,
+      ).toBe("# Reloaded 2\n");
+
+      // 4. Editable document opened with { initialMode: "raw" } is NOT locked out of Edit
+      viewer.setDocument(
+        {
+          kind: "markdown",
+          relativePath: "notes/editable.md",
+          content: "# Editable\n",
+          size: 11,
+          eof: true,
+          editable: true,
+        },
+        { initialMode: "raw" },
+      );
+      expect(viewer.getMode()).toBe("raw");
+      const toggleBtn = host.querySelector<HTMLButtonElement>(
+        'button[data-viewer-action="toggle-mode"]',
+      )!;
+      expect(toggleBtn.getAttribute("aria-label")).toBe("Preview");
+
+      // Toggling Raw -> Preview exposes Edit on the header button instead of locking out Edit
+      toggleBtn.click();
+      await vi.waitFor(() => expect(viewer.getMode()).toBe("view"));
+      expect(toggleBtn.getAttribute("aria-label")).toBe("Edit");
+
+      toggleBtn.click();
+      await vi.waitFor(() => expect(viewer.getMode()).toBe("edit"));
+      expect(
+        host.querySelector<HTMLTextAreaElement>(
+          "textarea.aui-file-viewer__editor",
+        )?.readOnly,
+      ).toBe(false);
+    } finally {
+      viewer.destroy();
+      host.remove();
     }
   });
 });

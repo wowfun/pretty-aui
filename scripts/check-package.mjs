@@ -7,7 +7,11 @@ import { dirname, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import { publint } from "publint";
 import { formatMessage } from "publint/utils";
-import { PUBLISHABLE_PACKAGES, tarballFilename } from "./pack-packages.mjs";
+import {
+  PUBLISHABLE_PACKAGES,
+  parseSha256Sums,
+  tarballFilename,
+} from "./pack-packages.mjs";
 
 const execFileAsync = promisify(execFileCb);
 
@@ -26,16 +30,7 @@ const rootThirdPartyNotices = await readFile("THIRD_PARTY_NOTICES.md", "utf8");
 
 const output = resolve(".local/package");
 const sumsFile = await readFile(join(output, "SHA256SUMS.txt"), "utf8");
-const recordedSums = new Map(
-  sumsFile
-    .trim()
-    .split(/\r?\n/)
-    .filter(Boolean)
-    .map((line) => {
-      const [hash, file] = line.trim().split(/\s+/, 2);
-      return [file, hash];
-    }),
-);
+const recordedSums = parseSha256Sums(sumsFile);
 assert.equal(
   recordedSums.size,
   PUBLISHABLE_PACKAGES.length,

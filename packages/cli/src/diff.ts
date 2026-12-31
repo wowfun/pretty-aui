@@ -1,10 +1,9 @@
 import { readFile } from "node:fs/promises";
 import {
   CliUsageError,
-  discoverInstalledManagedFiles,
   loadConfig,
   loadRegistryManifest,
-  planManagedFiles,
+  planFromConfig,
   type PlannedManagedFile,
 } from "./config.js";
 
@@ -17,21 +16,13 @@ export interface ClassifiedManagedFile {
   readonly unifiedDiff: string | null;
 }
 
-export async function classifyPlannedFile(
+export function classifyPlannedBuffer(
   planned: PlannedManagedFile,
+  existingBytes: Buffer | null,
   options: { includeDiff?: boolean } = {},
-): Promise<ClassifiedManagedFile> {
+): ClassifiedManagedFile {
   const wantDiff = options.includeDiff ?? true;
-  let diskText: string | null = null;
-  try {
-    diskText = await readFile(planned.absPath, "utf8");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-      throw err;
-    }
-  }
-
-  if (diskText === null) {
+  if (existingBytes === null) {
     return {
       planned,
       state: "missing",
@@ -40,6 +31,7 @@ export async function classifyPlannedFile(
     };
   }
 
+  const diskText = existingBytes.toString("utf8");
   const normalizedDisk = diskText.replaceAll("\r\n", "\n");
   const requiredBlocks =
     planned.requiredNoticeBlocks ?? planned.requiredCopyrights;
@@ -72,6 +64,39 @@ export async function classifyPlannedFile(
         )
       : null,
   };
+}
+
+export async function classifyPlannedFile(
+  planned: PlannedManagedFile,
+  options: { includeDiff?: boolean } = {},
+): Promise<ClassifiedManagedFile> {
+  let existingBytes: Buffer | null = null;
+  try {
+    existingBytes = await readFile(planned.absPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw err;
+    }
+  }
+  return classifyPlannedBuffer(planned, existingBytes, options);
+}
+
+export async function reportPlannedDrift(
+  planned: readonly PlannedManagedFile[],
+  stdout: (line: string) => void,
+): Promise<boolean> {
+  let hasDrift = false;
+  for (const item of planned) {
+    const classified = await classifyPlannedFile(item, { includeDiff: true });
+    stdout(`${classified.state}\t${item.relPath}`);
+    if (classified.state !== "clean") {
+      hasDrift = true;
+      if (classified.unifiedDiff) {
+        stdout(classified.unifiedDiff);
+      }
+    }
+  }
+  return hasDrift;
 }
 
 export function formatUnifiedDiff(
@@ -137,28 +162,19 @@ export async function runDiffCommand(options: {
     const { config, configDir } = await loadConfig(options.configPath);
     const manifest = await loadRegistryManifest(config.target, "diff");
 
-    const planned =
-      options.recipes.length > 0
-        ? await planManagedFiles(manifest, config, configDir, options.recipes)
-        : await discoverInstalledManagedFiles(manifest, config, configDir);
+    const { planned } = await planFromConfig(
+      manifest,
+      config,
+      configDir,
+      options.recipes.length > 0 ? options.recipes : undefined,
+    );
 
     if (planned.length === 0) {
       options.stdout("No managed UI files found.");
       return 0;
     }
 
-    let hasDrift = false;
-    for (const item of planned) {
-      const classified = await classifyPlannedFile(item, { includeDiff: true });
-      options.stdout(`${classified.state}\t${item.relPath}`);
-      if (classified.state !== "clean") {
-        hasDrift = true;
-        if (classified.unifiedDiff) {
-          options.stdout(classified.unifiedDiff);
-        }
-      }
-    }
-
+    const hasDrift = await reportPlannedDrift(planned, options.stdout);
     return options.check && hasDrift ? 1 : 0;
   } catch (err) {
     (options.stderr ?? options.stdout)(

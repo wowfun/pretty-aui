@@ -16,7 +16,7 @@ export default defineConfig({
         replacement: resolve(root, "packages/$1/src/$2.ts"),
       },
       {
-        find: /^(?:@pretty-aui\/cli|pretty-aui)$/,
+        find: /^@pretty-aui\/cli$/,
         replacement: resolve(root, "packages/cli/src/index.ts"),
       },
     ],
@@ -52,6 +52,7 @@ export default defineConfig({
         extends: true,
         test: {
           name: "dom",
+          // Share worker-thread module cache for jsdom boot so mounted 9P/WSL2 trees avoid 60s forks IPC init timeouts
           pool: "threads",
           include: [
             "tests/core/**/*.test.ts",

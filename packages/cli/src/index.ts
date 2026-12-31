@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { runAddCommand } from "./add.js";
 import {
   CliUsageError,
+  loadTargetsIndex,
   resolveRegisteredTarget,
   type PrettyAuiConfig,
 } from "./config.js";
@@ -18,7 +19,7 @@ export interface CliIo {
   readonly writeOptions?: AtomicWriteOptions;
 }
 
-const BOOLEAN_FLAGS = new Set(["check", "overwrite", "help"]);
+const BOOLEAN_FLAGS = new Set(["check", "overwrite", "help", "version"]);
 
 function parseBooleanValue(flagName: string, raw: string): boolean {
   if (raw === "true") return true;
@@ -76,16 +77,26 @@ export async function runCli(
   const stderr = io.stderr ?? ((line: string) => console.error(line));
 
   const helpText =
-    "Usage: pretty-aui <init|add|diff|vendor|sync|check> [options]\n" +
+    "Usage: pretty-aui <init|add|diff|sync|check|vendor> [options]\n" +
+    "  --version, -v\n" +
     "  init [--target web-dom] [--lang ts|js] [--import-mode package|vendor] [--vendor-dir <dir>] [--ui-dir <dir>] [--css-dir <dir>] [--overwrite]\n" +
     "  add <recipes...> [--overwrite] [--config <path>]\n" +
     "  diff [recipes...] [--check] [--config <path>]\n" +
-    "  sync [--overwrite] [--check] [--config <path>]\n" +
+    "  sync [--overwrite] [--config <path>]\n" +
     "  check [--config <path>]\n" +
     "  vendor <dir> [--target web-dom] [--packages core,wikilink,session,acp | --entries @pretty-aui/core/dom,...] [--overwrite] [--check]\n" +
     "    Synchronizes <dir> to the exact selected ESM closure, pruning unmodified extra vendor files while refusing to overwrite or delete modified/unknown files without --overwrite.";
 
   const [subcommand, ...rest] = argv;
+  if (
+    subcommand === "--version" ||
+    subcommand === "-v" ||
+    subcommand === "version"
+  ) {
+    const index = await loadTargetsIndex();
+    stdout(index.version);
+    return 0;
+  }
   if (!subcommand || subcommand === "--help" || subcommand === "-h") {
     stdout(helpText);
     return subcommand ? 0 : 2;
@@ -278,7 +289,7 @@ export async function runCli(
 
     if (subcommand === "sync" || subcommand === "check") {
       const allowed =
-        subcommand === "check" ? ["config"] : ["overwrite", "check", "config"];
+        subcommand === "check" ? ["config"] : ["overwrite", "config"];
       if (!assertAllowedFlags(allowed)) return 2;
       if (parsed.positionals.length > 0) {
         stderr(`Unexpected positional arguments for "${subcommand}"`);
@@ -286,7 +297,7 @@ export async function runCli(
       }
       return await runSyncCommand({
         configPath,
-        check: subcommand === "check" || parsed.flags.get("check") === true,
+        check: subcommand === "check",
         overwrite: parsed.flags.get("overwrite") === true,
         stdout,
         stderr,

@@ -1,27 +1,23 @@
-import { lstat, readFile, readdir, rm, rmdir } from "node:fs/promises";
-import { dirname, join, relative, resolve } from "node:path";
+import { readFile, rm } from "node:fs/promises";
+import { resolve } from "node:path";
 import {
   CliUsageError,
+  VALID_VENDOR_PACKAGE_SLUGS,
   getCliDistRoot,
   getCliPackageRoot,
   loadRegistryManifest,
+  type VendorPackageSlug,
 } from "./config.js";
 import {
   atomicReplaceBytes,
-  toPosixPath,
+  pruneEmptyParentDirs,
   validateTargetRoot,
+  walkManagedFiles,
   type AtomicWriteOptions,
 } from "./fs-replace.js";
 
-export type VendorPackageSlug = "core" | "wikilink" | "session" | "acp";
-const VALID_SLUGS = new Set<VendorPackageSlug>([
-  "core",
-  "wikilink",
-  "session",
-  "acp",
-]);
+export type { VendorPackageSlug };
 
-const TMP_FILE_RE = /^\.pretty-aui-\d+-[0-9a-f-]+\.tmp$/;
 const VENDOR_CHUNK_RE = /^chunks\/chunk-[A-Za-z0-9_-]+\.js(?:\.map)?$/;
 
 export function parseVendorPackagesFlag(
@@ -35,7 +31,7 @@ export function parseVendorPackagesFlag(
   if (parts.length === 0) return "all";
   const selected = new Set<VendorPackageSlug>();
   for (const part of parts) {
-    if (!VALID_SLUGS.has(part as VendorPackageSlug)) {
+    if (!VALID_VENDOR_PACKAGE_SLUGS.has(part as VendorPackageSlug)) {
       throw new CliUsageError(
         `Invalid package "${part}" in --packages (expected core, wikilink, session, acp)`,
       );
@@ -44,64 +40,8 @@ export function parseVendorPackagesFlag(
   }
   if (selected.has("acp")) selected.add("session");
   if (selected.has("session") || selected.has("wikilink")) selected.add("core");
-  if (selected.size === VALID_SLUGS.size) return "all";
+  if (selected.size === VALID_VENDOR_PACKAGE_SLUGS.size) return "all";
   return [...selected];
-}
-
-async function discoverAndValidateVendorFiles(
-  rootDir: string,
-): Promise<string[]> {
-  const results: string[] = [];
-  const walk = async (currentDir: string) => {
-    let entries;
-    try {
-      entries = await readdir(currentDir, { withFileTypes: true });
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw err;
-    }
-    for (const entry of entries) {
-      const fullPath = join(currentDir, entry.name);
-      const stats = await lstat(fullPath);
-      if (stats.isSymbolicLink()) {
-        throw new Error(
-          `Refusing symlink inside managed directory: ${fullPath}`,
-        );
-      }
-      if (stats.isDirectory()) {
-        await walk(fullPath);
-      } else if (stats.isFile()) {
-        if (!TMP_FILE_RE.test(entry.name)) {
-          results.push(toPosixPath(relative(rootDir, fullPath)));
-        }
-      } else {
-        throw new Error(`Refusing to overwrite non-file entry: ${fullPath}`);
-      }
-    }
-  };
-  await walk(rootDir);
-  results.sort();
-  return results;
-}
-
-async function pruneEmptyParentDirs(
-  rootDir: string,
-  removedRelPaths: readonly string[],
-): Promise<void> {
-  const candidateDirs = new Set<string>();
-  for (const relPath of removedRelPaths) {
-    let cur = dirname(resolve(rootDir, relPath));
-    while (cur !== rootDir && cur.startsWith(rootDir)) {
-      candidateDirs.add(cur);
-      const next = dirname(cur);
-      if (next === cur) break;
-      cur = next;
-    }
-  }
-  const ordered = [...candidateDirs].sort((a, b) => b.length - a.length);
-  for (const dir of ordered) {
-    await rmdir(dir).catch(() => undefined);
-  }
 }
 
 export async function runVendorCommand(options: {
@@ -111,6 +51,7 @@ export async function runVendorCommand(options: {
   entriesFlag?: string;
   overwrite?: boolean;
   check: boolean;
+  forbidExactDirs?: readonly string[];
   stdout: (line: string) => void;
   stderr: (line: string) => void;
   writeOptions?: AtomicWriteOptions;
@@ -123,7 +64,11 @@ export async function runVendorCommand(options: {
     const cliRoot = getCliPackageRoot();
     const vendorSrcRoot = resolve(getCliDistRoot(), "vendor");
 
-    const targetAbs = await validateTargetRoot(options.targetDir, [cliRoot]);
+    const targetAbs = await validateTargetRoot(options.targetDir, [cliRoot], {
+      ...(options.forbidExactDirs
+        ? { forbidExactDirs: options.forbidExactDirs }
+        : {}),
+    });
     const selected = parseVendorPackagesFlag(options.packagesFlag);
 
     const desiredSet = new Set<string>();
@@ -150,7 +95,7 @@ export async function runVendorCommand(options: {
     const isRecognizedVendorFile = (relPath: string): boolean =>
       knownVendorFiles.has(relPath) || VENDOR_CHUNK_RE.test(relPath);
 
-    const existingRelFiles = await discoverAndValidateVendorFiles(targetAbs);
+    const existingRelFiles = await walkManagedFiles(targetAbs);
     const existingSet = new Set<string>(existingRelFiles);
 
     const mapLimit = async <T, R>(

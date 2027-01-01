@@ -64,6 +64,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version-file: .node-version
+      - name: Ensure npm >= 11.21.3 for OIDC publish and dist-tag exchange
+        run: npm install -g npm@^11.21.3 && npm --version
       - uses: actions/download-artifact@v4
         with:
           name: pretty-aui-release-candidate

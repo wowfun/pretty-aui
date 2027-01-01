@@ -64,7 +64,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version-file: .node-version
-          registry-url: "https://registry.npmjs.org"
       - uses: actions/download-artifact@v4
         with:
           name: pretty-aui-release-candidate
@@ -95,10 +94,34 @@ jobs:
             sleep $((attempt * 5))
           done
           test "$INSTALLED" -eq 1
-          AUDIT_OUT=$(npm audit signatures)
-          echo "$AUDIT_OUT"
-          grep -q "6 packages have verified registry signatures" <<<"$AUDIT_OUT"
-          grep -q "6 packages have verified attestations" <<<"$AUDIT_OUT"
+          npm audit signatures --json --include-attestations > audit.json
+          PKG_VER="$PKG_VER" node -e '
+            const fs = require("node:fs");
+            const report = JSON.parse(fs.readFileSync("audit.json", "utf8"));
+            if ((report.invalid ?? []).length > 0 || (report.missing ?? []).length > 0) {
+              console.error("Invalid or missing signatures:", report.invalid, report.missing);
+              process.exit(1);
+            }
+            const ver = process.env.PKG_VER;
+            const expected = [
+              "@pretty-aui/design",
+              "@pretty-aui/core",
+              "@pretty-aui/wikilink",
+              "@pretty-aui/session",
+              "@pretty-aui/acp",
+              "@pretty-aui/cli",
+            ];
+            for (const name of expected) {
+              const hit = (report.verified ?? []).find(
+                (entry) => entry.name === name && entry.version === ver,
+              );
+              if (!hit?.attestations?.provenance?.predicateType) {
+                console.error(`Missing verified provenance attestation for ${name}@${ver}`);
+                process.exit(1);
+              }
+            }
+            console.log(`Verified registry signatures and SLSA provenance attestations for all 6 @pretty-aui/*@${ver} packages.`);
+          '
           test "$(npx --no-install pretty-aui --version)" = "$PKG_VER"
       - name: Stage 2 — Monotonic dist-tag promotion & read-back receipt
         run: |

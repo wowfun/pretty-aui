@@ -49,6 +49,7 @@ jobs:
             .local/package/*.tgz
             .local/package/SHA256SUMS.txt
           include-hidden-files: true
+          overwrite: true
           retention-days: 90
           if-no-files-found: error
 
@@ -129,17 +130,25 @@ jobs:
         run: |
           node scripts/publish-packages.mjs --confirm-release --promote-only \
             --packages-dir .local/package --receipt-out .local/package/receipt.json
-      - name: Archive upload and promotion receipts (including INCOMPLETE_PROMOTION crash journal)
+      - name: Archive Stage 1 upload journal (including INCOMPLETE_PROMOTION crash diagnostics)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pretty-aui-release-receipt
-          path: |
-            .local/package/upload-receipt.json
-            .local/package/receipt.json
+          name: pretty-aui-upload-journal
+          path: .local/package/upload-receipt.json
           include-hidden-files: true
+          overwrite: true
           retention-days: 90
           if-no-files-found: warn
+      - name: Upload verified promotion receipt for GitHub Release
+        uses: actions/upload-artifact@v4
+        with:
+          name: pretty-aui-release-receipt
+          path: .local/package/receipt.json
+          include-hidden-files: true
+          overwrite: true
+          retention-days: 90
+          if-no-files-found: error
 
   github-release:
     needs: [build-and-verify, publish-npm]
@@ -155,7 +164,7 @@ jobs:
         with:
           name: pretty-aui-release-receipt
           path: dist
-      - name: Create GitHub Release with receipt.json & SHA256SUMS.txt
+      - name: Create or update GitHub Release with receipt.json & SHA256SUMS.txt
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
@@ -165,5 +174,10 @@ jobs:
           if [[ "$TAG" == *"-"* ]]; then
             FLAGS+=(--prerelease)
           fi
-          gh release create "$TAG" dist/*.tgz dist/SHA256SUMS.txt dist/receipt.json \
-            --repo "${{ github.repository }}" "${FLAGS[@]}"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.tgz dist/SHA256SUMS.txt dist/receipt.json \
+              --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" dist/*.tgz dist/SHA256SUMS.txt dist/receipt.json \
+              --repo "${{ github.repository }}" "${FLAGS[@]}"
+          fi

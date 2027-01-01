@@ -15,6 +15,7 @@ const FIXTURE_HTML = `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8" />
+    <link rel="icon" href="data:," />
     <title>Vendored Browser ESM Verification</title>
   </head>
   <body>
@@ -74,9 +75,14 @@ const server = createServer(async (request, response) => {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
         "Content-Security-Policy":
-          "default-src 'none'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'",
+          "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'",
       });
       response.end(FIXTURE_HTML);
+      return;
+    }
+    if (pathname === "/favicon.ico") {
+      response.writeHead(204, { "Cache-Control": "no-store" });
+      response.end();
       return;
     }
     if (pathname === "/__dist-verify.js") {

@@ -260,6 +260,9 @@ function captureOutput(child: ChildProcessWithoutNullStreams): {
   };
 }
 
+const usedTestPorts = new Set<number>();
+let portCursor = 18_000 + (process.pid % 5_000) * 2;
+
 async function unusedPort(): Promise<number> {
   return (await unusedPorts(1))[0];
 }
@@ -267,21 +270,47 @@ async function unusedPort(): Promise<number> {
 async function unusedPorts(count: 1): Promise<readonly [number]>;
 async function unusedPorts(count: 2): Promise<readonly [number, number]>;
 async function unusedPorts(count: number): Promise<readonly number[]> {
-  const servers = Array.from({ length: count }, () => createServer());
+  // Probe ports in 18000..31999 (outside OS ephemeral outbound/listen(0) ranges
+  // 32768..65535) and never reuse a port within the same test process to prevent
+  // parallel Vitest worker outbound fetch() sockets from racing with --strictPort.
+  const servers: ReturnType<typeof createServer>[] = [];
+  const chosen: number[] = [];
   try {
-    for (const server of servers) {
-      await new Promise<void>((resolvePromise, reject) => {
-        server.once("error", reject);
-        server.listen(0, "127.0.0.1", resolvePromise);
-      });
-    }
-    return servers.map((server) => {
-      const address = server.address();
-      if (!address || typeof address === "string") {
-        throw new Error("Unable to allocate a local test port");
+    while (chosen.length < count) {
+      let bound = false;
+      for (let attempts = 0; attempts < 500; attempts += 1) {
+        const candidate = 18_000 + ((portCursor++ - 18_000) % 14_000);
+        if (usedTestPorts.has(candidate)) continue;
+        const srv = createServer();
+        const ok = await new Promise<boolean>((resolvePromise) => {
+          srv.once("error", () => resolvePromise(false));
+          srv.listen(candidate, "127.0.0.1", () => resolvePromise(true));
+        });
+        if (ok) {
+          usedTestPorts.add(candidate);
+          servers.push(srv);
+          chosen.push(candidate);
+          bound = true;
+          break;
+        }
       }
-      return address.port;
-    });
+      if (!bound) {
+        // Fallback to OS-assigned port if range is saturated
+        const srv = createServer();
+        await new Promise<void>((resolvePromise, reject) => {
+          srv.once("error", reject);
+          srv.listen(0, "127.0.0.1", resolvePromise);
+        });
+        const addr = srv.address();
+        if (!addr || typeof addr === "string") {
+          throw new Error("Unable to allocate a local test port");
+        }
+        usedTestPorts.add(addr.port);
+        servers.push(srv);
+        chosen.push(addr.port);
+      }
+    }
+    return chosen;
   } finally {
     await Promise.all(
       servers.map(
